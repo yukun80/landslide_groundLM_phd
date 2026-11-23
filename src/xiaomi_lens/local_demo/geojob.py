@@ -11,7 +11,8 @@ from .geoio import inspect_image,read_window,same_grid,geographic_box
 from .boxes import parse_boxes,draw_view
 
 ROOT=Path(__file__).resolve().parents[3]
-JOBS=ROOT/'outputs/benchmark500/geospatial'
+from .service import OUT
+JOBS = OUT/'geospatial'
 
 
 def save(path,data):

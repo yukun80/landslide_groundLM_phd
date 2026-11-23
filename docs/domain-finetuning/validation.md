@@ -20,28 +20,4 @@
 - 从保存结果继续训练成功；重载后的回答和区域与保存前一致。
 - 原始代码内容核对通过。
 
-证据入口：
-
-- [模型复制记录](../../outputs/model-copy.json)
-- [新数据检查记录](../../outputs/data-check.json)
-- [环境实际运行检查](../../outputs/qwen-env-probe/passed.json)
-- [短训练记录](../../outputs/smoke/completed.json)
-- [继续训练与重载检查](../../outputs/reload-check.json)
-- [关键规则测试](../../outputs/logic-tests.log)
-- [旧方案归档说明](../../outputs/history/mixed-samples-v1/archive-note.json)
-
-旧方案包含背景样本，训练已停止；旧数据和实验结果保存在上述历史目录。
-旧结果不能作为本次全正样本方案的效果证据。
-本版正式训练和最终评估尚未完成；不能把短训练通过解释为识别效果改善。
-全正样本评估无法判断无目标图片上的误报率。
-
-## 2026-11-17 历史文件清理
-
-旧混合样本方案已被替代，单图训练中断且未进入最终测试。其两份模型已删除，不再支持从该旧单图任务恢复。
-原始训练日志、配置、验证输出、旧数据和归档说明保留；现用模型、短训练恢复点及通用训练能力不变。
-删除前核对现用程序与文档没有引用这两个路径，且无相关训练进程。文件身份如下：
-
-| 文件 | 字节数 | SHA256 |
-| --- | --- | --- |
-| `outputs/history/mixed-samples-v1/rgb/best.pt` | 1067087979 | `d54a2d0f1b24bdea239bb0e3b418ba2986d893dc933648084fc979c44fcaa0a3` |
-| `outputs/history/mixed-samples-v1/rgb/last.pt` | 1067087979 | `d54a2d0f1b24bdea239bb0e3b418ba2986d893dc933648084fc979c44fcaa0a3` |
+当前正式训练与验证结果见[本轮运行记录](current-run.md)。历史短测文件已清理，以上为原日期的检查范围。

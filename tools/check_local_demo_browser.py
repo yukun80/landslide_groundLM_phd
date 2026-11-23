@@ -2,24 +2,29 @@
 import argparse,json,zipfile,time,shutil
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
-ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'outputs/benchmark500/ui-check'
+ROOT=Path(__file__).resolve().parents[1]
+RESULTS=ROOT/'outputs/full-merged-finetune-prefetch1-test'
+OUT=RESULTS/'ui-check'
 def main():
  global OUT
  p=argparse.ArgumentParser();p.add_argument('--live',action='store_true');p.add_argument('--output-dir');args=p.parse_args()
  if args.output_dir:
   OUT=ROOT/args.output_dir
   OUT.mkdir(parents=True,exist_ok=True)
-  shutil.copyfile(ROOT/'outputs/benchmark500/ui-check/small.png',OUT/'small.png')
- rows=[json.loads(l) for l in (ROOT/'datasets/landslide_benchmark_500/samples.jsonl').open()];r=rows[0];checks={}
+
+ rows=[json.loads(l) for l in (ROOT/'datasets/landslide_lens_full_positive_v1/test.jsonl').open()];r=rows[0];checks={}
  OUT.mkdir(parents=True,exist_ok=True)
+ other=next(x for x in rows if (x["width"],x["height"])!=(r["width"],r["height"]))
+ shutil.copyfile(ROOT/other["images"][-1],OUT/"small.png")
  with sync_playwright() as pw:
   browser=pw.chromium.launch(headless=True);page=browser.new_page(viewport={'width':1440,'height':1100})
   page.goto('http://127.0.0.1:7860',wait_until='domcontentloaded');page.wait_for_timeout(1000)
-  page.get_by_role('button',name='下一条',exact=True).click();page.wait_for_timeout(1000);assert page.get_by_role('combobox').nth(1).input_value()==rows[1]['id'];checks['next']=True
-  page.get_by_role('button',name='上一条',exact=True).click();page.wait_for_timeout(1000);assert page.get_by_role('combobox').nth(1).input_value()==r['id'];checks['previous']=True
-  page.get_by_role('combobox').nth(0).click();page.get_by_role('option',name='landslide4sense',exact=True).click();page.wait_for_timeout(1000);assert page.get_by_role('combobox').nth(1).input_value().startswith('landslide4sense');checks['filter']=True
+  page.get_by_role('button',name='下一条',exact=True).click();expect(page.get_by_role('combobox').nth(1)).to_have_value(rows[1]['id'],timeout=30000);checks['next']=True
+  page.get_by_role('button',name='上一条',exact=True).click();expect(page.get_by_role('combobox').nth(1)).to_have_value(r['id'],timeout=30000);checks['previous']=True
+  page.get_by_role('combobox').nth(0).click();page.get_by_role('option',name='landslide4sense',exact=True).click();expect(page.get_by_role('combobox').nth(1)).to_have_value(next(x['id'] for x in rows if x['source']=='landslide4sense'),timeout=30000);checks['filter']=True
   page.get_by_role('combobox').nth(0).click();page.get_by_role('option',name='全部',exact=True).click();page.wait_for_timeout(1000)
-  answer=page.get_by_role('textbox',name='模型原始回答',exact=True).input_value();assert answer
+  answer=json.loads((RESULTS/'batch'/r['id']/'result.json').read_text())['answer']
+  expect(page.get_by_role('textbox',name='模型原始回答',exact=True)).to_have_value(answer,timeout=30000)
   with page.expect_download() as dl:page.locator('a[href$="result.zip"]').click()
   dl.value.save_as(str(OUT/'downloaded.zip'))
   with zipfile.ZipFile(OUT/'downloaded.zip') as z:
@@ -27,12 +32,12 @@ def main():
   checks['download']=True
   if args.live:
    joins=[];page.on('request',lambda req: joins.append(req.url) if '/queue/join' in req.url else None)
-   before=set((ROOT/'outputs/benchmark500/interactive').glob('*/result.json'))
+   before=set((RESULTS/'interactive').glob('*/result.json'))
    old=page.locator('a[href$="result.zip"]').get_attribute('href')
    page.get_by_role('button',name='开始推理',exact=True).evaluate('(b)=>{b.click();b.click();}')
    page.wait_for_function('(old)=>{let x=document.querySelector("a[href$=\\"result.zip\\"]");return x&&x.href!==old}',arg=old,timeout=240000)
    page.wait_for_timeout(2000)
-   created=set((ROOT/'outputs/benchmark500/interactive').glob('*/result.json'))-before
+   created=set((RESULTS/'interactive').glob('*/result.json'))-before
    assert len(created)==1,(joins,created)
    assert page.get_by_role('textbox',name='模型原始回答',exact=True).input_value()==answer
    checks['real_inference_and_duplicate_click']=True
@@ -60,10 +65,10 @@ def main():
    with page.expect_download() as dl:page.locator('a[href$="all_results.zip"]').click()
    dl.value.save_as(str(OUT/'all-downloaded.zip'))
    with zipfile.ZipFile(OUT/'all-downloaded.zip') as z:
-    assert len([n for n in z.namelist() if n.endswith('/result.json')])==500
-    assert len(z.namelist())==2004
-    assert json.loads(z.read('summary.json'))['all']['count']==500
-   checks['all_500_downloaded_and_checked']=True
+    assert len([n for n in z.namelist() if n.endswith('/result.json')])==len(rows)
+    assert len(z.namelist())==4*len(rows)+4
+    assert json.loads(z.read('summary.json'))['all']['count']==len(rows)
+   checks['all_results_downloaded_and_checked']=True
   page.screenshot(path=str(OUT/'batch.png'),full_page=True);browser.close()
  (OUT/('live-check.json' if args.live else 'browser-check.json')).write_text(json.dumps(checks,indent=2));print(checks)
 if __name__=='__main__':main()

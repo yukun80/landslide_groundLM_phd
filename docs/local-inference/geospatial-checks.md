@@ -26,10 +26,6 @@
 地理坐标来自原影像的位置记录，定位范围仍由模型预测，不等于真实滑坡边界。
 本次不训练、不调模型，不把坐标正确当作识别正确。
 
-[浏览器操作记录](../../outputs/geospatial-check/browser/checks.json)、
-[最终页面复查](../../outputs/geospatial-check/browser/final-layout-check.json)、
-[普通图片及三图输入复查](../../outputs/geospatial-check/legacy-browser/live-check.json)。
-
 页面检查包括定位框开关、分割区域开关、下载坐标、TIF准备预览、开始、停止、继续、逐块回答和恢复已保存任务。
 下载的TIF已重新读取，尺寸、坐标关系和数值含义核对通过。
 原500条相关2515份文件与修改前逐文件一致，见[历史文件核对](../../outputs/geospatial-check/history-check.json)。

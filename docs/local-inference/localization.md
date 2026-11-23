@@ -6,7 +6,7 @@
 两者可分别隐藏；框旁编号对应坐标清单。
 框直接取自模型最终回答，不从分割区域反推，不把一个框当成一处独立滑坡。
 错误或缺失框会提示，原始输出仍保留。
-历史500条的新增展示存于outputs/benchmark500/localization，原结果和下载包不变。
+本轮展示和地理任务分别位于 outputs/full-merged-finetune-prefetch1-test 下的 localization 与 geospatial。
 
 ## TIF操作
 

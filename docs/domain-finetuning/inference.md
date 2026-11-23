@@ -10,7 +10,7 @@
 
 ```bash
 scripts/domain.sh infer.py --images /绝对路径/光学.png --output outputs/my-prediction
-scripts/domain.sh infer.py --images /绝对路径/InSAR.png /绝对路径/高程.png /绝对路径/光学.png --checkpoint outputs/multiview/best.pt --output outputs/my-multiview-prediction
+scripts/domain.sh infer.py --images /绝对路径/InSAR.png /绝对路径/高程.png /绝对路径/光学.png --checkpoint outputs/full-merged-finetune-prefetch1/best.pt --output outputs/my-multiview-prediction
 ```
 
 输出：

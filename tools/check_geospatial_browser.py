@@ -26,7 +26,7 @@ def main():
         page.locator('#geo-optical input[type=file]').set_input_files(source);page.wait_for_timeout(1000)
         page.get_by_role('button',name='准备图片并预览',exact=True).click()
         expect(page.get_by_role('textbox',name='任务编号（保留此编号可恢复）',exact=True)).not_to_have_value('',timeout=240000)
-        jobid=page.get_by_role('textbox',name='任务编号（保留此编号可恢复）',exact=True).input_value();job=ROOT/'outputs/benchmark500/geospatial'/jobid
+        jobid=page.get_by_role('textbox',name='任务编号（保留此编号可恢复）',exact=True).input_value();job=ROOT/'outputs/full-merged-finetune-prefetch1-test/geospatial'/jobid
         page.screenshot(path=str(UI/'prepared.png'),full_page=True)
         page.get_by_role('button',name='开始或继续扫描',exact=True).click()
         deadline=time.time()+240

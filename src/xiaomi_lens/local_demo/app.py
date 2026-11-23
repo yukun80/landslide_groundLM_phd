@@ -4,7 +4,7 @@ from html import escape
 from pathlib import Path
 import gradio as gr
 from PIL import Image
-from .service import ROOT,DATA,OUT,SERVICE,PROMPT,bundle
+from .service import ROOT,DATA,OUT,SERVICE,PROMPT,bundle,test_rows,eval_contract
 from .boxes import presentation,view_path
 from .geopage import add_page,box_text
 from ..train.data.domain import jsonlines,NAMES
@@ -25,7 +25,10 @@ def result_table(headers, rows):
  return '<div style="max-height:480px;overflow:auto"><table><thead><tr>'+head+'</tr></thead><tbody>'+body+'</tbody></table></div>'
 
 def make_app():
- rows=jsonlines(DATA/'samples.jsonl'); byid={r['id']:r for r in rows};ids=list(byid)
+ contract=eval_contract()
+ if (OUT/'contract.json').exists() and json.loads((OUT/'contract.json').read_text())!=contract:
+  raise ValueError('批量结果与当前模型或测试清单不一致')
+ rows=test_rows(); byid={r['id']:r for r in rows};ids=list(byid)
  recent_results={}
  def cached(signature):
   entry=recent_results.get(signature)
@@ -42,33 +45,38 @@ def make_app():
  def move(source,key,offset):
   keys=[r['id'] for r in rows if source=='全部' or r['source']==source]
   return keys[(keys.index(key)+offset)%len(keys)]
- def display(key):
-  r=byid[key];folder=OUT/'batch'/key
-  result=json.loads((folder/'result.json').read_text()) if (folder/'result.json').exists() else None
-  vf=OUT/'localization'/key
+ def display(key,prompt,history):
+  r=byid[key]
+  saved=history.get((key,prompt))
+  formal=prompt==PROMPT and (OUT/'contract.json').exists()
+  folder=Path(saved) if saved else OUT/'batch'/key
+  relevant=bool(saved or formal)
+  result=json.loads((folder/'result.json').read_text()) if relevant and (folder/'result.json').exists() else None
+  vf=folder/'localization' if saved else OUT/'localization'/key
   if result and not (vf/'boxes.json').exists():presentation(ROOT/r['images'][-1],folder,vf)
   coordinates=box_text(json.loads((vf/'boxes.json').read_text())) if result else ''
   return (str(ROOT/r['images'][-1]),[str(ROOT/p) for p in r['images'][:-1]],str(ROOT/r['mask']),
    str(folder/'overlay.png') if result else None,str(folder/'mask.png') if result else None,
-   result['answer'] if result else '尚无批量结果，可点击推理。',result['derived_description'] if result else '',
-   result_notes(result) if result else '',
-   str(folder/'result.zip') if (folder/'result.zip').exists() else None,str(vf) if result else '',coordinates,str(vf/'localization.zip') if result else None)
+   result['answer'] if result else '该模型和问题暂无结果，请点击开始推理。',result['derived_description'] if result else '',
+   (f'第 {contract["best_epoch_number"]} 轮最佳模型'+'\n'+result_notes(result,bool(saved))) if result else '',
+   str(folder/'result.zip') if result and (folder/'result.zip').exists() else None,str(vf) if result else '',coordinates,str(vf/'localization.zip') if result else None)
  def check_batch():
   status=OUT/'status.json';pidfile=OUT/'batch-process.json'
   if status.exists() and pidfile.exists() and json.loads(status.read_text()).get('state')=='running':
    try:os.kill(json.loads(pidfile.read_text())['pid'],0)
    except ProcessLookupError:return
    raise gr.Error('批量检查仍在运行，请稍后再做交互预测；已完成样本可直接浏览。')
- def infer_sample(key,prompt,request:gr.Request):
+ def infer_sample(key,prompt,history,request:gr.Request):
   if not prompt.strip():raise gr.Error('请填写问题。')
-  signature=('sample',request.session_hash or uuid.uuid4().hex,key,prompt)
-  previous=cached(signature)
-  if previous:return previous
-  check_batch()
-  folder=OUT/'interactive'/uuid.uuid4().hex
-  result=SERVICE.run(byid[key],folder,prompt)
-  vf=folder/'localization';coords=presentation(ROOT/byid[key]['images'][-1],folder,vf)
-  return remember(signature,(str(folder/'overlay.png'),str(folder/'mask.png'),result['answer'],result['derived_description'],result_notes(result,True),bundle(folder),str(vf),box_text(coords),str(vf/'localization.zip')))
+  signature=('sample',request.session_hash,key,prompt)
+  saved=cached(signature)
+  if not saved:
+   check_batch()
+   folder=OUT/'interactive'/uuid.uuid4().hex
+   SERVICE.run(byid[key],folder,prompt)
+   bundle(folder)
+   saved=remember(signature,str(folder))
+  return {**history,(key,prompt):saved}
  def upload(optical,mode,aux1,aux2,prompt,request:gr.Request):
   if not optical:raise gr.Error('请上传光学图片。')
   if not prompt.strip():raise gr.Error('请填写问题。')
@@ -101,13 +109,23 @@ def make_app():
  def batch_results():
   summary=json.loads((OUT/'summary.json').read_text()) if (OUT/'summary.json').exists() else {}
   records=json.loads((OUT/'results.json').read_text()) if (OUT/'results.json').exists() else []
+  if not (OUT/'results.json').exists():
+   for saved in (OUT/'batch').glob('*/result.json'):
+    item=json.loads(saved.read_text())
+    records.append(dict(item,source=byid[item['id']]['source']))
+  records.sort(key=lambda item:item['iou'])
   failures=json.loads((OUT/'failures.json').read_text()) if (OUT/'failures.json').exists() else []
-  names={'GDCLD':'高分辨率光学','landslide4sense':'多光谱','multimodal-landslide-dataset':'InSAR与光学多模态','all':'总体'}
+  names={'GDCLD':'高分辨率光学','landslide4sense':'多光谱','multimodal-landslide-dataset':'InSAR与光学多模态','all':'全部图片平均'}
   summary_rows=[[names.get(k,k),v['count'],round(v['mean_iou']*100,2) if v['mean_iou'] is not None else None,v['missed_pixels'],v['extra_pixels'],v['text_region_conflicts'],v['truncated'],round(v['mean_seconds'],2) if v['mean_seconds'] is not None else None] for k,v in summary.items()]
-  return result_table(['来源','样本数','区域重合（%）','漏画像素','多画像素','文字区域不一致','回答截断','平均耗时（秒）'],summary_rows),result_table(['样本编号','来源','区域重合','回答截断','文字区域冲突'],[[r['id'],r['source'],round(r['iou'],4),'是' if r['truncated'] else '否','是' if r['text_mask_conflict'] else '否'] for r in records]),result_table(['失败样本','原因'],[[r['id'],r['error']] for r in failures]),str(OUT/'all_results.zip') if (OUT/'all_results.zip').exists() else None
+  status=json.loads((OUT/'status.json').read_text()) if (OUT/'status.json').exists() else {}
+  overall=summary.get('all',{}).get('source_mean_iou')
+  progress=f'已成功 {status.get("success",0)} / {len(rows)} 张，失败 {status.get("failed",0)} 张。'
+  if overall is not None:progress+=f' 三个来源等权平均区域重合：{overall:.2%}。'
+  return progress+result_table(['来源','样本数','区域重合（%）','漏画像素','多画像素','文字区域不一致','回答截断','平均耗时（秒）'],summary_rows),result_table(['样本编号','来源','区域重合','回答截断','文字区域冲突'],[[r['id'],r['source'],round(r['iou'],4),'是' if r['truncated'] else '否','是' if r['text_mask_conflict'] else '否'] for r in records]),result_table(['失败样本','原因'],[[r['id'],r['error']] for r in failures]),str(OUT/'all_results.zip') if (OUT/'all_results.zip').exists() else None
  with gr.Blocks(title='滑坡识别与描述') as app:
-  gr.Markdown('# 滑坡识别与描述\n使用第10轮最佳微调模型。标准标注仅供对照，模型只接收图片和问题。\n独立测试集只含有滑坡的图片；不能据此判断无滑坡场景的误报。')
+  gr.Markdown(f'# 滑坡识别与描述\n使用第{contract["best_epoch_number"]}轮最佳微调模型，测试集共{len(rows)}张。标准标注仅供对照，模型只接收图片和问题。\n本轮测试集只含有滑坡的图片；不能据此判断无滑坡场景的误报。')
   with gr.Tab('样本测试'):
+   history=gr.State({})
    with gr.Row():
     source=gr.Dropdown(['全部']+NAMES,value='全部',label='数据来源')
     key=gr.Dropdown(ids,value=ids[0],label='样本编号（可输入搜索）',filterable=True)
@@ -126,10 +144,10 @@ def make_app():
    coords=gr.Textbox(label='定位框原图位置',lines=4);boxdl=gr.File(label='下载定位框与图片')
    for change in [vf,sm,sb]:change.change(view_path,[vf,sm,sb],[overlay])
    outputs=[optical,aux,truth,overlay,mask,answer,derived,score,download,vf,coords,boxdl]
-   source.change(choose,[source],[key]);key.change(display,[key],outputs)
+   source.change(choose,[source],[key]);gr.on([key.change,prompt.change], display,[key,prompt,history],outputs)
    prev.click(lambda s,k:move(s,k,-1),[source,key],[key]);nxt.click(lambda s,k:move(s,k,1),[source,key],[key])
-   run.click(infer_sample,[key,prompt],[overlay,mask,answer,derived,score,download,vf,coords,boxdl],concurrency_limit=1,concurrency_id='model',trigger_mode='once')
-   app.load(display,[key],outputs)
+   run.click(infer_sample,[key,prompt,history],[history],concurrency_limit=1,concurrency_id='model',trigger_mode='once').then(display,[key,prompt,history],outputs)
+   app.load(display,[key,prompt,history],outputs)
   with gr.Tab('上传测试'):
    gr.Markdown('TIF请使用旁边的“TIF整图与地理坐标”页面。上传已制作好的显示图片。辅助图须与光学图同区域、同尺寸；程序不猜测原始遥感波段。')
    mode=gr.Radio(['仅光学','光学＋近红外/短波红外','光学＋InSAR＋高程'],value='仅光学',label='输入类型')
@@ -145,7 +163,7 @@ def make_app():
   add_page()
   with gr.Tab('批量结果'):
    refresh=gr.Button('刷新批量结果');summary=gr.HTML(label='分来源与总体成绩')
-   table=gr.HTML(label='逐条结果')
+   table=gr.HTML(label='逐条结果（重合得分从低到高）')
    failed=gr.HTML(label='失败样本（空表表示没有失败）');allzip=gr.File(label='下载全部结果')
    refresh.click(batch_results,outputs=[summary,table,failed,allzip]);app.load(batch_results,outputs=[summary,table,failed,allzip])
  return app

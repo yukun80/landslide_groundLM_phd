@@ -2,14 +2,10 @@
 
 [返回总览](README.md) · [上一步](inference.md) · [下一步](validation.md)
 
-旧对照流程比较原始模型、光学微调模型、多图微调模型。
-[当前多轮训练](stable-training.md)仅比较初始模型和多图微调模型，使用独立锁定记录；
-评测入口通过 `--lock` 指定该记录，不能复用旧实验锁定文件。
-每轮仅使用val进行模型选择；正式训练全部完成并锁定后，才运行test。
+本轮从验证集选择最佳模型并核验权重。测试集使用固定问题，结果与手动推理分别保存。
 
 ```bash
-scripts/domain.sh eval/domain.py --split val --output outputs/baseline-val
-scripts/domain.sh eval/domain.py --checkpoint outputs/multiview/best.pt --split val --output outputs/multiview-check
+scripts/full_dataset.sh tools/run_full_test.py
 ```
 
 区域评分排除无效像素，分别记录重合、漏掉、多画的像素数。

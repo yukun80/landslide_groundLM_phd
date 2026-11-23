@@ -27,28 +27,4 @@ benchmark图片本身为224×224，显示放大不恢复原始分辨率。
 
 ## 实际检查与证据
 
-[本次完整核对记录](../../outputs/benchmark500/verification.json)。页面下载的整包与保存文件完全一致，共含2004份文件。
-
-- [数据核对](../../outputs/benchmark500/data-check.json)：500份数据与旧1000条排重。
-- [模型核对](../../outputs/benchmark500/model-check.json)：最佳权重及12份配套文件符合记录。
-- [输入检查](../../outputs/benchmark500/input-check.json)：三类真实输入、固定与自定义问题、标准答案隔离。
-- [继续读取检查](../../outputs/benchmark500/resume-check.json)：禁用显卡复用500条，2000份回答及图片未改变。
-- [完整成绩](../../outputs/benchmark500/summary.json)、[逐条结果](../../outputs/benchmark500/results.json)、[失败清单](../../outputs/benchmark500/failures.json)。
-- [页面实测](../../outputs/benchmark500/ui-check/live-check.json)：样本切换、筛选、真实预测、连续点击、三图上传及下载。
-
-[异常输入检查](../../outputs/benchmark500/ui-check/error-check.json)已实际验证缺少光学图、缺少辅助图、损坏文件的提示；尺寸不符也已拒绝。
-
-原始开源代码保持不变，来源数据与模型只读；固定批量和自定义结果分开保存。
-
-## 逐图抽查
-
-Codex实际查看每来源固定10条，共30条的光学图、标注、预测及回答。
-[复核状态](../../outputs/benchmark500/batch/review/status.json)和逐条结论：
-[光学](../../outputs/benchmark500/batch/review/codex-GDCLD.json)、
-[多光谱](../../outputs/benchmark500/batch/review/codex-landslide4sense.json)、
-[多模态](../../outputs/benchmark500/batch/review/codex-multimodal.json)。
-
-既有主体区域较吻合的样本，也有完全漏检或画错位置的样本。
-例如GDCLD 00009轮廓较好，但回答面积和分布仍不符；多模态loess 002656没有画出区域却声称存在滑坡。
-这些是模型查看图片后的复核记录，尚未经过人工专家逐图确认。
-辅助图未逐图复核，抽查答案没有辅助观测解释，不能据此认定模型已经有效利用辅助信息。
+旧模型及本次历史评测的逐张输出已清理。当前模型与测试清单见[启动与使用](usage.md)。

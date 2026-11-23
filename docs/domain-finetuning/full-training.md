@@ -2,13 +2,13 @@
 
 [返回领域微调](README.md) · [数据范围](full-dataset/description-audit.md)
 
-从项目根目录手动运行以下命令。使用项目内小米初始权重，每次 8 张，每 8 张更新一次，第一轮学习区域，后续联合学习区域和文字。最多 20 轮，沿用现有提前停止规则。训练 15,347 张，每轮验证 1,512 张，锁定最佳模型后再使用测试集。使用的是 12,392 条外观仍待确认的合并版。
+本轮已完成；以下是实际使用的命令。独立重训时指定新的输出目录。使用项目内小米初始权重，每次 8 张，每 8 张更新一次，第一轮学习区域，后续联合学习区域和文字。最多 20 轮，沿用现有提前停止规则。训练 15,347 张，每轮验证 1,512 张，锁定最佳模型后再使用测试集。使用的是 12,392 条外观仍待确认的合并版。
 
 ```bash
-scripts/full_dataset.sh train.py --dataset-dir datasets/landslide_lens_full_positive_v1 --use-merged-descriptions --micro-batch 8 --retain-layers 7 --prefetch-batches 0 --epochs 20 --early-stop --output outputs/full-merged-finetune
+scripts/full_dataset.sh train.py --dataset-dir datasets/landslide_lens_full_positive_v1 --use-merged-descriptions --micro-batch 8 --retain-layers 7 --prefetch-batches 1 --epochs 20 --early-stop --output outputs/full-merged-finetune-prefetch1
 ```
 
-完整一轮保存后，中断恢复用同一命令并在末尾追加 `--resume outputs/full-merged-finetune/last.pt`。首轮尚无保存点时，可追加 `--restart-incomplete` 从头重跑首轮。
+完整一轮保存后，中断恢复用同一命令并在末尾追加 `--resume outputs/full-merged-finetune-prefetch1/last.pt`。首轮尚无保存点时，可追加 `--restart-incomplete` 从头重跑首轮。
 
 ## RTX 4090 D 实测
 
@@ -27,7 +27,7 @@ scripts/full_dataset.sh train.py --dataset-dir datasets/landslide_lens_full_posi
 
 另测每批 4 张、全部保留中间结果，整卡只剩 20 MiB 时停止。相对保守的备选为每批 8 张、保留 0 层，适用于新开训练时显存被更多程序占用。恢复已有训练应保持原参数。
 
-推荐档还打乱三个来源，实际跑完首轮并在新进程恢复联合训练。尾批 1 张正常更新，累计完成 8 次更新。混合试跑整卡峰值 19.86 GiB，最低空闲 3.72 GiB，验证阶段进程分配峰值 9.90 GiB。真实混合输入的像素、文字与标注已和逐张读取对照。试跑只验证资源和流程。结果记录在本地 `outputs/full-vram-probe/`。
+推荐档还打乱三个来源，实际跑完首轮并在新进程恢复联合训练。尾批 1 张正常更新，累计完成 8 次更新。混合试跑整卡峰值 19.86 GiB，最低空闲 3.72 GiB，验证阶段进程分配峰值 9.90 GiB。真实混合输入的像素、文字与标注已和逐张读取对照。试跑只验证资源和流程。本次历史试跑输出已清理。
 
 ## 提前准备下一批图片的对照
 
@@ -44,6 +44,4 @@ scripts/full_dataset.sh train.py --dataset-dir datasets/landslide_lens_full_posi
 
 三个来源的输入逐项相同，1 张与 3 张尾批、异常样本定位、提前退出均通过检查。使用全量合并版入口另跑通两个短测阶段，首轮只有画区域部分发生更新；联合阶段同时更新语言和画区域部分。提前准备模式在独立进程中成功从首轮保存点恢复，恢复试跑整卡最低空闲 1.13 GiB，单独记录。
 
-采用新方式要求联合训练提速至少 10%、首轮速度保持、连续试跑最低空闲至少 2 GiB，且预测差异在原方式重复运行的波动范围内。联合阶段对三张图逐像素比较，两种方式两两配对的差异中位数为 3.58%，原方式内部配对最大为 0.37%。加速有效，但预测一致性未达约定，正式命令保留原方式。这个检查度量两次预测有多不同；三张图不足以判定全量训练后的精度高低。
-
-详细记录位于本地 `outputs/prefetch-comparison/comparison.json`。恢复试跑另见同目录的 `including-resume.json`。只保留对照所需的小型记录和样本清单。
+采用新方式要求联合训练提速至少 10%、首轮速度保持、连续试跑最低空闲至少 2 GiB，且预测差异在原方式重复运行的波动范围内。联合阶段对三张图逐像素比较，两种方式两两配对的差异中位数为 3.58%，原方式内部配对最大为 0.37%。加速有效，但预测一致性未达约定，当时按一致性标准推荐原方式；之后正式训练按效率优先采用提前准备一批。这个检查度量两次预测有多不同；三张图不足以判定全量训练后的精度高低。

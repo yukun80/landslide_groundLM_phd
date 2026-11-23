@@ -55,10 +55,6 @@ examples/train/toy/
 !/outputs/model-copy.json
 !/outputs/data-check.json
 !/outputs/environment.txt
-!/outputs/qwen-env-probe/passed.json
-!/outputs/smoke/completed.json
-!/outputs/reload-check.json
-!/outputs/history/mixed-samples-v1/archive-note.json
 
 # 权重及二进制数据：即使放在临时位置，也不随源码上传。
 *.[pP][tT]

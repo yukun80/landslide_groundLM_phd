@@ -17,17 +17,11 @@
 | eval/domain.py | 评测入口及最终评估限制 |
 | train.py | 与原项目习惯一致的训练入口 |
 | infer.py | 新图片预测入口 |
-| scripts/run_domain_experiment.sh | 顺序执行完整对照实验 |
 | tools/check_qwen_environment.py | 三类样本训练、保存重载与预测兼容性检查 |
 | tools/check_domain_reload.py | 比较保存前后自由预测 |
-| tools/lock_domain_models.py | 锁定正式模型和最终样本 |
-| tools/domain_auxiliary_check.py | 在val检查辅助图片作用 |
-| tools/report_domain_results.py | 汇总结果及审阅图片页 |
 | examples/domain_predict.sh | 真实多模态样本调用演示 |
 | tools/review_description_samples.py | 限定533条描述的逐图复核、写回和证据检查 |
 | src/xiaomi_lens/description_v2/visual_review.py | 本地视觉推理、逐句复核、保守删句和范围核对 |
-| scripts/train_stable.sh | 本轮单版本多轮训练及恢复入口 |
-| tools/run_stable_finetuning.py | 独立运行目录、阶段检查、模型锁定及最终对照 |
 | tools/test_domain_stopping.py | 停止与恢复规则测试 |
 | src/xiaomi_lens/train/stopping.py | 明显进步计数、最低轮次及停止原因 |
 | src/xiaomi_lens/train/run_review.py | 每轮固定30条图文对照，初始标为未查看 |
