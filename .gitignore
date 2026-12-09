@@ -30,6 +30,7 @@ dist/
 !.env.template
 
 # 数据、下载的模型和运行产物；不能写 data/，源码中也有这个目录名。
+参考文献/
 datasets/
 /data/
 /Xiaomi-Lens-0-raw/data/
