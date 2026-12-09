@@ -17,3 +17,4 @@
 - [全量正样本制作与逐图文字](docs/domain-finetuning/full-dataset/README.md)
 
 - [全量测试集与本地推理页面](docs/local-inference/README.md)
+- [多源遥感滑坡双模态 RAG 统一框架](docs/rag_framework_usage.md)

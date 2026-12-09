@@ -134,6 +134,7 @@ examples/train/toy/
 *.png
 *.jpg
 *.tif
+*.pdf
 
 # 压缩包、日志、编辑器与系统杂项。
 *.[zZ][iI][pP]

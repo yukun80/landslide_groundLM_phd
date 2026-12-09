@@ -22,3 +22,4 @@
 最外层 docs 是新增文档的统一位置；算法目录内的 docs 是原项目展示网站。
 
 - [全量测试集与本地推理页面](local-inference/README.md)
+- [多源遥感滑坡双模态 RAG 统一框架](rag_framework_usage.md)

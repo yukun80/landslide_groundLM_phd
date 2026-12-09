@@ -18,6 +18,56 @@ from .description_checks import consistency_issues, answer_presence
 BASE = ROOT / "checkpoints/Xiaomi-Lens-0"
 CONFIG = json.loads((Path(__file__).parent / "train/configs/domain.json").read_text())
 PROMPT = "请识别最后一张光学遥感图片中的滑坡区域，用中文简短说明位置、面积比例以及看得清的颜色、形状或纹理，并输出区域标记。前面的图片如有则是同一区域的辅助观测，仅补充能可靠对应目标或邻近区域的局部差异；看不清时不要推测。没有滑坡时请明确回答未检测到滑坡区域。不要推测灾害成因、风险、活动性或位移速度，不把亮度直接解释为形变大小。"
+STRUCTURED_RAG_PROMPT = (
+    "请结合前面的辅助观测图（InSAR编码相对图、DEM地形图）与最后一张光学遥感图，完成滑坡识别、规范表述与周边环境研判。"
+    "注意：低海拔区域的全局拉伸DEM灰度图偏暗属正常现象，不等于图像无效；仅当最后一张光学遥感图出现大面积缺失/厚云遮挡且辅助观测严重失相干导致证据不足时，才在[判断状态]写“无法判断（证据不足）”。"
+    "严禁编造降雨/地震成因、风险等级或具体mm/yr形变速率。"
+    "请先完整填写前四项文字内容，最后再输出[定位区域]：\n"
+    "[形态部位] 用1～2句简短说明滑坡在光学图中的位置（九宫格）、连续或多块分布、可见色调或地形形态；无滑坡或无法判断时如实说明。\n"
+    "[周边环境] 仅描述光学图中清晰可见的道路、房屋、水系或农田邻近关系；看不清时写“周边未见明显人工设施或无法辨认”。\n"
+    "[证据依据] 简述光学、DEM、InSAR各自提供的可见依据或局限。\n"
+    "[判断状态] 从以下三项中严格选一：可判断：检测到滑坡 / 可判断：未检测到滑坡 / 无法判断（证据不足）\n"
+    "[定位区域] 仅当存在滑坡时输出 <bbox>[x1, y1, x2, y2]</bbox><|mask|>，无滑坡或无法判断时写“无”。"
+)
+
+
+def compose_rag_prompt(
+    physical_summary=None,
+    retrieved_rules=None,
+    retrieved_cases=None,
+    use_phys_summary=False,
+    use_rule_rag=False,
+    use_case_rag=False,
+    structured_output=True,
+):
+    """按消融开关组装统一 Prompt；与底层模型张量零耦合，便于迁移至 Qwen3.5-4B。"""
+    if not structured_output:
+        return PROMPT, {"structured_output": False, "sections": ["native_prompt"]}
+    blocks = [STRUCTURED_RAG_PROMPT]
+    sections = ["structured_base"]
+    if use_phys_summary and physical_summary:
+        blocks.append(f"【显式物理统计摘要】\n{physical_summary}")
+        sections.append("physical_summary")
+    if use_rule_rag and retrieved_rules:
+        rule_lines = [
+            f"- [{r.get('rule_id', 'RULE')}] {r.get('title', '')}：{r.get('rule_text', '')}"
+            for r in retrieved_rules
+        ]
+        blocks.append("【检索到的地学解译规则】\n" + "\n".join(rule_lines))
+        sections.append("rule_rag")
+    if use_case_rag and retrieved_cases:
+        case_lines = [
+            f"- [{c.get('case_id', 'CASE')} | {c.get('case_type', '')}] {c.get('summary_text', '')}"
+            for c in retrieved_cases
+        ]
+        blocks.append("【相似典型案例原型（仅作方法参考，须以当前图像为准）】\n" + "\n".join(case_lines))
+        sections.append("case_rag")
+    return "\n\n".join(blocks), {
+        "structured_output": True,
+        "sections": sections,
+        "n_rules": len(retrieved_rules) if (use_rule_rag and retrieved_rules) else 0,
+        "n_cases": len(retrieved_cases) if (use_case_rag and retrieved_cases) else 0,
+    }
 
 
 def seed_all(seed=CONFIG["seed"]):
@@ -114,7 +164,15 @@ def images_for(row, rgb_only=False):
     return images
 
 
-def build(processor, row, rgb_only=False, training=False, prompt=None, device="cuda"):
+def build(
+    processor,
+    row,
+    rgb_only=False,
+    training=False,
+    prompt=None,
+    device="cuda",
+    max_seq_len=None,
+):
     images = images_for(row, rgb_only)
     messages = [
         {
@@ -130,8 +188,9 @@ def build(processor, row, rgb_only=False, training=False, prompt=None, device="c
     batch = processor(
         text=[text], images=images, return_tensors="pt", add_special_tokens=False
     )
-    if batch["input_ids"].shape[1] > CONFIG["maximum_sequence_length"]:
-        raise ValueError("样本过长，不允许静默截断")
+    limit = CONFIG["maximum_sequence_length"] if max_seq_len is None else int(max_seq_len)
+    if batch["input_ids"].shape[1] > limit:
+        raise ValueError(f"样本过长（{batch['input_ids'].shape[1]} > {limit}），不允许静默截断")
     if training:
         prefix_ids = processor(
             text=[prefix], images=images, return_tensors="pt", add_special_tokens=False
@@ -216,20 +275,40 @@ def save_checkpoint(path, model, optimizer, epoch, step, rgb_only, extra=None):
 
 
 @torch.inference_mode()
-def predict(model, processor, row, outdir, rgb_only=False, max_tokens=None, prompt=None):
+def predict(
+    model,
+    processor,
+    row,
+    outdir,
+    rgb_only=False,
+    max_tokens=None,
+    prompt=None,
+    max_seq_len=None,
+):
     """只在实际预测时进入显卡环境，CPU图片检查导入本文件不会占用显卡。"""
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        return _predict_impl(model, processor, row, outdir, rgb_only, max_tokens, prompt)
+        return _predict_impl(
+            model, processor, row, outdir, rgb_only, max_tokens, prompt, max_seq_len
+        )
 
 
-def _predict_impl(model, processor, row, outdir, rgb_only=False, max_tokens=None, prompt=None):
+def _predict_impl(
+    model,
+    processor,
+    row,
+    outdir,
+    rgb_only=False,
+    max_tokens=None,
+    prompt=None,
+    max_seq_len=None,
+):
     """自由生成后只解码回答里的区域标记；不借用标准答案或真实区域。"""
     max_tokens = CONFIG["maximum_answer_tokens"] if max_tokens is None else max_tokens
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     model.eval()
     t = time.monotonic()
-    inputs = build(processor, row, rgb_only, prompt=prompt)
+    inputs = build(processor, row, rgb_only, prompt=prompt, max_seq_len=max_seq_len)
     ids = model.generate(
         **inputs, max_new_tokens=max_tokens, do_sample=False, use_cache=True
     )
@@ -286,6 +365,7 @@ def _predict_impl(model, processor, row, outdir, rgb_only=False, max_tokens=None
         "answer_target_present": answer_presence(text, len(positions)),
         "derived_description": describe(union),
         "seconds": time.monotonic() - t,
+        "prompt_tokens": int(n),
         "generated_tokens": len(completion[0]),
         "truncated": len(completion[0]) >= max_tokens,
         "prediction_positive": bool(union.any()),

@@ -1,0 +1,70 @@
+# 多源遥感滑坡精细解译与双模态 RAG 统一消融配置
+checkpoint: outputs/full-merged-finetune-prefetch1/best.pt
+benchmark_path: datasets/pilot_benchmark_gemini4/benchmark.json
+fallback_candidates_path: datasets/pilot_benchmark_gemini4/pilot_candidates.jsonl
+physical_stats_cache: datasets/pilot_benchmark_gemini4/physical_stats_cache.json
+rules_path: datasets/pilot_benchmark_gemini4/rag/rules.json
+cases_path: datasets/pilot_benchmark_gemini4/rag/cases.json
+output_dir: outputs/exp_pilot_rag
+
+runtime:
+  seed: 20261209
+  rgb_only: false
+  max_new_tokens: 320
+  max_seq_len: 4096
+
+retrieval:
+  top_k_rules: 3
+  top_k_cases: 2
+  weight_phys: 0.55
+  weight_vis: 0.45
+
+presets:
+  baseline0:
+    label: "Baseline 0 (多图基线)"
+    use_phys_summary: false
+    use_rule_rag: false
+    use_case_rag: false
+    structured_output: true
+
+  baseline0_native:
+    label: "Baseline 0 Native (原单句Prompt对照)"
+    use_phys_summary: false
+    use_rule_rag: false
+    use_case_rag: false
+    structured_output: false
+
+  baseline1:
+    label: "Baseline 1 (+显式物理摘要)"
+    use_phys_summary: true
+    use_rule_rag: false
+    use_case_rag: false
+    structured_output: true
+
+  exp_a:
+    label: "Exp A (+物理摘要 +地学规则RAG)"
+    use_phys_summary: true
+    use_rule_rag: true
+    use_case_rag: false
+    structured_output: true
+
+  exp_b:
+    label: "Exp B (+物理摘要 +典型案例RAG)"
+    use_phys_summary: true
+    use_rule_rag: false
+    use_case_rag: true
+    structured_output: true
+
+  full:
+    label: "Full (+物理摘要 +双模态RAG协同)"
+    use_phys_summary: true
+    use_rule_rag: true
+    use_case_rag: true
+    structured_output: true
+
+core_ablation_order:
+  - baseline0
+  - baseline1
+  - exp_a
+  - exp_b
+  - full

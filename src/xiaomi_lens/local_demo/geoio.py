@@ -94,3 +94,20 @@ def geographic_box(pixel_xyxy, meta):
         out.update(geographic_status='成功',wgs84_geometry={'type':'MultiPolygon','coordinates':[mapping(p)['coordinates'] for p in pieces]},wgs84_bounds_parts=[list(p.bounds) for p in pieces])
     except Exception as e:out.update(geographic_status='经纬度转换失败',geographic_error=str(e))
     return out
+
+
+def read_single_band(path):
+    """读取单波段数值栅格（如 DEM/InSAR TIF）或灰度图，返回 (float32数组, 有效掩码, affine六参数)。"""
+    path = Path(path)
+    if path.suffix.lower() in ('.tif', '.tiff'):
+        with rasterio.open(path) as d:
+            arr = d.read(1).astype(np.float32)
+            valid = (d.read_masks(1) > 0) & np.isfinite(arr)
+            if d.nodata is not None and math.isfinite(float(d.nodata)):
+                valid &= arr != float(d.nodata)
+            gt = list(d.transform)[:6] if d.transform is not None else None
+            return arr, valid, gt
+    with Image.open(path) as im:
+        arr = np.asarray(im.convert('L'), dtype=np.float32)
+    valid = np.isfinite(arr) & (arr > 0)
+    return arr, valid, None
