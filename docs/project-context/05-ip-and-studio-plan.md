@@ -2,7 +2,12 @@
 
 [返回共享上下文](README.md) · [上一节：多窗口协作工作流](04-agent-workflow.md)
 
-> **当前状态（2026-12-12）**：[GeoHazard Studio V1.0](../../apps/geohazard_studio/README.md) 已完成 12 例本地流程验证，形成 24 个预览视图。外部地图与模型服务、人工审核及独立事件核验尚未完成，详见[验收报告](../../apps/geohazard_studio/docs/acceptance-report.md)。
+|**2026-12-12 的阶段记录**|本机验证范围|
+|---|---|
+|[GeoHazard Studio V2.0](../../apps/geohazard_studio/README.md)|24 例离线流程，5 例疑似重叠隔离。v1 收入 19 例，v2 仅为 3 例自动化流程测试。外部模型、专家审核和独立区域核验待完成。[V2 验收](../../apps/geohazard_studio/docs/acceptance-report-v2.md)|
+|[V1 历史验收](../../apps/geohazard_studio/docs/acceptance-report.md)|12 例、24 个预览视图。历史数据保留。|
+
+当前工作台支持逐实例修订、撤销、原始对比和替换。每次变更都要重新核对统计、编号图、文字及已收录案例。OSM 默认关闭，纯光学与无坐标样本可继续生产。来源级声明只作为人工复核依据。详见[批处理与版本](../../apps/geohazard_studio/docs/batch-pipeline.md)。
 
 ## 一、1 项发明专利 + 2 项软件著作权工程边界
 

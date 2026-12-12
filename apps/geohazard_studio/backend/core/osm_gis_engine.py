@@ -7,19 +7,25 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-import cv2
 import geopandas as gpd
 import httpx
 import numpy as np
 from affine import Affine
 from pyproj import CRS, Transformer
-from rasterio.features import shapes
 from shapely.geometry import LineString, Polygon, mapping, shape
 from shapely.ops import transform
 
-from backend.core.raster_engine import mask, observed, read, stats, terrain
+from backend.core.instance_engine import extract
+from backend.core.raster_engine import (
+    instance_pixels,
+    mask,
+    observed,
+    read,
+    stats,
+    terrain,
+)
 from backend.schemas import AtomicFacts, SampleRecord
-from backend.settings import WORK, digest, write_json
+from backend.settings import WORK, digest, offline, write_json
 
 
 def vector_path(sample: SampleRecord) -> Path:
@@ -56,6 +62,8 @@ def fetch(sample: SampleRecord) -> dict:
             "status": "cached",
             "count": len(json.loads(target.read_text())["features"]),
         }
+    if offline():
+        return {"status": "offline", "message": "离线模式，未连接外部地图"}
     bbox = ",".join(map(str, bounds(sample)))
     query = (
         "[out:json][timeout:12];("
@@ -185,7 +193,14 @@ def upload(sample: SampleRecord, name: str, content: bytes) -> int:
 
 def vectors(sample: SampleRecord) -> dict:
     if sample.footprint:
-        for file in [vector_path(sample), cache_path(sample)]:
+        files = [vector_path(sample)]
+        if not sample.mask_revision_hash or sample.osm_status not in (
+            "disabled_by_config",
+            "skipped_no_crs",
+            "offline",
+        ):
+            files.append(cache_path(sample))
+        for file in files:
             if file.exists():
                 return json.loads(file.read_text())
     return {"features": [], "source": None}
@@ -257,19 +272,23 @@ def descent(
 def facts(sample: SampleRecord) -> AtomicFacts:
     binary = mask(sample) & observed(sample)
     rows = []
-    count, labels, boxes, centers = cv2.connectedComponentsWithStats(
-        binary.astype(np.uint8), connectivity=8
+    instances = (
+        [o for o in sample.working_instances if o.label == "landslide"]
+        if sample.mask_revision_hash
+        else extract(binary, "raw")
     )
-    for index in range(1, count):
+    for obj in instances:
+        left, top, right, bottom = obj.bbox
         rows.append(
             {
-                "id": index,
-                "pixels": int(boxes[index, 4]),
-                "center": centers[index].tolist(),
+                "id": obj.instance_id,
+                "pixels": obj.area_px,
+                "center": [(left + right) / 2, (top + bottom) / 2],
             }
         )
     result = AtomicFacts(
         sample_id=sample.id,
+        based_on_mask_hash=sample.mask_revision_hash,
         revision=sample.revision,
         available_modalities=sample.available_modalities,
         mask_pixels=int(binary.sum()),
@@ -309,17 +328,19 @@ def facts(sample: SampleRecord) -> AtomicFacts:
                     )
         if layer == "InSAR" and part["count"]:
             part["relative_shift"] = part["mean"] - float(np.median(values[usable]))
-            for row in result.instances:
-                vals = values[(labels == row["id"]) & valid]
+            for row, obj in zip(result.instances, instances):
+                vals = values[instance_pixels(sample, [obj]) & valid]
                 if vals.size:
                     row["insar_mean"] = float(np.mean(vals, dtype=np.float64))
         result.physical[layer] = part
     if not sample.crs:
+        result.geo["osm_status"] = "skipped_no_crs"
         return result
     collection = vectors(sample)
     result.geo = {
         "status": "not_loaded" if not collection["source"] else "empty",
         "source": collection["source"],
+        "osm_status": sample.osm_status,
     }
     if not collection["features"]:
         return result
@@ -337,14 +358,23 @@ def facts(sample: SampleRecord) -> AtomicFacts:
     )
     if not binary.any():
         return result
+    affine = Affine(*sample.affine)
     objects = [
-        {"geometry": shape(g), "instance": int(v)}
-        for g, v in shapes(labels, mask=binary, transform=Affine(*sample.affine))
+        {
+            "geometry": Polygon(
+                [affine * tuple(pt) for pt in part[0]],
+                [[affine * tuple(pt) for pt in ring] for ring in part[1:]],
+            ),
+            "instance": obj.instance_id,
+        }
+        for obj in instances
+        for part in obj.polygon
     ]
     groups = (
         gpd.GeoDataFrame(objects, crs=sample.crs).to_crs(local).dissolve(by="instance")
     )
     result.geo["relationships"] = distances(groups.geometry.union_all(), frame)
+    by_id = {row["id"]: row for row in result.instances}
     for idx, geom in groups.geometry.items():
-        result.instances[idx - 1]["relationships"] = distances(geom, frame)
+        by_id[idx]["relationships"] = distances(geom, frame)
     return result

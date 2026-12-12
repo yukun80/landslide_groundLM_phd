@@ -1,16 +1,19 @@
 import io
 
-import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from shapely.geometry import Polygon
 
+from backend.core.instance_engine import extract
 from backend.core.raster_engine import diverging, mask, render
 from backend.schemas import SampleRecord
 from backend.settings import WORK, digest, write_bytes
 
 
 def panel(sample: SampleRecord, scale: int = 0) -> bytes:
-    key = digest(f"{sample.id}:{sample.revision}:{sample.layers}:{scale}")
+    key = digest(
+        f"v2:{sample.id}:{sample.mask_revision_hash}:{sample.revision}:{sample.layers}:{scale}"
+    )
     file = WORK / "cache" / f"som-{key}.png"
     if file.exists():
         return file.read_bytes()
@@ -24,9 +27,11 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
         label = ImageFont.truetype("DejaVuSans.ttf", 15)
     except OSError:
         label = ImageFont.load_default(size=15)
-    pixels = mask(sample).astype(np.uint8)
-    contours = cv2.findContours(pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-    _, _, _, centers = cv2.connectedComponentsWithStats(pixels)
+    instances = (
+        sample.working_instances
+        if sample.mask_revision_hash
+        else extract(mask(sample), "raw")
+    )
     for i, view in enumerate(views):
         src = Image.open(render(sample, view, scale if view == "InSAR" else 0)).convert(
             "RGBA"
@@ -54,18 +59,31 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
                 y + (point[1] + 0.5) * size[1] / sample.height,
             )
 
-        for contour in contours:
-            line = [project(p) for p in contour[:, 0, :]]
-            draw.line(line + [line[0]], fill="#ffce37", width=2)
-        for index, center in enumerate(centers[1:], 1):
+        for obj in instances:
+            for part in obj.polygon:
+                for ring in part:
+                    draw.line(
+                        [project((p[0] - 0.5, p[1] - 0.5)) for p in ring],
+                        fill={
+                            "landslide": "#ff704f",
+                            "debris_flow": "#ec4899",
+                            "hard_negative": "#a78bfa",
+                        }[obj.label],
+                        width=2,
+                    )
+            main = max(
+                (Polygon(poly[0], poly[1:]) for poly in obj.polygon),
+                key=lambda p: p.area,
+            )
+            anchor = main.representative_point()
             draw.text(
-                project(center),
-                str(index),
+                project((anchor.x - 0.5, anchor.y - 0.5)),
+                str(obj.instance_id),
                 font=label,
                 anchor="mm",
-                fill="#ffffff",
+                fill="white",
                 stroke_width=2,
-                stroke_fill="#102533",
+                stroke_fill="#0F2942",
             )
         info = sample.layers[view]
         text = view

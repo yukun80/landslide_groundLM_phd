@@ -1,0 +1,296 @@
+import {
+  ArrowUpRight,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Layers,
+  MapPin,
+  ArrowRight,
+  RefreshCw,
+  Database,
+  AlertCircle,
+  ListChecks,
+} from "lucide-react";
+import {
+  labels,
+  Sample,
+  statuses,
+  url,
+  name,
+  fraction,
+  priorities,
+} from "./api";
+export const emptyFilters = {
+  q: "",
+  source: "",
+  status: "",
+  layer: "",
+  area: "",
+  quality: "",
+  sort: "risk",
+  split: "",
+};
+export type Filters = typeof emptyFilters;
+export type Page = {
+  items: Sample[];
+  sources: Record<string, number>;
+  counts: Record<string, number>;
+  page: number;
+  total: number;
+};
+export function SampleListPane({
+  filters,
+  change,
+  result,
+  turn,
+  open,
+  show,
+  reload,
+  start,
+}: {
+  filters: Filters;
+  change: (k: keyof Filters, v: string) => void;
+  result: Page;
+  turn: (p: number) => void;
+  open: (s: Sample) => void;
+  show: () => void;
+  reload: () => void;
+  start: () => void;
+}) {
+  const { items, counts, page } = result,
+    total = Object.values(result.sources).reduce((a, b) => a + b, 0),
+    passed = counts.passed,
+    percentage = counts.total ? Math.round((passed * 100) / counts.total) : 0;
+  const { q: search, source, status, layer, area, quality } = filters;
+  const query = (v: string) => change("q", v),
+    choose = (v: string) => change("source", v),
+    filter = (v: string) => change("status", v),
+    setLayer = (v: string) => change("layer", v),
+    setArea = (v: string) => change("area", v),
+    setQuality = (v: string) => change("quality", v);
+  return (
+    <main>
+      <div className="heading">
+        <div>
+          <div className="eyebrow">DATA LIBRARY</div>
+          <h1>
+            样本库 <span>{total}</span>
+          </h1>
+        </div>
+        <div className="row">
+          <button className="auditStart" onClick={start}>
+            <ListChecks />
+            开始核验
+          </button>
+          <button title="刷新" onClick={reload}>
+            <RefreshCw />
+          </button>
+          <button className="primary" onClick={show}>
+            <Plus />
+            导入数据
+          </button>
+        </div>
+      </div>
+      <div className="summary">
+        <div className="progress">
+          <div className="row">
+            <strong>审核进度</strong>
+            <b>{percentage}%</b>
+          </div>
+          <div className="track">
+            <div style={{ width: percentage + "%" }} />
+          </div>
+          <small>
+            {passed} / {counts.total} 已核验
+          </small>
+        </div>
+        {[
+          ["待审核", counts.pending],
+          ["含多源观测", counts.multi],
+          ["含地理坐标", counts.geo],
+          ["标记难例", counts.hard],
+        ].map(([title, count]) => (
+          <div key={title}>
+            <small>{title}</small>
+            <h2>{count}</h2>
+          </div>
+        ))}
+      </div>
+      <div className="bar">
+        <div className="tabs">
+          {["", ...Object.keys(result.sources)].map((k) => (
+            <button
+              className={k === source ? "on" : ""}
+              key={k}
+              onClick={() => choose(k)}
+            >
+              {k || "全部来源"} <span>{k ? result.sources[k] : total}</span>
+            </button>
+          ))}
+        </div>
+        <div className="search">
+          <Search />
+          <input
+            placeholder="查找区域或样本编号"
+            value={search}
+            onChange={(e) => query(e.target.value)}
+          />
+        </div>
+      </div>
+      <div className="filters">
+        <SlidersHorizontal />
+        <select
+          aria-label="审核状态"
+          value={status}
+          onChange={(e) => filter(e.target.value)}
+        >
+          <option value="">所有状态</option>
+          {statuses.map((k) => (
+            <option key={k} value={k}>
+              {labels[k]}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="模态"
+          value={layer}
+          onChange={(e) => setLayer(e.target.value)}
+        >
+          <option value="">全部图层</option>
+          {["RGB", "Before", "InSAR", "DEM", "SAR", "IR", "MS"].map((k) => (
+            <option key={k}>{k}</option>
+          ))}
+        </select>
+        <select
+          aria-label="面积"
+          value={area}
+          onChange={(e) => setArea(e.target.value)}
+        >
+          <option value="">标注占比</option>
+          <option value="0">空标注</option>
+          <option value="1">0 ~ 5%</option>
+          <option value="2">≥ 5%</option>
+        </select>
+        <select
+          aria-label="质量"
+          value={quality}
+          onChange={(e) => setQuality(e.target.value)}
+        >
+          <option value="">质量标记</option>
+          <option value="hard">难例</option>
+          <option value="warning">数据提示</option>
+          <option value="stale">内容过期</option>
+          <option value="risk">疑难优先</option>
+          <option value="pending">尚未核验</option>
+        </select>
+        <select
+          aria-label="排序"
+          value={filters.sort}
+          onChange={(e) => change("sort", e.target.value)}
+        >
+          <option value="risk">风险优先</option>
+          <option value="created">入库顺序</option>
+        </select>
+        <select
+          aria-label="数据划分"
+          value={filters.split}
+          onChange={(e) => change("split", e.target.value)}
+        >
+          <option value="">所有划分</option>
+          {["train", "val", "test"].map((k) => (
+            <option key={k} value={k}>
+              {labels[k]}
+            </option>
+          ))}
+        </select>
+        <small>共 {counts.total} 例</small>
+      </div>
+      <div className="gallery">
+        {items.map((s) => (
+          <button className="tile" key={s.id} onClick={() => open(s)}>
+            <div className="photo">
+              <img src={url(s, "RGB")} loading="lazy" alt={s.key} />
+              {s.warnings.some((k) => k.includes("无对比度")) && (
+                <span className="blank">
+                  <AlertCircle />
+                  影像无对比度 · 待核验
+                </span>
+              )}
+              <span className={"status " + s.review.status}>
+                {labels[s.review.status]}
+              </span>
+              <div className="dims">
+                {s.width} × {s.height}
+              </div>
+              <div className="open">
+                <ArrowUpRight />
+              </div>
+            </div>
+            <div className="meta">
+              <div className="row">
+                <small className={"risk r" + s.needs_review_priority}>
+                  {priorities[s.needs_review_priority]}
+                </small>
+                {s.stale && <small className="danger">内容过期</small>}
+              </div>
+              <div className="row">
+                <small>
+                  {s.source} · {labels[s.split]}
+                </small>
+                {s.crs && <MapPin size={14} />}
+              </div>
+              <strong title={s.key}>{name(s)}</strong>
+              <div className="row">
+                <div>
+                  {s.available_modalities.map((m) => (
+                    <span className={"tag " + m} key={m}>
+                      {m}
+                    </span>
+                  ))}
+                </div>
+                <small>
+                  <Layers size={13} /> {fraction(s)}
+                </small>
+              </div>
+            </div>
+          </button>
+        ))}
+      </div>
+      {!counts.total && (
+        <div className="empty">
+          <Database size={34} />
+          <h2>{total ? "没有符合条件的样本" : "导入第一组遥感影像"}</h2>
+          <button
+            onClick={() => {
+              if (!total) show();
+              else {
+                query("");
+                change("split", "");
+                filter("");
+                choose("");
+                setQuality("");
+                setArea("");
+                setLayer("");
+              }
+            }}
+          >
+            {total ? "清除筛选" : "打开导入向导"}
+            <ArrowRight />
+          </button>
+        </div>
+      )}
+      <div className="pager">
+        <button disabled={page <= 1} onClick={() => turn(page - 1)}>
+          上一页
+        </button>
+        第 {page} / {Math.max(1, Math.ceil(counts.total / 40))} 页
+        <button
+          disabled={page * 40 >= counts.total}
+          onClick={() => turn(page + 1)}
+        >
+          下一页
+        </button>
+      </div>
+    </main>
+  );
+}

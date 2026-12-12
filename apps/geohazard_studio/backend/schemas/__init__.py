@@ -30,7 +30,86 @@ class Review(BaseModel):
         return self
 
 
+Label = Literal["landslide", "debris_flow", "hard_negative"]
+PixelPolygon = list[list[list[tuple[float, float]]]]
+
+
+class Instance(BaseModel):
+    instance_id: int
+    label: Label = "landslide"
+    source: Literal["raw", "manual", "sam2", "auto_model"]
+    polygon: PixelPolygon
+    bbox: tuple[int, int, int, int]
+    area_px: int
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    replaced_from_raw: bool = False
+
+
+class Edit(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    revision: int
+    action: Literal[
+        "append",
+        "replace",
+        "subtract",
+        "union",
+        "update",
+        "delete",
+        "clear",
+        "restore",
+        "undo",
+        "redo",
+    ]
+    instance_id: int | None = None
+    label: Label | None = None
+    polygon: PixelPolygon | None = None
+    candidate: str = Field(default="", pattern="^([a-f0-9]{64})?$")
+    editor: str = Field(default="", max_length=80)
+
+
+class SourceDeclaration(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    source: str = Field(min_length=1)
+    split: Literal["train", "test", "val"]
+    prefix: str = Field(default="", max_length=200)
+    region: str = Field(min_length=1, max_length=200)
+    evidence: str = Field(min_length=1, max_length=2000)
+    reviewer: str = Field(min_length=1, max_length=80)
+    confirmed: Literal[True]
+
+
+class Derived(BaseModel):
+    based_on_mask_hash: str
+    revision: int
+    stale: bool = False
+    key: str = ""
+
+
 class SampleRecord(BaseModel):
+    version: int = 0
+    source_mask_path: str | None = None
+    working_instances: list[Instance] = []
+    mask_revision_hash: str = ""
+    replaced_from_raw: bool = False
+    undo: list[int] = []
+    redo: list[int] = []
+    derived: dict[str, Derived] = {}
+    candidate: str = ""
+    phash: str = ""
+    mask_quality_score: float = 1
+    quality_flags: list[str] = []
+    minimum_area_px: int = 1
+    needs_review_priority: int = 4
+    osm_status: str = "disabled_by_config"
+    text_pipeline_mode: str = "template"
+    provider: str = "local"
+    simulated: bool = False
+    cited_rules: dict[str, str] = {}
+    text_warning: str = ""
+    declaration: SourceDeclaration | None = None
+    reviewed_hash: str = ""
+    source_signature: str = ""
+    original_missing: bool = False
     id: str
     key: str
     source: str
@@ -58,6 +137,7 @@ class ImportRequest(BaseModel):
     source: Literal[
         "demo", "GDCLD", "mm-dataset", "GVLM", "GeoTIFF", "COCO", "LabelMe"
     ] = "demo"
+    minimum_area_px: int = Field(default=1, ge=1)
     index: str = ""
     offset: int = Field(default=0, ge=0)
     count: int = Field(default=4, ge=1, le=20)
@@ -65,6 +145,7 @@ class ImportRequest(BaseModel):
 
 
 class AtomicFacts(BaseModel):
+    based_on_mask_hash: str = ""
     sample_id: str
     revision: int
     available_modalities: list[str]

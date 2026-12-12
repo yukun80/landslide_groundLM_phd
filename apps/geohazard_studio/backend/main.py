@@ -17,7 +17,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="GeoHazard Studio", version="1.0", lifespan=lifespan)
+app = FastAPI(title="GeoHazard Studio", version="2.0", lifespan=lifespan)
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )

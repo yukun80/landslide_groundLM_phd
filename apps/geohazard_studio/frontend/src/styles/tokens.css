@@ -1,0 +1,26 @@
+:root {
+  --background: #f8fafc;
+  --surface: #fff;
+  --subtle: #f1f5f9;
+  --line: #dbe3ef;
+  --ink: #182b49;
+  --muted: #5d6f89;
+  --nav: #0f2942;
+  --sidebar: #1e3a5f;
+  --primary: #2563eb;
+  --hover: #1d4ed8;
+  --faint: #eaf1ff;
+  --accent: #93c5fd;
+  --warm: #fff4e0;
+  --warning: #854d0e;
+  --danger: #be3244;
+  --selected: #ffdc39;
+  --landslide: #ff704f;
+  --debris_flow: #ff3093;
+  --hard_negative: #b893ff;
+  --water: #37c5fa;
+  --building: #c7b5ff;
+  --road: #eef2ff;
+  --facility: #cbd5e1;
+  --shadow: 0 8px 24px rgb(15 41 66 / 7%);
+}

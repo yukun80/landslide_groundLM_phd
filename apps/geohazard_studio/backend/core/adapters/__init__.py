@@ -76,6 +76,10 @@ def create(
         source=source,
         split=split,
         paths=files,
+        original_missing="mask" not in files
+        and polygons is None
+        and not encoded_masks
+        and geojson is None,
         window=window,
     )
     describe(sample)
@@ -116,9 +120,11 @@ def create(
     return sample
 
 
-def from_list(source: str, split: str, positions: list[int]) -> list[SampleRecord]:
+def from_list(
+    source: str, split: str, positions: list[int], base: Path | None = None
+) -> list[SampleRecord]:
     multi = source == "mm-dataset"
-    base = root("MULTI_ROOT" if multi else "GDCLD_ROOT")
+    base = base or root("MULTI_ROOT" if multi else "GDCLD_ROOT")
     index = base / (
         f"list_06/{split}.txt" if multi else f"jsonl/sample_index_{split}.jsonl"
     )
@@ -127,39 +133,49 @@ def from_list(source: str, split: str, positions: list[int]) -> list[SampleRecor
         for i, line in enumerate(islice(lines, max(positions) + 1)):
             if i not in positions:
                 continue
-            if multi:
-                key = Path(line.strip()).stem
-                paths = {
-                    m: f"{folder}/{key}.tif"
-                    for m, folder in {
-                        "RGB": "rgb",
-                        "DEM": "dem",
-                        "InSAR": "insar_vel",
-                        "mask": "label",
-                    }.items()
-                }
-            else:
-                row = json.loads(line)
-                key = row["sample_key"]
-                paths = {
-                    "RGB": row["cleaned_image"],
-                    "mask": row["cleaned_mask"],
-                    "valid": row["cleaned_valid_mask"],
-                }
-            results.append(create(source, key, split, base, paths))
+            results.append(from_line(source, split, line, base))
     return results
 
 
-def scene(name: str, window: tuple) -> SampleRecord:
+def from_line(
+    source: str, split: str, line: str, base: Path, allow_missing: bool = False
+) -> SampleRecord:
+    if source == "mm-dataset":
+        key = Path(line.strip()).stem
+        paths = {
+            m: f"{folder}/{key}.tif"
+            for m, folder in {
+                "RGB": "rgb",
+                "DEM": "dem",
+                "InSAR": "insar_vel",
+                "mask": "label",
+            }.items()
+        }
+    else:
+        row = json.loads(line)
+        key = row["sample_key"]
+        paths = {
+            "RGB": row["cleaned_image"],
+            "mask": row.get("cleaned_mask", ""),
+            "valid": row["cleaned_valid_mask"],
+        }
+    if allow_missing and (
+        not paths.get("mask") or not within(base, paths["mask"]).is_file()
+    ):
+        paths.pop("mask", None)
+    return create(source, key, split, base, paths)
+
+
+def scene(name: str, window: tuple, base: Path | None = None) -> SampleRecord:
     paths = {
         "RGB": f"{name}/img2_HR.tif",
         "Before": f"{name}/img1_HR.tif",
         "mask": f"{name}/label.tif",
     }
-    return create("GVLM", name, "test", root("GVLM_ROOT"), paths, window)
+    return create("GVLM", name, "test", base or root("GVLM_ROOT"), paths, window)
 
 
-def ingest(request: ImportRequest) -> list[SampleRecord]:
+def ingest(request: ImportRequest, base: Path | None = None) -> list[SampleRecord]:
     source = request.source
     section = slice(request.offset, request.offset + request.count)
     if source == "demo":
@@ -172,11 +188,13 @@ def ingest(request: ImportRequest) -> list[SampleRecord]:
         )
     if source in ("GDCLD", "mm-dataset"):
         return from_list(
-            source, request.split, list(range(section.start, section.stop))
+            source, request.split, list(range(section.start, section.stop)), base
         )
     if source == "GVLM" and not request.index:
-        return [scene(n, (*p, 1024, 1024)) for n, p in list(SCENES.items())[section]]
-    base = root("IMPORT_ROOT")
+        return [
+            scene(n, (*p, 1024, 1024), base) for n, p in list(SCENES.items())[section]
+        ]
+    base = base or root("IMPORT_ROOT")
     index = within(base, request.index)
     if index.suffix.lower() != ".json":
         raise ValueError("请输入导入目录内的 JSON 文件名")

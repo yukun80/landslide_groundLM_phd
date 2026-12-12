@@ -8,12 +8,20 @@ import cv2
 import numpy as np
 
 from backend import db
+from backend.core import lineage
 from backend.core.llm_providers import questions, template, validate_answers
 from backend.core.osm_gis_engine import facts
 from backend.core.rag_workshop import audit, check_card, load
-from backend.core.raster_engine import mask, observed, png, read, render
+from backend.core.raster_engine import (
+    instance_pixels,
+    mask,
+    observed,
+    png,
+    read,
+    render,
+)
 from backend.schemas import AtomicFacts, BenchmarkExport, SampleRecord
-from backend.settings import WORK, digest, write_json
+from backend.settings import WORK, digest, file_hash, profile, write_json
 
 
 def subsets(sample: SampleRecord) -> list[list[str]]:
@@ -54,7 +62,11 @@ def make_tasks(
     condition = None
     conditions = []
     if "road" in f.geo.get("relationships", {}):
-        labels = cv2.connectedComponents(mask(sample).astype(np.uint8))[1]
+        labels = (
+            None
+            if sample.mask_revision_hash
+            else cv2.connectedComponents(mask(sample).astype(np.uint8))[1]
+        )
         for distance_m in (50, 100):
             eligible = [
                 r
@@ -77,7 +89,21 @@ def make_tasks(
                 ids = [r["id"] for r in objects]
                 name = f"{sample.id}/{prefix}{distance_m}.png"
                 (folder / name).write_bytes(
-                    png(np.isin(labels, ids).astype(np.uint8) * 255)
+                    png(
+                        (
+                            instance_pixels(
+                                sample,
+                                [
+                                    o
+                                    for o in sample.working_instances
+                                    if o.instance_id in ids
+                                ],
+                            )
+                            if labels is None
+                            else np.isin(labels, ids)
+                        ).astype(np.uint8)
+                        * 255
+                    )
                 )
                 conditions.append(
                     {
@@ -142,7 +168,9 @@ def make_tasks(
     }
 
 
-def export_package(samples: list[SampleRecord], mode: str) -> dict:
+def export_package(
+    samples: list[SampleRecord], mode: str, job: str = "", parent: str = ""
+) -> dict:
     if not samples:
         raise ValueError("无样本可供导出")
     rules, cases = load("rules"), load("cases")
@@ -150,7 +178,18 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
         samples = [s for s in samples if s.review.status in ("Approved", "Abstain")]
         if not samples:
             raise ValueError("未找到人工核验记录，正式导出已拦截")
-    report = audit(samples, cases)
+    versioned = mode in ("benchmark_v1", "benchmark_v2")
+    gold = mode == "benchmark_v2"
+    baseline = lineage.checked_snapshot(job, parent) if gold else {}
+    versions = {}
+    if versioned:
+        samples, report, rules, cases = lineage.selection(
+            samples, mode, rules, cases, baseline
+        )
+    elif mode == "preview" and all(s.mask_revision_hash for s in samples):
+        report = lineage.audit_scope({s.id for s in samples}, cases)
+    else:
+        report = audit(samples, cases)
     for kind, rows in [("rules", rules), ("cases", cases)]:
         for item in rows:
             check_card(kind, item)
@@ -169,6 +208,13 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
         sub = target / sample.id
         sub.mkdir()
         full_facts = facts(sample)
+        if versioned:
+            lineage.verify_derived(sample, full_facts)
+            write_json(
+                sub / "instances.json",
+                [o.model_dump() for o in sample.working_instances],
+            )
+            (sub / "som.png").write_bytes(lineage.panel(sample))
         (sub / "mask.png").write_bytes(png(mask(sample).astype(np.uint8) * 255))
         (sub / "valid.png").write_bytes(png(observed(sample).astype(np.uint8) * 255))
         for m in sample.available_modalities:
@@ -177,7 +223,8 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
             (sub / f"{m}-valid.png").write_bytes(png(valid.astype(np.uint8) * 255))
         history = db.audit(sample.id)
         write_json(sub / "audit.json", history)
-        for mods in subsets(sample):
+        versions[sample.id] = lineage.capture(sample, history)
+        for mods in [sample.available_modalities] if gold else subsets(sample):
             full = set(mods) == set(sample.available_modalities)
             view = filtered(full_facts, mods)
             mask_name = sample.id + "/mask.png"
@@ -191,7 +238,7 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
                 mask=mask_name,
                 atomic_facts=view,
                 tasks=make_tasks(view, sample, mask_name, target, full),
-                human_reviewed=full and approved,
+                human_reviewed=full and approved and not (versioned and profile),
                 audit_trail=history
                 if full
                 else [{"action": "derived", "revision": sample.revision}],
@@ -217,11 +264,36 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
                 status=sample.review.status if full else "Pending",
                 mode=mode,
             )
+            if versioned:
+                row.update(lineage.metadata(sample, gold))
+                if not full:
+                    row["text_pipeline_mode"] = "template"
+                    row["provider"] = "local"
+                    row["derived"] = {
+                        "atomic_facts": dict(
+                            sample.derived["atomic_facts"].model_dump(),
+                            key=digest(view.model_dump_json()),
+                        ),
+                        "annotations": dict(
+                            sample.derived["annotations"].model_dump(),
+                            key=digest(json.dumps(row["tasks"], sort_keys=True)),
+                        ),
+                    }
+                row["instances"] = sample.id + "/instances.json"
+                row["som"] = sample.id + "/som.png" if full else None
             row["eligible_knowledge"] = {
                 kind: [
                     item[key]
                     for item in collection
-                    if item.get("route_reviewed")
+                    if (
+                        not versioned
+                        or item[key] in sample.cited_rules
+                        or (
+                            "rag_case_sync" in sample.derived
+                            and item[key] == sample.derived["rag_case_sync"].key
+                        )
+                    )
+                    and item.get("route_reviewed")
                     and set(item["required_modalities"]) <= set(mods)
                 ]
                 for kind, collection, key in (
@@ -251,6 +323,31 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
         "raw_files": "local read-only references",
         "download": f"/api/export/{stamp}",
     }
+    if versioned:
+        write_json(target / "lineage.json", versions)
+        summary.update(
+            schema="studio_v2",
+            job=job,
+            parent=parent,
+            release="v2_verified" if gold else "auto_generated_v1",
+            test_only=bool(profile or any(s.simulated for s in samples)),
+            quarantined=len(report.get("quarantined", {})),
+        )
+        if gold:
+            write_json(
+                target / "v1_to_v2_diff_report.json",
+                lineage.diff(baseline, versions, parent),
+            )
+        with db.connect() as con:
+            for s in samples:
+                if (
+                    con.execute(
+                        "select json_extract(record,'$.version') from samples where id=?",
+                        (s.id,),
+                    ).fetchone()[0]
+                    != s.version
+                ):
+                    raise ValueError("导出期间样本已更新，请重新导出")
     summary["sha256"] = {
         str(p.relative_to(target)): digest(p.read_bytes())
         for p in target.rglob("*")
@@ -258,4 +355,10 @@ def export_package(samples: list[SampleRecord], mode: str) -> dict:
     }
     write_json(target / "manifest.json", summary)
     shutil.make_archive(str(target), "zip", target)
+    if mode == "benchmark_v1":
+        with db.connect() as con:
+            con.execute(
+                "insert into releases values(?,?,?)",
+                (stamp, job, file_hash(target / "manifest.json")),
+            )
     return summary

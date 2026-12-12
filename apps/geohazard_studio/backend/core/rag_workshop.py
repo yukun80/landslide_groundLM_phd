@@ -8,7 +8,7 @@ from pathlib import Path
 from pyproj import Geod
 
 from backend import db
-from backend.schemas import Card, SampleRecord
+from backend.schemas import Card, Derived, SampleRecord
 from backend.settings import WORK, write_json
 
 LOCK = threading.RLock()
@@ -49,6 +49,8 @@ def signature(sample: SampleRecord) -> dict:
         "dhash": sample.dhash,
         "footprint": sample.footprint,
         "split": sample.split,
+        "phash": sample.phash,
+        "declaration": sample.declaration.model_dump() if sample.declaration else None,
     }
 
 
@@ -64,6 +66,20 @@ def compare(a: dict, b: dict) -> list[str]:
         and (int(a["dhash"]) ^ int(b["dhash"])).bit_count() <= 2
     ):
         hits.append("dhash")
+    if (
+        a.get("phash")
+        and b.get("phash")
+        and (int(a["phash"], 16) ^ int(b["phash"], 16)).bit_count() <= 4
+    ):
+        hits.append("phash")
+    if (
+        a.get("declaration")
+        and b.get("declaration")
+        and a["declaration"]["region"].casefold()
+        == b["declaration"]["region"].casefold()
+        and a.get("split") != b.get("split")
+    ):
+        hits.append("declared_region")
     if a.get("footprint") and b.get("footprint"):
         w, s, e, n = a["footprint"]
         x, y, u, v = b["footprint"]
@@ -147,17 +163,44 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
         items = load(kind)
         field = "rule_id" if kind == "rules" else "case_id"
         old = next((r for r in items if r[field] == identifier), None)
+        sample = None
         if card is not None:
             if kind == "cases":
-                if old is None:
-                    sample = db.get(card["sample_id"])
+                if old is None or old.get("sample_id"):
+                    sample = db.get(old["sample_id"] if old else card["sample_id"])
                     if sample.split != "train" or sample.source == "GVLM":
                         raise ValueError("验证、测试及隔离样本不可入库")
                     if sample.review.status not in ("Approved", "Abstain"):
                         raise ValueError("请先人工审核该样本")
-                    if not sample.footprint:
+                    if not sample.footprint and not (
+                        sample.declaration and sample.phash
+                    ):
                         raise ValueError("缺少坐标，不能证明空间隔离")
+                    if sample.reviewed_hash != sample.mask_revision_hash or any(
+                        v.stale or v.based_on_mask_hash != sample.mask_revision_hash
+                        for k, v in sample.derived.items()
+                        if k != "rag_case_sync"
+                    ):
+                        raise ValueError("存在过期内容，请刷新并复核")
+                    if old and card.get("sample_id", sample.id) != sample.id:
+                        raise ValueError("案例与所选样本不符")
+                    sync = sample.derived.get("rag_case_sync")
+                    if (
+                        sync
+                        and sync.stale
+                        and card.get("based_on_mask_hash")
+                        and (
+                            card["based_on_mask_hash"] != sample.mask_revision_hash
+                            or card.get("revision") != sample.revision
+                        )
+                    ):
+                        raise ValueError("存在过期内容，请刷新并复核")
                     original = signature(sample)
+                    original.update(
+                        sample_id=sample.id,
+                        based_on_mask_hash=sample.mask_revision_hash,
+                        revision=sample.revision,
+                    )
                     original["available_modalities"] = sample.available_modalities
                 else:
                     original = old
@@ -175,11 +218,15 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                 targets = reference("benchmark.json").get("samples", [])
                 if not targets:
                     raise ValueError("未配置独立基准，无法核验案例")
-                targets += [signature(s) for s in db.records() if s.split != "train"]
+                targets += [
+                    signature(s)
+                    for s in db.records()
+                    if s.split != "train" and (s.footprint or s.declaration)
+                ]
                 if any(compare(card, t) for t in targets):
                     raise ValueError("案例与评测数据重叠，拒绝入库")
-                if not card.get("footprint") or any(
-                    not t.get("footprint") for t in targets
+                if not (card.get("footprint") or card.get("declaration")) or any(
+                    not (t.get("footprint") or t.get("declaration")) for t in targets
                 ):
                     raise ValueError("无法验证空间隔离，请先补充核验依据")
                 if any(
@@ -195,4 +242,22 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
         if card is not None:
             items.append(card)
         write_json(FOLDER / f"{kind}.json", {kind: items})
+        if sample is not None:
+            sample.derived["rag_case_sync"] = Derived(
+                based_on_mask_hash=sample.mask_revision_hash,
+                revision=sample.revision,
+                key=identifier,
+            )
+            db.save(
+                sample,
+                "rag_case_sync",
+                {
+                    "case_id": identifier,
+                    "based_on_mask_hash": sample.mask_revision_hash,
+                },
+            )
+        elif card is None and old and old.get("sample_id"):
+            sample = db.get(old["sample_id"])
+            sample.derived.pop("rag_case_sync", None)
+            db.save(sample, "rag_remove", {"case_id": identifier})
         return {"count": len(items)}

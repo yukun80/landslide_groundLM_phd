@@ -16,6 +16,28 @@ export function Knowledge({ notify }: { notify: Notify }) {
     [search, filter] = useState(""),
     [busy, wait] = useState(false),
     [result, output] = useState<any>();
+  const [jobs, setJobs] = useState<{ id: string }[]>([]),
+    [job, selectJob] = useState(""),
+    [parents, versions] = useState<string[]>([]),
+    [parent, base] = useState("");
+  useEffect(() => {
+    api("/jobs")
+      .then(setJobs)
+      .catch((e) => notify(String(e), true));
+  }, []);
+  useEffect(() => {
+    let active = true;
+    api("/releases?job=" + job)
+      .then((ids) => {
+        if (!active) return;
+        versions(ids);
+        base(ids[0] || "");
+      })
+      .catch((e) => notify(String(e), true));
+    return () => {
+      active = false;
+    };
+  }, [job, result]);
   const rule = kind === "rules",
     idKey = rule ? "rule_id" : "case_id",
     textKey = rule ? "rule_text" : "summary_text",
@@ -61,7 +83,10 @@ export function Knowledge({ notify }: { notify: Notify }) {
   async function pack(mode: string) {
     wait(true);
     try {
-      const r = await api("/export?mode=" + mode, "POST");
+      const r = await api(
+        "/export?mode=" + mode + "&job=" + job + "&parent=" + parent,
+        "POST",
+      );
       output(r);
       notify("已生成 " + r.views + " 个视图");
     } catch (e) {
@@ -131,7 +156,11 @@ export function Knowledge({ notify }: { notify: Notify }) {
                 >
                   <small>
                     {item[idKey].split("_")[0]} ·{" "}
-                    {item.route_reviewed ? "已核对" : "待核对"}
+                    {item.stale
+                      ? "已过期"
+                      : item.route_reviewed
+                        ? "已核对"
+                        : "待核对"}
                   </small>
                   {item[title]}
                 </button>
@@ -213,7 +242,7 @@ export function Knowledge({ notify }: { notify: Notify }) {
           <section>
             <h3>
               <ShieldCheck />
-              五重防泄漏检查
+              重复与空间隔离检查
             </h3>
             <div className="row">
               对照基准 <b>{report.reference_samples} 例</b>
@@ -226,7 +255,7 @@ export function Knowledge({ notify }: { notify: Notify }) {
             </div>
             {!report.spatial_isolation_verified && (
               <div className="note">
-                <AlertCircle size={16} /> 空间隔离未通过，仅供流程预览。
+                <AlertCircle size={16} /> 全库有待核事项，导出时将逐项复查。
               </div>
             )}
             <details>
@@ -243,25 +272,75 @@ export function Knowledge({ notify }: { notify: Notify }) {
               包含
               T1–T6、同地点视图、审核记录及知识库。预览包含未审核内容，原始大图保留本地路径。
             </p>
+            <label>
+              导出范围
+              <select
+                aria-label="导出范围"
+                value={job}
+                onChange={(e) => {
+                  base("");
+                  versions([]);
+                  selectJob(e.target.value);
+                  output(undefined);
+                }}
+              >
+                <option value="">当前工作区</option>
+                {jobs.map((j) => (
+                  <option key={j.id}>{j.id}</option>
+                ))}
+              </select>
+            </label>
             <button
               className="wide"
               disabled={busy}
               onClick={() => pack("preview")}
             >
-              {busy ? "正在整理…" : "生成预览包"}
+              生成预览包
             </button>
             <button
               className="wide primary"
               disabled={busy}
-              onClick={() => pack("reviewed")}
+              onClick={() => pack("benchmark_v1")}
             >
-              导出已核验样本
+              导出 v1 银标池
             </button>
+            <label>
+              对应的 v1 快照
+              <select
+                aria-label="对应的 v1 快照"
+                value={parent}
+                onChange={(e) => base(e.target.value)}
+              >
+                {!parents.length && <option value="">请先导出 v1</option>}
+                {parents.map((id) => (
+                  <option key={id}>{id}</option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="wide primary"
+              disabled={busy || !parent}
+              onClick={() => pack("benchmark_v2")}
+            >
+              导出 v2 金标集
+            </button>
+            {busy && <p>正在复查并整理文件…</p>}
+            {result?.test_only && (
+              <p className="danger">测试包 · 禁止用作科研金标</p>
+            )}
+            {result?.quarantined > 0 && (
+              <p>隔离 {result.quarantined} 例，详见包内审计记录。</p>
+            )}
             {result && (
               <a className="download" href={result.download}>
                 <Download />
-                下载{result.mode === "preview" ? "预览" : "核验"}包 ·{" "}
-                {result.samples} 例 / {result.views} 视图
+                下载
+                {result.mode === "preview"
+                  ? "预览"
+                  : result.mode === "benchmark_v1"
+                    ? "v1 银标"
+                    : "v2 金标"}
+                包 · {result.samples} 例 / {result.views} 视图
               </a>
             )}
           </section>

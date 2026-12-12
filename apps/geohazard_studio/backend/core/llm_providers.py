@@ -2,16 +2,13 @@ import base64
 import json
 import os
 import re
-import threading
-import time
 
-import httpx
-
+from backend.core import rag_workshop as rag
+from backend.core.model_requests import request_json
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, SampleRecord
 from backend.settings import WORK, digest, write_json
 
-LOCK = threading.Lock()
 TASKS = ["T1", "T2", "T3", "T4", "T5"]
 
 
@@ -99,128 +96,241 @@ def template(f: AtomicFacts) -> dict[str, str]:
     }
 
 
-def draft(sample: SampleRecord, f: AtomicFacts, provider: str) -> dict:
-    image = panel(sample)
-    if provider == "local":
-        return {
-            "answers": template(f),
-            "provider": "local",
-            "cached": False,
-            "notice": "本地事实模板，未经模型生成或人工审核",
-        }
-    instructions = (
-        "按实际输入，以中文返回只包含 T1、T2、T3、T4、T5 五个字符串的 JSON。分别判断存在性和拒答、描述编号掩码形态、给出条件指代、客观事实问答、编写形态特征/物理证据/周边环境/调查建议/规范条款和证据位置报告。不得虚构规范条款。无观测须说明缺失的模态，遮挡另行标注。不得推断缺失地形、形变、年速率或未观测设施。仅使用以下事实："
-        + f.model_dump_json()
-    )
-    encoded = base64.b64encode(image).decode()
+def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
+    validate_answers(answers, f.available_modalities, f.physical)
+    for text in answers.values():
+        for layer, word in (
+            ("road", "道路|公路"),
+            ("water", "水系|河流"),
+            ("building", "建筑|房屋"),
+            ("facility", "设施"),
+        ):
+            if layer not in f.geo.get("relationships", {}) and re.search(
+                rf"(?:距|附近|存在|周边有|未见|没有).{{0,5}}(?:{word})|(?:{word}).{{0,6}}(?:\d+\s*米|受威胁|相交)",
+                text,
+            ):
+                raise ValueError("缺少地图证据，禁止编造设施及距离")
+        if f.geo.get("status") == "geo_context_unavailable" and re.search(
+            r"(经度|纬度|东经|北纬|经纬度).{0,8}\d", text
+        ):
+            raise ValueError("缺少地理坐标")
+        for number in re.findall(r"(?:编号|实例|#)\s*#?(\d+)", text):
+            if int(number) not in {o["id"] for o in f.instances}:
+                raise ValueError("文字引用了不存在的滑坡实例")
+
+
+def deepseek_model() -> tuple[str, str]:
+    name = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"
+    if name in ("deepseek-chat", "deepseek-reasoner"):
+        return (
+            "deepseek-flash",
+            "enabled" if name == "deepseek-reasoner" else "disabled",
+        )
+    return name, os.getenv("DEEPSEEK_THINKING") or "disabled"
+
+
+def call_model(
+    kind: str,
+    prompt: str,
+    image: str,
+    simulated: bool,
+    job: str,
+    maximum: int,
+    context: str,
+) -> tuple[dict, str, bool]:
     headers = {}
-    if provider == "gemini":
-        token = os.getenv("GEMINI_API_KEY")
-        model = os.getenv("GEMINI_MODEL")
-        if not token or not model:
-            raise ValueError("请配置 GEMINI_API_KEY 和 GEMINI_MODEL")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        headers["x-goog-api-key"] = token
+    if kind == "xiaomi":
+        url = os.getenv("XIAOMI_LENS_URL", "")
+        body = {"prompt": prompt, "image_base64": image}
+    elif kind == "gemini":
+        name = os.getenv("GEMINI_MODEL", "")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
+        headers["x-goog-api-key"] = os.getenv("GEMINI_API_KEY", "")
+        if not simulated and (not name or not headers["x-goog-api-key"]):
+            raise ValueError("请配置 Gemini 模型及密钥")
         body = {
             "contents": [
                 {
                     "parts": [
-                        {"text": instructions},
-                        {"inline_data": {"mime_type": "image/png", "data": encoded}},
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/png", "data": image}},
                     ]
                 }
             ],
             "generationConfig": {"responseMimeType": "application/json"},
         }
-    elif provider == "openai":
-        model = os.getenv("OPENAI_MODEL")
-        url = os.getenv("OPENAI_BASE_URL", "").rstrip("/")
-        if not url or not model:
-            raise ValueError("请配置 OPENAI_BASE_URL 和 OPENAI_MODEL")
-        url += "/chat/completions"
-        if os.getenv("OPENAI_API_KEY"):
-            headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
-        body = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": instructions},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64," + encoded},
-                        },
-                    ],
-                }
-            ],
-        }
-    elif provider == "xiaomi":
-        url = os.getenv("XIAOMI_LENS_URL")
-        if not url:
-            raise ValueError("请配置本地 HTTP 地址 XIAOMI_LENS_URL")
-        body = {"prompt": instructions, "image_base64": encoded}
     else:
-        raise ValueError("未知服务")
-    key = digest(url + json.dumps(body, sort_keys=True))
-    path = WORK / "cache" / f"draft-{key}.json"
-    with LOCK:
-        cached = path.exists()
-        if cached:
-            response = json.loads(path.read_text())
+        prefix = {"qwen": "QWEN", "openai": "OPENAI", "deepseek": "DEEPSEEK"}[kind]
+        url = (
+            os.getenv(prefix + "_BASE_URL")
+            or ("https://api.deepseek.com" if kind == "deepseek" else "")
+        ).rstrip("/") + "/chat/completions"
+        name = os.getenv(prefix + "_MODEL") or ("Qwen3.5-4B" if kind == "qwen" else "")
+        token = os.getenv(prefix + "_API_KEY")
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if kind == "deepseek":
+            name, thinking = deepseek_model()
+            if not simulated and not token:
+                raise ValueError("请配置 DEEPSEEK_API_KEY")
+            body = {
+                "model": name,
+                "thinking": {"type": thinking},
+                "messages": [{"role": "user", "content": prompt}],
+            }
         else:
-            for attempt in range(3):
-                try:
-                    reply = httpx.post(url, headers=headers, json=body, timeout=50)
-                    reply.raise_for_status()
-                    response = reply.json()
-                    break
-                except (httpx.HTTPError, ValueError) as exc:
-                    if attempt == 2 or (
-                        isinstance(exc, httpx.HTTPStatusError)
-                        and exc.response.status_code < 500
-                        and exc.response.status_code != 429
-                    ):
-                        raise ValueError(
-                            "模型请求失败，草案未更新，可改用本地事实模板"
-                        ) from None
-                    time.sleep(2**attempt)
-            write_json(path, response)
-            with (WORK / "cache" / "responses.jsonl").open("a") as log:
-                log.write(
-                    json.dumps(
-                        {
-                            "sample": sample.id,
-                            "key": key,
-                            "provider": provider,
-                            "response": response,
-                        },
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
+            if not name and not simulated:
+                raise ValueError("请设置模型名称")
+            body = {
+                "model": name,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/png;base64," + image},
+                            },
+                        ],
+                    }
+                ],
+            }
+    response, key, cached = request_json(
+        kind, url, body, headers, simulated, job, maximum, context
+    )
     try:
-        if provider == "gemini":
-            answers = response["candidates"][0]["content"]["parts"][0]["text"]
-        elif provider == "openai":
-            answers = response["choices"][0]["message"]["content"]
+        if kind == "gemini":
+            content = response["candidates"][0]["content"]["parts"][0]["text"]
+        elif kind == "xiaomi":
+            content = response.get("answers", response.get("text", response))
         else:
-            answers = response.get("answers", response.get("text", response))
-        if isinstance(answers, str):
+            content = response["choices"][0]["message"]["content"]
+        if isinstance(content, str):
             fence = chr(96) * 3
-            answers = json.loads(
-                answers.strip()
+            content = json.loads(
+                content.strip()
                 .removeprefix(fence + "json")
                 .removeprefix(fence)
                 .removesuffix(fence)
                 .strip()
             )
-        if not all(
-            isinstance(answers.get(k), str) and answers[k].strip() for k in TASKS
+        if not isinstance(content, dict):
+            raise TypeError
+        return content, key, cached
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f"{kind} 响应无法解析，已保留原始记录") from exc
+
+
+def draft(
+    sample: SampleRecord,
+    f: AtomicFacts,
+    provider: str,
+    simulated: bool = False,
+    job: str = "",
+    maximum: int | None = None,
+    rule_ids: list[str] | None = None,
+) -> dict:
+    if provider == "local":
+        return {
+            "answers": template(f),
+            "provider": "local",
+            "mode": "template",
+            "cached": False,
+            "notice": "本地事实模板，未经模型生成或人工审核",
+        }
+    if maximum is None:
+        maximum = int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0)
+    image = base64.b64encode(panel(sample)).decode()
+    selected = [
+        r
+        for r in rag.load("rules")
+        if r.get("route_reviewed")
+        and set(r["required_modalities"]) <= set(f.available_modalities)
+        and (rule_ids is None or r["rule_id"] in rule_ids)
+    ]
+    selected = sorted(selected, key=lambda r: r["rule_id"])[:12]
+    if rule_ids and set(rule_ids) - {r["rule_id"] for r in selected}:
+        raise ValueError("所选规则尚未核验、超出 12 条或与实际观测不匹配")
+    info = {
+        "ids": [o["id"] for o in f.instances],
+        "mask_pixels": f.mask_pixels,
+        "modalities": f.available_modalities,
+        "physical": f.physical,
+        "geo": f.geo.get("relationships", {}),
+        "refusals": [
+            row["answer"] for row in questions(f.available_modalities, f.physical)
+        ],
+        "rules": [
+            {
+                k: r[k]
+                for k in (
+                    "rule_id",
+                    "rule_text",
+                    "source_pdf",
+                    "source_section_or_page",
+                )
+            }
+            for r in selected
+        ],
+    }
+    context = sample.mask_revision_hash
+    mode = "cloud" if provider in ("gemini", "openai") else "local"
+    vision_cached = True
+    kind = provider
+    if provider in ("qwen_deepseek", "xiaomi_deepseek"):
+        mode = "hybrid"
+        kind = "deepseek"
+        prompt = (
+            "仅观察编号图，返回 JSON，observations 是客观形态及地物描述字符串列表，instance_ids 是对应的整数编号列表。禁止输出图片、路径、坐标或链接。\n输入资料："
+            + json.dumps({"ids": info["ids"]})
+        )
+        observation, vision_key, vision_cached = call_model(
+            provider.split("_")[0], prompt, image, simulated, job, maximum, context
+        )
+        notes = observation.get("observations")
+        ids = observation.get("instance_ids")
+        if (
+            not isinstance(notes, list)
+            or not notes
+            or len(notes) > 100
+            or not all(
+                isinstance(t, str)
+                and len(t) <= 500
+                and not re.search(
+                    r"base64|https?:|[/\\]|[a-zA-Z0-9+]{80}", t, re.IGNORECASE
+                )
+                for t in notes
+            )
+            or not isinstance(ids, list)
+            or not all(type(i) is int and i in info["ids"] for i in ids)
         ):
-            raise KeyError
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
-        raise ValueError("响应缺少 T1～T5 文本，已保留原始记录") from None
-    answers = {k: answers[k] for k in TASKS}
-    validate_answers(answers, sample.available_modalities, f.physical)
-    return {"provider": provider, "cached": cached, "answers": answers, "key": key}
+            raise ValueError("视觉观察格式异常或编号不符")
+        info["visual"] = {"observations": notes, "instance_ids": ids}
+        write_json(WORK / "cache" / f"observations-{vision_key}.json", info["visual"])
+        image = ""
+    prompt = (
+        "请仅输出中文 JSON，T1 至 T5 五个字符串，依次为存在性及拒答、编号滑坡形态、条件分割、客观问答、含形态特征/物理证据/周边环境/调查建议/规范条款与证据位置的报告。不得虚构编号、位置、规范、地形、年速率和设施。缺少观测须拒答，区分遮挡和缺模态。\n输入资料："
+        + json.dumps(info, ensure_ascii=False, sort_keys=True)
+    )
+    result, key, cached = call_model(
+        kind, prompt, image, simulated, job, maximum, context
+    )
+    if not all(isinstance(result.get(k), str) and result[k].strip() for k in TASKS):
+        raise ValueError("响应缺少 T1～T5 文本，已保留原始记录")
+    answers = {k: result[k] for k in TASKS}
+    for refusal in info["refusals"]:
+        if refusal not in answers["T4"]:
+            answers["T4"] += " " + refusal
+    check_grounding(answers, f)
+    return {
+        "answers": answers,
+        "cached": cached and vision_cached,
+        "provider": provider,
+        "key": key,
+        "mode": mode,
+        "simulated": simulated,
+        "rules": {
+            r["rule_id"]: digest(json.dumps(r, sort_keys=True)) for r in selected
+        },
+    }

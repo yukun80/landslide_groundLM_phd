@@ -8,7 +8,7 @@ with TestClient(app) as c:
     assert r.status_code == 200
     ids = r.json()["ids"]
     assert len(ids) == 12
-    for s in c.get("/api/samples").json():
+    for s in c.get("/api/samples").json()["items"]:
         if s["id"] not in ids:
             continue
         path = "/api/samples/" + s["id"]

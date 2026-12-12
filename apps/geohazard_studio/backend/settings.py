@@ -14,7 +14,16 @@ if profile:
     if not profile.isalnum():
         raise ValueError("无效测试目录")
     WORK = WORK / "checks" / profile
-for folder in ("logs", "database", "annotations", "exports", "cache", "knowledge"):
+for folder in (
+    "logs",
+    "database",
+    "annotations",
+    "exports",
+    "cache",
+    "knowledge",
+    "backups",
+    "jobs",
+):
     (WORK / folder).mkdir(parents=True, exist_ok=True)
 os.environ["GDAL_PAM_ENABLED"] = "NO"
 os.environ["GDAL_DISABLE_READDIR_ON_OPEN"] = "EMPTY_DIR"
@@ -51,3 +60,12 @@ def write_json(path: Path, value: dict | list) -> None:
     write_bytes(
         path, json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2).encode()
     )
+
+
+def offline() -> bool:
+    return os.getenv("STUDIO_OFFLINE", "1") != "0"
+
+
+def file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()

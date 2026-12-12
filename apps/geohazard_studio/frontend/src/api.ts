@@ -7,7 +7,46 @@ export type Review = {
   abstention_type: string | null;
   answers: Record<string, string>;
 };
+export type Shape = Point[][][];
+export type Instance = {
+  instance_id: number;
+  source: string;
+  label: string;
+  polygon: Shape;
+  bbox: number[];
+  area_px: number;
+  confidence: number | null;
+  replaced_from_raw: boolean;
+};
+export type Candidate = { candidate?: string; mask?: string; polygon?: Shape };
+export type EditAction = {
+  action: string;
+  instance_id?: number;
+  label?: string;
+  polygon?: Shape;
+  candidate?: string;
+};
 export type Sample = {
+  working_instances: Instance[];
+  candidate: string;
+  mask_revision_hash: string;
+  version: number;
+  undo: number[];
+  redo: number[];
+  derived: Record<
+    string,
+    { stale: boolean; based_on_mask_hash: string; revision: number }
+  >;
+  stale: boolean;
+  quality_flags: string[];
+  needs_review_priority: number;
+  mask_quality_score: number;
+  text_warning: string;
+  simulated: boolean;
+  osm_status: string;
+  provider: string;
+  replaced_from_raw: boolean;
+  declaration?: { region: string; reviewer: string };
   id: string;
   key: string;
   width: number;
@@ -25,6 +64,9 @@ export type Sample = {
   window?: number[];
 };
 export type Settings = {
+  offline: boolean;
+  test_profile: boolean;
+  deepseek: string[];
   roots: Record<string, string>;
   sam: boolean;
   providers: Record<string, boolean>;
@@ -102,3 +144,24 @@ export function name(s: Sample) {
     .replaceAll("_", " ");
 }
 export const fraction = (s: Sample) => (s.fraction * 100).toFixed(2) + "%";
+
+export const providers: Record<string, string> = {
+  local: "本地事实模板",
+  qwen_deepseek: "本地 Qwen + DeepSeek",
+  xiaomi_deepseek: "本地 Xiaomi + DeepSeek",
+  qwen: "纯本地 · Qwen3.5-4B",
+  xiaomi: "纯本地 · Xiaomi-Lens-0",
+  gemini: "云端 · Gemini",
+  openai: "云端 · Qwen-VL / OpenAI 兼容",
+};
+export const priorities = ["", "标注异常", "观测冲突", "文字预警", "常规抽检"];
+export function stale(s: Sample) {
+  return Object.entries(s.derived)
+    .filter(
+      ([, d]) =>
+        d.stale ||
+        d.based_on_mask_hash !== s.mask_revision_hash ||
+        d.revision !== s.revision,
+    )
+    .map(([k]) => k);
+}

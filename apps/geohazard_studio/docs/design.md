@@ -1,6 +1,6 @@
 # 数据与接口
 
-[返回软件首页](../README.md) · [上一节 · 操作手册](guide.md) · [下一节 · 验收报告](acceptance-report.md)
+[返回软件首页](../README.md) · [上一节 · 本地模型](local-models.md) · [下一节 · V2 验收](acceptance-report-v2.md)
 
 ## 独立结构
 
@@ -34,9 +34,20 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 ## 接口及存储
 
-- POST /api/datasets/import 选择来源和清单。GET /api/samples 提供可用图层和审核信息。
+- POST /api/datasets/import 选择来源和清单。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
-- 样本接口 /api/samples/{id} 下提供 view、mask、audit、osm、vectors、gis、som、draft 和 review。修改掩码与审核时校验版本。
+- 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
 - 本地模型 POST 接收 prompt 与 image_base64，返回 answers 对象或 text 中的 JSON。五项键为 T1 至 T5，值为字符串。外部服务仅在主动选择后调用。
-- GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、reviewed。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。
-- 工作区分为 database、cache、knowledge、annotations、exports、logs。测试用 checks 子目录与主库分开。空间校验比较来源编号、整图指纹、光学指纹、近似图像及地理范围。近似哈希差异至多 2 位、范围缓冲 0.002 度或中心距不超过 200 米会告警。只覆盖本次输入和配置的参考清单，不能代替独立区域的时间与地理核验。
+- GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、benchmark_v1 和 benchmark_v2。旧 reviewed 请求走 v2 校验。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。
+- 工作区分为 database、cache、knowledge、annotations、exports、logs。测试用 checks 子目录与主库分开。空间校验比较来源编号、整图指纹、光学指纹、近似图像及地理范围。dHash 至多 2 位、pHash 至多 4 位、范围缓冲 0.002 度或中心距不超过 200 米会告警。只覆盖本次输入和配置的参考清单，不能代替独立区域的时间与地理核验。
+
+## 编辑与一致性
+
+- source_mask_path 只读，缺源标注时可为空。导入时按八连通区域提取，保留孔洞和多块轮廓。minimum_area_px 只过滤初始工作层。working_instances 以像素角点表示，结束点与起点相同。
+- 每个实例保存 instance_id、label、source、polygon、bbox、area_px、confidence、replaced_from_raw。滑坡二值图对 landslide 并集取有效区，单个实例面积相加可能重复。
+- POST /api/samples/{id}/instances 带 revision 与 action。可选 append、update、union、subtract、delete、clear、replace、restore、undo、redo。候选限同样本同版。旧 PUT mask 在工作层执行替换或清空。
+- 原始快照保存在 revisions 的 -1 版，工作层从 0 版开始。撤销和恢复也产生新版本。对旧库升级时保留可读的原标注和当前修改，旧有 PNG 仍在 annotations。无法证明来源的旧审核需要复核。
+- SQLite 采用 WAL 和 15 秒写等待。编辑、版本栈、列表索引及审计同笔提交，旧写入通过 version 拒绝。模型或地图请求不持有长写事务。
+- mask_revision_hash 同时包含实例及来源信息。派生内容绑定 based_on_mask_hash 和 revision，撤销回同一形状也需复核。统计、图、规则、案例及对应 v1 清单在导出时再次核对。
+- 前端由 SampleListPane、MultiSourceCanvas、InstanceListPanel、AnnotationAuditPane、BatchJobDrawer 负责相应操作。Desk 协调编辑和刷新。主题变量位于 frontend/src/styles/tokens.css。
+- 处理逻辑分别位于 backend/core 的 instance_engine、annotations、batch_runner、llm_providers、model_requests、leakage_audit、lineage 和 benchmark_exporter。数据库入口位于 backend/db。

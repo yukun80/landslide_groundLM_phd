@@ -51,6 +51,7 @@ def test_offline_empty_cache(synthetic, monkeypatch):
         calls.append(url)
         raise httpx.ReadTimeout("test")
 
+    monkeypatch.setenv("STUDIO_OFFLINE", "0")
     monkeypatch.setenv("OVERPASS_URLS", "https://example.test/1,https://example.test/2")
     monkeypatch.setattr(httpx, "get", timeout)
     monkeypatch.setattr(gis.time, "sleep", lambda seconds: None)

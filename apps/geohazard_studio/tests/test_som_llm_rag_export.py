@@ -68,20 +68,25 @@ def test_protocol_cache_retry(synthetic, monkeypatch, provider):
         }[provider]
         return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(llm.httpx, "post", post)
-    monkeypatch.setattr(llm.time, "sleep", lambda seconds: None)
+    monkeypatch.setenv("STUDIO_OFFLINE", "0")
+    monkeypatch.setenv("STUDIO_INTERACTIVE_LIMIT", "20")
+    monkeypatch.setenv("XIAOMI_LENS_URL", "http://127.0.0.1:9999/vision")
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    db.init()
     assert not llm.draft(synthetic, f, provider)["cached"]
     assert llm.draft(synthetic, f, provider)["cached"] and len(calls) == 2
 
 
 def test_leakage(synthetic, monkeypatch):
     obj = rag.signature(synthetic)
-    assert len(rag.compare(obj, obj)) == 5
+    assert len(rag.compare(obj, obj)) == 6
     for key in (
         "source_sample_id",
         "image_sha256",
         "optical_sha256",
         "dhash",
+        "phash",
         "footprint",
     ):
         assert rag.compare(obj, {key: obj[key]}) == [key]
@@ -140,12 +145,15 @@ def test_explicit_review_routing_and_clean_release(synthetic, monkeypatch, tmp_p
     with pytest.raises(ValueError):
         export_package([synthetic], "reviewed")
     db.save(synthetic, "import", {})
-    synthetic.review = Review(
+    from backend.core import annotations
+
+    annotations.refresh(synthetic)
+    reviewed = Review(
         status="Approved",
         reviewer="automated fixture",
         answers=llm.template(facts(synthetic)),
     )
-    db.save(synthetic, "review", {"fixture": True})
+    annotations.review(synthetic, reviewed)
     rule = {
         "title": "测试",
         "required_modalities": ["RGB"],

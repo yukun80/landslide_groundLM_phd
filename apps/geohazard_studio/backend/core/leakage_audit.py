@@ -1,0 +1,193 @@
+"""在入库与导出时使用相同的只读对照清单。"""
+
+import json
+import math
+import os
+from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
+
+from shapely.geometry import box
+from shapely.strtree import STRtree
+
+from backend import db
+from backend.core import rag_workshop as rag
+from backend.schemas import SourceDeclaration
+
+
+def declare(declaration: SourceDeclaration) -> int:
+    d = declaration
+    with db.connect() as con:
+        ids = [
+            row[0]
+            for row in con.execute(
+                "select id from catalog where source=? and split=? and geo=0 and substr(key,1,length(?))=?",
+                (d.source, d.split, d.prefix, d.prefix),
+            )
+        ]
+        if not ids:
+            raise ValueError("没有匹配的无坐标样本，请核对来源与前缀")
+        con.execute(
+            "insert or replace into declarations values(?,?,?,?)",
+            (d.source, d.split, d.prefix, d.model_dump_json()),
+        )
+    for sid in ids:
+        s = db.get(sid)
+        if s.declaration == d:
+            continue
+        s.declaration = d
+        if s.reviewed_hash:
+            s.reviewed_hash = ""
+            s.review.status = "Edit"
+        if "rag_case_sync" in s.derived:
+            s.derived["rag_case_sync"].stale = True
+        db.save(s, "declare", d.model_dump())
+    return len(ids)
+
+
+def comparable(a: dict) -> dict:
+    row = {
+        k: a.get(k)
+        for k in (
+            "source",
+            "split",
+            "image_sha256",
+            "optical_sha256",
+            "dhash",
+            "phash",
+            "footprint",
+            "path",
+            "window",
+            "declaration",
+            "id",
+        )
+    }
+    row["source_sample_id"] = a.get("source_sample_id") or a.get("key") or a["id"]
+    return row
+
+
+@lru_cache(maxsize=4)
+def training_manifest(path: str, mtime_ns: int) -> list[dict]:
+    with Path(path).open() as lines:
+        return [comparable(json.loads(line)) for line in lines if line.strip()]
+
+
+def background(cases: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
+    benchmark = [
+        comparable(r) for r in rag.reference("benchmark.json").get("samples", [])
+    ]
+    training = [comparable(r) for r in cases]
+    missing = []
+    for key in ("TRAIN_MANIFEST", "SUPPLEMENT_MANIFEST"):
+        path = os.getenv(key, "")
+        if path:
+            if Path(path).is_file():
+                training.extend(training_manifest(path, Path(path).stat().st_mtime_ns))
+            else:
+                missing.append(key)
+    return benchmark, training, missing
+
+
+def keys(row: dict):
+    for key in ("source_sample_id", "image_sha256", "optical_sha256"):
+        if row.get(key):
+            yield key, row[key]
+    if row.get("path"):
+        yield "path", (row["path"], tuple(row.get("window") or ()))
+    if row.get("declaration"):
+        yield "region", row["declaration"]["region"].strip().casefold()
+    for field, bits in (("phash", 13), ("dhash", 22)):
+        if row.get(field) is not None and row.get(field) != "":
+            value = int(row[field], 16) if field == "phash" else int(row[field])
+            for offset in range(0, 64, bits):
+                yield field, (offset, (value >> offset) & ((1 << bits) - 1))
+
+
+class ReferenceIndex:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.groups = defaultdict(list)
+        for i, row in enumerate(rows):
+            for key in keys(row):
+                self.groups[key].append(i)
+        self.tree = STRtree(
+            [box(*row["footprint"]) if row.get("footprint") else None for row in rows]
+        )
+
+    def matches(self, row: dict):
+        candidates = set()
+        if row.get("footprint"):
+            w, s, e, n = row["footprint"]
+            dx = 0.002 / max(0.001, math.cos(math.radians((s + n) / 2)))
+            candidates.update(
+                self.tree.query(box(w - dx, s - 0.002, e + dx, n + 0.002))
+            )
+        for key in keys(row):
+            candidates.update(self.groups.get(key, ()))
+        for index in sorted(candidates):
+            other = self.rows[index]
+            if other is row:
+                continue
+            hits = rag.compare(row, other)
+            if (
+                row.get("path")
+                and row["path"] == other.get("path")
+                and row["window"] == other.get("window")
+            ):
+                hits.append("path")
+            if hits:
+                yield other, hits
+
+
+def audit_scope(ids: set[str] | None = None, cases: list[dict] | None = None) -> dict:
+    if cases is None:
+        cases = rag.load("cases")
+    existing, training, missing = background(cases)
+    with db.connect() as con:
+        workspace = [
+            comparable(json.loads(row[0]))
+            for row in con.execute("select signature from catalog")
+        ]
+    current = [r for r in workspace if ids is None or r["id"] in ids]
+    common = ReferenceIndex(workspace + existing)
+    heldout = ReferenceIndex(training)
+    risks = defaultdict(list)
+    incomplete = []
+    declared = []
+    for row in current:
+        sid = row["id"]
+        if not row.get("footprint"):
+            if (
+                row.get("declaration", None)
+                and row["declaration"].get("confirmed")
+                and row["phash"]
+            ):
+                declared.append(sid)
+            else:
+                incomplete.append(sid)
+        for index in [common, heldout] if row["split"] != "train" else [common]:
+            for other, hits in index.matches(row):
+                risks[sid].append({"target": other["source_sample_id"], "checks": hits})
+    return {
+        "leaks_found": sum(map(len, risks.values())),
+        "leaks": dict(risks),
+        "incomplete": incomplete,
+        "declared": declared,
+        "reference_samples": len(existing),
+        "train_and_cases": len(training),
+        "unavailable": missing,
+        "spatial_isolation_verified": bool(existing)
+        and not missing
+        and not risks
+        and not incomplete
+        and not declared,
+        "review_gate_passed": bool(existing)
+        and not missing
+        and not risks
+        and not incomplete,
+        "scope": "仅限所列对照。来源声明不等于逐片坐标。pHash 用于已生成该指纹的样本。",
+        "phash_threshold": 4,
+        "dhash_threshold": 2,
+        "near_m": 200,
+        "buffer_deg": 0.002,
+    }

@@ -30,7 +30,7 @@ def check() -> None:
     ) as client:
         assert client.get("/").status_code == client.get("/docs").status_code == 200
         before = client.get("/api/samples").raise_for_status().json()
-        for sample in before:
+        for sample in before["items"]:
             sid = sample["id"]
             if sid not in expected:
                 continue

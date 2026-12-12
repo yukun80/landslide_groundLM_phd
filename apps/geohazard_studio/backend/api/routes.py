@@ -1,28 +1,34 @@
-import base64
-import io
 import os
 import re
 import threading
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
-from fastapi import APIRouter, Response, UploadFile
+from fastapi import APIRouter, Query, Response, UploadFile
 from fastapi.responses import FileResponse
-from PIL import Image
 from pydantic import BaseModel
 
 from backend import db
+from backend.core import annotations
+from backend.core import batch_runner as batch
 from backend.core import osm_gis_engine as gis
 from backend.core import rag_workshop as rag
 from backend.core.adapters import ingest
 from backend.core.benchmark_exporter import export_package
-from backend.core.llm_providers import TASKS, draft, validate_answers
-from backend.core.raster_engine import mask_path, observed, png, render
+from backend.core.instance_engine import (
+    candidate,
+    from_png,
+    invalidate,
+    store_candidate,
+)
+from backend.core.leakage_audit import audit_scope, declare
+from backend.core.llm_providers import deepseek_model
+from backend.core.model_requests import segment
+from backend.core.raster_engine import render
 from backend.core.sam2_service import sam
 from backend.core.som_renderer import panel
-from backend.schemas import ImportRequest, Prompt, Review
-from backend.settings import WORK, write_bytes
+from backend.schemas import Edit, ImportRequest, Prompt, Review, SourceDeclaration
+from backend.settings import WORK, offline, profile
 
 router = APIRouter(prefix="/api")
 edit_lock = threading.RLock()
@@ -36,22 +42,41 @@ class MaskChange(BaseModel):
 
 class ReviewChange(BaseModel):
     revision: int
+    version: int | None = None
     review: Review
+
+
+class RecipeBody(BaseModel):
+    recipe: str
 
 
 @router.get("/settings")
 def settings() -> dict:
     return {
+        "offline": offline(),
+        "test_profile": bool(profile),
         "sam": Path(os.getenv("SAM2_CHECKPOINT", "")).is_file(),
         "roots": {
             k: os.getenv(k, "")
             for k in ["GDCLD_ROOT", "MULTI_ROOT", "GVLM_ROOT", "IMPORT_ROOT"]
         },
+        "deepseek": deepseek_model(),
         "providers": {
             "local": True,
-            "gemini": bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL")),
-            "openai": bool(os.getenv("OPENAI_BASE_URL") and os.getenv("OPENAI_MODEL")),
+            "gemini": bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL"))
+            and not offline(),
+            "openai": bool(os.getenv("OPENAI_BASE_URL") and os.getenv("OPENAI_MODEL"))
+            and not offline(),
             "xiaomi": bool(os.getenv("XIAOMI_LENS_URL")),
+            "qwen": bool(os.getenv("QWEN_BASE_URL")),
+            "qwen_deepseek": bool(
+                os.getenv("QWEN_BASE_URL") and os.getenv("DEEPSEEK_API_KEY")
+            )
+            and not offline(),
+            "xiaomi_deepseek": bool(
+                os.getenv("XIAOMI_LENS_URL") and os.getenv("DEEPSEEK_API_KEY")
+            )
+            and not offline(),
         },
     }
 
@@ -61,15 +86,41 @@ def add(request: ImportRequest) -> dict:
     records = ingest(request)
     if not records:
         raise ValueError("清单范围内没有可用样本")
+    for s in records:
+        s.minimum_area_px = request.minimum_area_px
     added = sum(
         db.save(s, "import", {"source": s.source, "key": s.key}) for s in records
     )
     return {"added": added, "total": len(records), "ids": [s.id for s in records]}
 
 
+@router.post("/declarations")
+def declarations(data: SourceDeclaration) -> dict:
+    return {"count": declare(data)}
+
+
 @router.get("/samples")
-def samples() -> list[dict]:
-    return [s.model_dump() for s in db.records()]
+def samples(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(40, ge=1, le=100),
+    source: str = "",
+    status: str = "",
+    layer: str = "",
+    area: Literal["", "0", "1", "2"] = "",
+    quality: Literal["", "hard", "warning", "stale", "risk", "pending"] = "",
+    q: str = "",
+    sort: Literal["risk", "created"] = "risk",
+    job: str = "",
+    split: str = "",
+) -> dict:
+    return db.page(
+        page, page_size, source, status, layer, area, quality, q, sort, job, split
+    )
+
+
+@router.get("/samples/{sid}")
+def detail(sid: str) -> dict:
+    return db.get(sid).model_dump()
 
 
 @router.get("/samples/{sid}/audit")
@@ -89,58 +140,39 @@ def som(sid: str) -> Response:
     return Response(panel(db.get(sid)), media_type="image/png")
 
 
+@router.get("/samples/{sid}/candidate")
+def proposed(sid: str) -> dict:
+    s = db.get(sid)
+    return candidate(s, s.candidate) if s.candidate else {}
+
+
+@router.post("/samples/{sid}/instances")
+def edit_instances(sid: str, edit: Edit) -> dict:
+    return db.edit(db.get(sid), edit).model_dump()
+
+
 @router.put("/samples/{sid}/mask")
 def save_mask(sid: str, change: MaskChange) -> dict:
-    with edit_lock:
-        s = db.get(sid)
-        if s.revision != change.revision:
-            raise ValueError("请刷新后再保存，已有新版本")
-        data = base64.b64decode(change.png_base64, validate=True)
-        with Image.open(io.BytesIO(data)) as im:
-            if im.format != "PNG" or im.size != (s.width, s.height):
-                raise ValueError("掩码必须为原尺寸 PNG")
-            binary = np.array(im.convert("L")) > 127
-        valid = observed(s)
-        binary &= valid
-        s.revision += 1
-        s.fraction = float(binary.sum() / max(1, valid.sum()))
-        s.review = Review(status="Edit", scene=s.review.scene, hard=s.review.hard)
-        write_bytes(mask_path(s), png(binary.astype(np.uint8) * 255))
-        db.save(
-            s,
-            "mask",
-            {
-                "revision": s.revision,
-                "editor": change.editor,
-                "pixels": int(binary.sum()),
-            },
-        )
-        return s.model_dump()
+    s = db.get(sid)
+    action = "replace" if from_png(s, change.png_base64).any() else "clear"
+    key = store_candidate(s, change.png_base64, "manual", None)
+    return edit_instances(
+        sid,
+        Edit(
+            action=action, candidate=key, editor=change.editor, revision=change.revision
+        ),
+    )
 
 
 @router.put("/samples/{sid}/review")
 def review(sid: str, change: ReviewChange) -> dict:
-    with edit_lock:
-        s = db.get(sid)
-        if change.revision != s.revision:
-            raise ValueError("掩码已变化，请重新核验")
-        r = change.review
-        if r.status in ("Approved", "Abstain") and not all(
-            r.answers.get(k, "").strip() for k in TASKS
-        ):
-            raise ValueError("请逐项核验 T1～T5")
-        validate_answers(r.answers, s.available_modalities, gis.facts(s).physical)
-        s.review = r
-        db.save(
-            s,
-            "review",
-            dict(
-                r.model_dump(),
-                revision=s.revision,
-                human_reviewed=r.status in ("Approved", "Abstain"),
-            ),
-        )
-        return s.model_dump()
+    s = db.get(sid)
+    if change.revision != s.revision or (
+        change.version is not None and change.version != s.version
+    ):
+        raise ValueError("记录已变化，请刷新后再核验")
+    annotations.review(s, change.review)
+    return s.model_dump()
 
 
 @router.post("/sam2/encode")
@@ -149,8 +181,17 @@ def encode(prompt: Prompt) -> dict:
 
 
 @router.post("/sam2/predict")
-def predict(prompt: Prompt) -> dict:
-    return sam.predict(db.get(prompt.id), prompt)
+def predict(prompt: Prompt, simulate: bool = False) -> dict:
+    s = db.get(prompt.id)
+    if simulate:
+        result = segment(s, True, prompt.points, prompt.box)
+        result.update(device="simulation", predict_ms=0, cache="offline")
+    else:
+        result = sam.predict(s, prompt)
+    result["candidate"] = store_candidate(
+        s, result["mask"], "sam2", result["score"], simulate
+    )
+    return result
 
 
 @router.get("/samples/{sid}/gis")
@@ -159,30 +200,20 @@ def relations(sid: str) -> dict:
     return {"facts": gis.facts(s).model_dump(), "vectors": gis.pixel_vectors(s)}
 
 
-def changed(sid: str, action: str, detail: dict) -> None:
-    with edit_lock:
-        s = db.get(sid)
-        if s.review.status in ("Approved", "Abstain"):
-            s.review = Review(status="Edit", scene=s.review.scene, hard=s.review.hard)
-        db.save(s, action, detail)
-
-
 @router.post("/samples/{sid}/osm")
-def osm(sid: str) -> dict:
+def osm(sid: str, enabled: bool = True) -> dict:
     s = db.get(sid)
-    response = gis.fetch(s)
-    if (
-        response["status"] in ("downloaded", "empty")
-        and not gis.vector_path(s).exists()
-    ):
-        changed(sid, "osm", response)
-    return response
+    result = annotations.set_osm(s, enabled)
+    db.save(s, "osm", result)
+    return result
 
 
 @router.post("/samples/{sid}/vectors")
 def upload(sid: str, file: UploadFile) -> dict:
-    count = gis.upload(db.get(sid), file.filename or "", file.file.read(20_000_001))
-    changed(sid, "vectors", {"count": count})
+    s = db.get(sid)
+    count = gis.upload(s, file.filename or "", file.file.read(20_000_001))
+    invalidate(s, True)
+    db.save(s, "vectors", {"count": count})
     return {"count": count}
 
 
@@ -191,32 +222,45 @@ def default_vectors(sid: str) -> dict:
     s = db.get(sid)
     path = gis.vector_path(s)
     if path.exists():
-        path.rename(path.with_suffix(".previous"))
-        changed(sid, "restore_osm", {})
+        path.rename(path.with_suffix(f".previous-{s.version}"))
+        invalidate(s, True)
+        db.save(s, "restore_osm", {})
     return {"restored": True}
 
 
 @router.post("/samples/{sid}/draft")
+@router.post("/samples/{sid}/refresh")
 def generate(
-    sid: str, provider: Literal["local", "gemini", "openai", "xiaomi"] = "local"
+    sid: str,
+    provider: Literal[
+        "local",
+        "qwen",
+        "xiaomi",
+        "qwen_deepseek",
+        "xiaomi_deepseek",
+        "gemini",
+        "openai",
+    ] = "local",
+    simulate: bool = False,
+    revision: int | None = None,
 ) -> dict:
     s = db.get(sid)
-    response = draft(s, gis.facts(s), provider)
-    with edit_lock:
-        current = db.get(sid)
-        if current.revision != s.revision:
-            raise ValueError("掩码已更新，请重新生成")
-        db.save(current, "draft", {"revision": s.revision, **response})
-    return response
+    if revision is not None and revision != s.revision:
+        raise ValueError("标注已更新")
+    return annotations.refresh(s, provider, simulate)
 
 
 @router.get("/knowledge")
 def knowledge() -> dict:
     cases = rag.load("cases")
+    for card in cases:
+        if card.get("sample_id"):
+            s = db.get(card["sample_id"])
+            card["stale"] = not annotations.current(s, "rag_case_sync")
     return {
         "rules": rag.load("rules"),
         "cases": cases,
-        "audit": rag.audit(db.records(), cases),
+        "audit": audit_scope(cases=cases),
     }
 
 
@@ -230,10 +274,73 @@ def remove(kind: str, identifier: str) -> dict:
     return rag.edit(kind, identifier, None)
 
 
+@router.post("/jobs")
+def start_job(body: RecipeBody) -> dict:
+    job = batch.create_job(batch.parse(body.recipe))
+    batch.run(job, background=True)
+    return batch.status(job)
+
+
+@router.get("/jobs")
+def jobs() -> list[dict]:
+    with db.connect() as con:
+        return [
+            dict(row)
+            for row in con.execute(
+                "select id,state,created from batch_jobs order by created desc limit 100"
+            )
+        ]
+
+
+@router.get("/jobs/{job}")
+def job_status(job: str) -> dict:
+    return batch.status(job)
+
+
+@router.post("/jobs/{job}/{action}")
+def update_job(
+    job: str,
+    action: Literal["pause", "resume", "retry"],
+    seq: int | None = None,
+    max_paid_calls: int | None = None,
+) -> dict:
+    if action == "pause":
+        batch.change_state(job, "paused")
+    else:
+        retry = None
+        if action == "retry":
+            retry = (
+                [seq]
+                if seq is not None
+                else [r["seq"] for r in batch.status(job)["failed"]]
+            )
+        batch.run(job, retry, True, max_paid_calls)
+    return batch.status(job)
+
+
+@router.get("/releases")
+def releases(job: str = "") -> list[str]:
+    with db.connect() as con:
+        return [
+            r[0]
+            for r in con.execute(
+                "select id from releases where job=? order by rowid desc", (job,)
+            )
+        ]
+
+
 @router.post("/export")
-def export(mode: Literal["preview", "reviewed"] = "preview") -> dict:
+def export(
+    mode: Literal["preview", "reviewed", "benchmark_v1", "benchmark_v2"] = "preview",
+    job: str = "",
+    parent: str = "",
+) -> dict:
+    if job and batch.status(job)["state"] != "completed":
+        raise ValueError("请先完成该批次")
+    if mode == "reviewed":
+        mode = "benchmark_v2"
     with edit_lock, rag.LOCK:
-        return export_package(db.records(), mode)
+        return export_package(db.records(job), mode, job, parent)
 
 
 @router.get("/export/{stamp}")

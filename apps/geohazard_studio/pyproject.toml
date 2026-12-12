@@ -1,6 +1,6 @@
 [project]
 name = "geohazard-studio"
-version = "1.0.0"
+version = "2.0.0"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
 [tool.setuptools.dynamic]

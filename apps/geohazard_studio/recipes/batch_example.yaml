@@ -1,0 +1,17 @@
+simulate: false
+provider: qwen_deepseek
+max_samples: 12
+max_paid_calls: 0
+refine_sam2: true
+datasets:
+  - source: GDCLD
+    split: train
+    root: ""
+    count: 4
+    mask_policy: candidate
+    auto_replace_low_quality: false
+    threshold: 0.6
+    enable_osm: false
+  - {source: mm-dataset, split: val, count: 4, provider: qwen}
+  - {source: GVLM, split: test, count: 4, mask_policy: keep}
+

@@ -8,10 +8,11 @@ import rasterio
 from affine import Affine
 from PIL import Image
 from pyproj import CRS, Geod
+from rasterio.features import rasterize
 from rasterio.warp import Resampling, reproject, transform_bounds
 from rasterio.windows import Window
 
-from backend.schemas import SampleRecord
+from backend.schemas import Instance, SampleRecord
 from backend.settings import WORK, digest, write_bytes
 
 
@@ -127,7 +128,28 @@ def mask_path(sample: SampleRecord) -> Path:
     return WORK / "annotations" / f"{sample.id}-{sample.revision}.png"
 
 
+def instance_pixels(sample: SampleRecord, instances: list[Instance]) -> np.ndarray:
+    polygons = [
+        {"type": "Polygon", "coordinates": part}
+        for obj in instances
+        for part in obj.polygon
+    ]
+    shape = (sample.height, sample.width)
+    if not polygons:
+        return np.zeros(shape, bool)
+    return rasterize(polygons, out_shape=shape, dtype="uint8").astype(bool)
+
+
 def mask(sample: SampleRecord) -> np.ndarray:
+    if sample.mask_revision_hash:
+        return instance_pixels(
+            sample,
+            [obj for obj in sample.working_instances if obj.label == "landslide"],
+        )
+    return legacy_mask(sample)
+
+
+def legacy_mask(sample: SampleRecord) -> np.ndarray:
     if sample.revision or "mask" not in sample.paths:
         with Image.open(mask_path(sample)) as im:
             return np.asarray(im.convert("L")) > 0
@@ -147,6 +169,7 @@ def identify(sample: SampleRecord) -> None:
     sample.dhash = int.from_bytes(
         np.packbits(thumbnail[:, 1:] > thumbnail[:, :-1]).tobytes(), "big"
     )
+    sample.phash = perceptual_hash(image)
     sample.optical_sha256 = digest(image.tobytes())
     sample.image_sha256 = digest(
         b"".join(read(sample, m)[0].tobytes() for m in sample.available_modalities)
@@ -309,13 +332,14 @@ def render(sample: SampleRecord, view: str, scale: int = 0) -> Path:
         "slope",
         "relative",
         "mask",
+        "original",
         "valid",
     }:
         raise ValueError("视图无效")
     output = (
         WORK
         / "cache"
-        / f"{sample.id}-{sample.revision if view == 'mask' else 0}-{view}-{scale}.png"
+        / f"{sample.id}-{sample.mask_revision_hash or sample.revision if view == 'mask' else 0}-{view}-{scale}.png"
     )
     if (
         view == "InSAR"
@@ -325,7 +349,12 @@ def render(sample: SampleRecord, view: str, scale: int = 0) -> Path:
         raise ValueError("无单位，不能使用物理量程")
     if output.exists():
         return output
-    if view in ("mask", "valid"):
+    if view == "original":
+        image = (
+            legacy_mask(sample.model_copy(update={"revision": 0})).astype(np.uint8)
+            * 255
+        )
+    elif view in ("mask", "valid"):
         image = (mask(sample) if view == "mask" else observed(sample)).astype(
             np.uint8
         ) * 255
@@ -372,3 +401,12 @@ def render(sample: SampleRecord, view: str, scale: int = 0) -> Path:
                 image = np.dstack([color, valid.astype(np.uint8) * 255])
     write_bytes(output, png(image))
     return output
+
+
+def perceptual_hash(image: np.ndarray) -> str:
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    reduced = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(
+        np.float32
+    )
+    coeff = cv2.dct(reduced)[:8, :8]
+    return np.packbits(coeff > np.median(coeff)).tobytes().hex()

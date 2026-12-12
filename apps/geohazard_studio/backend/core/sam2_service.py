@@ -20,6 +20,15 @@ class Segmentation:
         self.model = None
         self.device = "cpu"
 
+    def release(self) -> None:
+        with self.lock:
+            self.recent.clear()
+            self.model = None
+            if self.device == "cuda":
+                import torch
+
+                torch.cuda.empty_cache()
+
     def encode(self, sample: SampleRecord) -> dict:
         with self.lock:
             start = time.perf_counter()
@@ -37,6 +46,10 @@ class Segmentation:
                     if os.getenv("SAM2_DEVICE") != "cpu" and torch.cuda.is_available()
                     else "cpu"
                 )
+                if self.device == "cuda" and torch.cuda.mem_get_info()[0] < 3 * 1024**3:
+                    raise ValueError(
+                        "空闲显存不足 3 GiB，请先停止其他本地模型或使用 CPU"
+                    )
                 self.model = build_sam2(
                     config, str(path), device=self.device, mode="eval"
                 )
@@ -110,7 +123,7 @@ class Segmentation:
             return dict(
                 meta,
                 predict_ms=duration,
-                score=float(scores[i]),
+                score=float(np.clip(scores[i], 0, 1)),
                 polygons=[c[:, 0, :].tolist() for c in contours],
                 mask=base64.b64encode(png(binary)).decode(),
             )
