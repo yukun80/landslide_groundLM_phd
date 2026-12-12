@@ -323,9 +323,9 @@ def _write_research_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="汇总 5 组消融缓存、绘图、失败诊断并生成科研报告")
-    parser.add_argument("--exp-dir", type=Path, default=ROOT / "outputs/exp_pilot_rag")
-    parser.add_argument("--benchmark", type=Path, default=ROOT / "datasets/pilot_benchmark_gemini4/benchmark.json")
-    parser.add_argument("--phys-cache", type=Path, default=ROOT / "datasets/pilot_benchmark_gemini4/physical_stats_cache.json")
+    parser.add_argument("--exp-dir", type=Path, default=ROOT / "outputs/exp_formal_rag")
+    parser.add_argument("--benchmark", type=Path, default=ROOT / "datasets/formal_benchmark_v2/benchmark.json")
+    parser.add_argument("--phys-cache", type=Path, default=ROOT / "datasets/formal_benchmark_v2/physical_stats_cache.json")
     args = parser.parse_args()
 
     out_dir = args.exp_dir if args.exp_dir.is_absolute() else (ROOT / args.exp_dir)

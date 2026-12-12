@@ -1,0 +1,78 @@
+# 大尺幅遥感影像由粗到精（Coarse-to-Fine）解译与三方案公平对比配置
+output_dir: outputs/large_scale_comparison
+
+interpreter:
+  # 子窗口 B 未训练完前使用过渡底座 xiaomi_lens；训练完成后一键切换 qwen35_sam2
+  backend: xiaomi_lens
+  checkpoint: outputs/full-merged-finetune-prefetch1/best.pt
+  rgb_only: false
+  max_new_tokens: 240
+  max_seq_len: 4096
+
+rag:
+  enabled: false
+  use_phys_summary: true
+  use_rule_rag: true
+  use_case_rag: true
+  structured_output: true
+  rules_path: datasets/formal_benchmark_v2/rag/rules.json
+  cases_path: datasets/formal_benchmark_v2/rag/cases.json
+  top_k_rules: 3
+  top_k_cases: 2
+  weight_phys: 0.55
+  weight_vis: 0.45
+
+pipeline:
+  brute_force_tile_pixels: 512
+  brute_force_overlap_pixels: 128
+  min_gt_component_pixels: 16
+  target_recall_overlap_threshold: 0.15
+  hidden_optical_contrast_threshold: 32.0
+
+screening:
+  block_size_pixels: 128
+  score_threshold: 0.36
+  high_confidence_block_threshold: 0.48
+  min_component_blocks: 2
+  morph_close_iterations: 1
+  min_valid_coverage_ratio: 0.35
+
+optical_screening:
+  preview_max_pixels: 1024
+  score_threshold: 0.68
+  min_component_pixels: 24
+  morph_close_iterations: 1
+
+dynamic_window:
+  min_window_edge_pixels: 512
+  max_single_window_edge_pixels: 1024
+  context_margin_ratio: 0.35
+  min_context_margin_pixels: 96
+  downslope_extra_margin_pixels: 64
+  sub_window_edge_pixels: 512
+  sub_window_overlap_pixels: 128
+
+aggregation:
+  fusion_mode: gaussian_weighted
+  probability_threshold: 0.5
+  gaussian_sigma_ratio: 0.35
+  min_hazard_area_pixels: 32
+
+default_scene: Enshi_China
+
+# 本地 GVLM 1.1 8-bit 实景目录（高程 DEM 与 InSAR 缺失，专门用于测试高程缺失下的双时相 SAR 代理退化模式）
+scenes:
+  Enshi_China:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Enshi_China
+  Longchuan_China:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Longchuan_China
+  Mtauchira_Malawi:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Mtauchira_Malawi
+  Nippes_Haiti:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Nippes_Haiti
+  Saint_Sebastian_Brazil:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Saint_Sebastian_Brazil
+  TeHaroto_NewZealand:
+    gvlm_dir: datasets/GVLM_1.1_8bit/TeHaroto_NewZealand
+  Wuxie_China:
+    gvlm_dir: datasets/GVLM_1.1_8bit/Wuxie_China

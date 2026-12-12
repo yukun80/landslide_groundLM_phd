@@ -1,11 +1,11 @@
 # 多源遥感滑坡精细解译与双模态 RAG 统一消融配置
 checkpoint: outputs/full-merged-finetune-prefetch1/best.pt
-benchmark_path: datasets/pilot_benchmark_gemini4/benchmark.json
-fallback_candidates_path: datasets/pilot_benchmark_gemini4/pilot_candidates.jsonl
-physical_stats_cache: datasets/pilot_benchmark_gemini4/physical_stats_cache.json
-rules_path: datasets/pilot_benchmark_gemini4/rag/rules.json
-cases_path: datasets/pilot_benchmark_gemini4/rag/cases.json
-output_dir: outputs/exp_pilot_rag
+benchmark_path: datasets/formal_benchmark_v2/benchmark.json
+fallback_candidates_path: datasets/formal_benchmark_v2/formal_candidates.jsonl
+physical_stats_cache: datasets/formal_benchmark_v2/physical_stats_cache.json
+rules_path: datasets/formal_benchmark_v2/rag/rules.json
+cases_path: datasets/formal_benchmark_v2/rag/cases.json
+output_dir: outputs/exp_formal_rag
 
 runtime:
   seed: 20261209

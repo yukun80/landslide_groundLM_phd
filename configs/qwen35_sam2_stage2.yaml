@@ -1,0 +1,65 @@
+# 创新点一 Stage 2 配置（方案 A 均衡高效版）：LoRA + [SEG] 增量 + 多源/缺模态/负拒答 + 多档 RAG 混合
+stage: 2
+seed: 20261209
+output_dir: outputs/qwen35_sam2_stage2
+stage1_checkpoint: outputs/qwen35_sam2_stage1/best.pt
+
+model:
+  qwen_model_path: checkpoints/Qwen3.5-4B
+  llm_backend: qwen3_5
+  sam2_backend: official
+  sam2_config_name: configs/sam2.1/sam2.1_hiera_b+.yaml
+  sam2_checkpoint_path: checkpoints/sam2/sam2.1_hiera_base_plus.pt
+  seg_token: "[SEG]"
+  sam2_image_size: 512
+  vlm_image_edge: 512
+  sam2_embed_dim: 256
+  high_res_channels: [32, 64]
+  adapter_base_channels: 64
+  num_seg_prompt_tokens: 2
+  mask_threshold: 0.5
+  max_new_tokens: 320
+  max_seq_len: 3072
+  dtype: bfloat16
+  device: cuda
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  dice_loss_weight: 1.0
+  bce_loss_weight: 2.0
+
+data:
+  train_jsonl: datasets/landslide_lens_full_positive_v1/train.jsonl
+  val_jsonl: datasets/landslide_lens_full_positive_v1/val.jsonl
+  supplement_jsonl: datasets/formal_benchmark_v2/train_neg_abstain_supplement.jsonl
+  # 方案 A：保留全部 4,304 多源正样本 + 确定性抽取 2,200 缺模态纯光学正样本 + 270x6 负/拒答（约占 20%）。
+  max_samples_per_source:
+    GDCLD: 1500
+    landslide4sense: 700
+  supplement_val_count: 30
+  supplement_repeat_factor: 6
+  val_multisource_positive_count: 30
+  val_optical_only_positive_count: 10
+  multisource_only: false
+  use_physical_summary_prompt: true
+  rag_prompt_mix: true
+  rules_path: datasets/formal_benchmark_v2/rag/rules.json
+  cases_path: datasets/formal_benchmark_v2/rag/cases.json
+  forbidden_benchmark_paths:
+    - datasets/formal_benchmark_v2/benchmark.json
+
+training:
+  epochs: 2
+  micro_batch_size: 1
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  warmup_ratio: 0.03
+  save_every_steps: 200
+  lora_learning_rate: 0.0001
+  adapter_learning_rate: 0.00005
+  decoder_learning_rate: 0.00002
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  lm_loss_weight: 1.0
+  mask_loss_weight: 1.0
+  log_every_steps: 10

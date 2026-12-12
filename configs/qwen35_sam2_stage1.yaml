@@ -1,0 +1,50 @@
+# 创新点一 Stage 1 配置：特征级多源物理对齐（冻结 Qwen3.5-4B 与 SAM-2 Image Encoder）
+stage: 1
+seed: 20261209
+output_dir: outputs/qwen35_sam2_stage1
+
+model:
+  qwen_model_path: checkpoints/Qwen3.5-4B
+  llm_backend: qwen3_5
+  sam2_backend: official
+  sam2_config_name: configs/sam2.1/sam2.1_hiera_b+.yaml
+  sam2_checkpoint_path: checkpoints/sam2/sam2.1_hiera_base_plus.pt
+  seg_token: "[SEG]"
+  sam2_image_size: 512
+  vlm_image_edge: 512
+  sam2_embed_dim: 256
+  high_res_channels: [32, 64]
+  adapter_base_channels: 64
+  num_seg_prompt_tokens: 2
+  mask_threshold: 0.5
+  max_new_tokens: 320
+  max_seq_len: 2048
+  dtype: bfloat16
+  device: cuda
+  dice_loss_weight: 1.0
+  bce_loss_weight: 2.0
+
+data:
+  train_jsonl: datasets/landslide_lens_full_positive_v1/train.jsonl
+  val_jsonl: datasets/landslide_lens_full_positive_v1/val.jsonl
+  supplement_jsonl: null
+  multisource_only: true
+  use_physical_summary_prompt: true
+  forbidden_benchmark_paths:
+    - datasets/formal_benchmark_v2/benchmark.json
+
+training:
+  epochs: 2
+  micro_batch_size: 1
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  warmup_ratio: 0.03
+  save_every_steps: 200
+  adapter_learning_rate: 0.0002
+  decoder_learning_rate: 0.00005
+  lora_learning_rate: 0.0
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  lm_loss_weight: 0.0
+  mask_loss_weight: 1.0
+  log_every_steps: 10

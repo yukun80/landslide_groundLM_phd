@@ -50,10 +50,10 @@
 
 ## 证据与限制
 
-- [完成报告](../../datasets/landslide_lens_positive_v1/description_v2/review_20261112/completion.json)
+- [完成报告](../../outputs/description-v2-archive/completion-review-20261112.json)
 - [数据检查](../../outputs/data-check-review-20261112.json)
-- [两版编码检查](../../datasets/landslide_lens_positive_v1/description_v2/loader_smoke_review_20261112.json)
-- [本轮逐项核对](../../datasets/landslide_lens_positive_v1/description_v2/checks_review_20261112.json)
+- [两版编码检查](../../outputs/description-v2-archive/loader_smoke_review_20261112.json)
+- [本轮逐项核对](../../outputs/description-v2-archive/checks_review_20261112.json)
 
 逐条新旧答案、原始模型返回和实际图片身份保存在本轮`samples/`中。
 InSAR仅描述相对显示、局部形态与目标内外关系；不输出确定活动性或形变大小。
