@@ -2,7 +2,7 @@
 
 [返回共享上下文](README.md) · [上一节：多窗口协作工作流](04-agent-workflow.md)
 
-> **当前状态**：`apps/geohazard_studio/` 为**规划待建独立工程**（由子窗口 S 负责落地），本页登记知识产权边界、任意模态标注与知识库契约及单向依赖红线。
+> **当前状态（2026-12-12）**：[GeoHazard Studio V1.0](../../apps/geohazard_studio/README.md) 已完成 12 例本地流程验证，形成 24 个预览视图。外部地图与模型服务、人工审核及独立事件核验尚未完成，详见[验收报告](../../apps/geohazard_studio/docs/acceptance-report.md)。
 
 ## 一、1 项发明专利 + 2 项软件著作权工程边界
 

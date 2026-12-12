@@ -5,6 +5,7 @@
 ## 项目共享上下文（新窗口启动必读）
 
 - **[共享上下文主索引](project-context/README.md)**：任意模态三大创新点、T1～T6 评测红线、基线保护与协作约定。
+- [GeoHazard Studio V1.0 · 本地标注、空间核验与知识库导出](../apps/geohazard_studio/README.md)（已完成首轮本地验收，外部服务与人工审核待核验）。
 - [专利软著布局与独立标注软件规划](project-context/05-ip-and-studio-plan.md)：发明专利新版主线、2 软著边界与 `apps/geohazard_studio/` 契约。
 - [本地历史数据集审计与清理记录](project-context/dataset-audit.md)：本地数据终态、解耦与清理记录。
 - [未处理原始数据分层接入路线图](project-context/raw-datasets-roadmap.md)：外部原始库只读保护与分阶段接入规划。

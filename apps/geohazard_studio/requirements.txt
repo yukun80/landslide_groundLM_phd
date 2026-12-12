@@ -1,0 +1,16 @@
+fastapi>=0.115,<1
+pydantic>=2.11,<3
+uvicorn>=0.32
+httpx>=0.28
+python-dotenv>=1.0
+python-multipart>=0.0.20
+numpy>=1.26,<3
+rasterio>=1.4,<2
+geopandas>=1.0,<2
+shapely>=2.0
+pyproj>=3.6
+pyogrio>=0.10
+Pillow>=10.2
+opencv-python-headless>=4.10
+pytest>=8
+playwright==1.51.0

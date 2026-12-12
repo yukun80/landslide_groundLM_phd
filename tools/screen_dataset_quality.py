@@ -718,16 +718,18 @@ def screen_all_positive_samples(batch_size: int, resume: bool) -> None:
 
     all_rows = load_all_positive_rows()
     test_contract_valid = verify_test_batch_contract()
+    unchecked_rows = [r for r in all_rows if str(r["id"]) not in done_ids]
+    logger.info(f"开始多线程完整性核查，待检样本 {len(unchecked_rows)} 例...")
+    with ThreadPoolExecutor(max_workers=8) as check_pool:
+        integrity_results = list(check_pool.map(check_positive_integrity, unchecked_rows))
+
     pending_gpu_rows: list[JsonObject] = []
 
     with scores_path.open("a", encoding="utf-8") as handle:
-        for row in all_rows:
+        for row, (integrity_ok, integrity_errors, truth_mask, valid_mask) in zip(
+            unchecked_rows, integrity_results
+        ):
             sid = str(row["id"])
-            if sid in done_ids:
-                continue
-            else:
-                pass
-            integrity_ok, integrity_errors, truth_mask, valid_mask = check_positive_integrity(row)
             valid_pixels = int(valid_mask.sum()) if valid_mask is not None else 0
 
             if not integrity_ok or truth_mask is None or valid_mask is None:
@@ -841,8 +843,8 @@ def screen_all_positive_samples(batch_size: int, resume: bool) -> None:
                 sid = str(item.row["id"])
                 metrics = score(pred_bool, item.truth_mask, item.valid_mask)
                 cache_source = "batched_early_stop_gpu"
-                # 对 0.5 边界附近及正式基准 140 正例，用 batch=1 早停精算对齐官方单条推理路径
-                if 0.40 <= float(metrics["iou"]) <= 0.60 or sid in benchmark_positive_ids:
+                # 对 0.5±0.04 边界附近及正式基准 140 正例，用 batch=1 早停精算对齐官方单条推理路径
+                if 0.46 <= float(metrics["iou"]) <= 0.54 or sid in benchmark_positive_ids:
                     pred_bool, _b1_cnt, _b1_tok, _b1_sec = run_batched_early_stop_inference(
                         model, processor, [item]
                     )[0]
