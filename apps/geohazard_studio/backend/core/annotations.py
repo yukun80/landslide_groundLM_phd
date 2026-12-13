@@ -1,7 +1,8 @@
 from backend import db
 from backend.core import osm_gis_engine as gis
-from backend.core.instance_engine import invalidate, source_signature
+from backend.core.instance_engine import invalidate_all, source_signature
 from backend.core.llm_providers import TASKS, check_grounding, draft
+from backend.core.quality_triage import eligible
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, Derived, Review, SampleRecord
 from backend.settings import WORK, digest, profile, write_json
@@ -9,7 +10,7 @@ from backend.settings import WORK, digest, profile, write_json
 
 def ref(s: SampleRecord, key: str = "") -> Derived:
     return Derived(
-        based_on_mask_hash=s.mask_revision_hash, revision=s.revision, key=key
+        based_on_mask_hash=s.mask_revision_hash, revision=s.basis_revision, key=key
     )
 
 
@@ -19,7 +20,7 @@ def current(s: SampleRecord, name: str) -> bool:
         record
         and not record.stale
         and record.based_on_mask_hash == s.mask_revision_hash
-        and record.revision == s.revision
+        and record.revision == s.basis_revision
     )
 
 
@@ -42,6 +43,8 @@ def refresh(
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
 ) -> dict:
+    if not eligible(s):
+        raise ValueError("请先完成隔离审核或确认缺失的掩码")
     f = observe(s)
     try:
         response = draft(s, f, provider, simulated, job, maximum, rule_ids)
@@ -63,7 +66,14 @@ def refresh(
         s.derived["rag_case_sync"].stale = True
     s.text_pipeline_mode = response["mode"]
     s.simulated = s.simulated or bool(response.get("simulated"))
-    s.provider = provider
+    for field in (
+        "prompt_template_id",
+        "prompt_template_version",
+        "prompt_hash",
+        "prompt_components",
+    ):
+        setattr(s, field, response[field])
+    s.provider = response["provider"]
     s.cited_rules = response.get("rules", {})
     s.text_warning = ""
     db.save(
@@ -82,6 +92,14 @@ def refresh(
 def review(s: SampleRecord, r: Review) -> None:
     approved = r.status in ("Approved", "Abstain")
     if approved:
+        if not eligible(s):
+            raise ValueError("请先完成隔离审核或确认缺失的掩码")
+        if s.triage_status == "abstain_quality" and (
+            r.status != "Abstain" or r.abstention_type != "quality_occlusion"
+        ):
+            raise ValueError("质量拒答样本必须按质量遮挡拒答")
+        if s.triage_status == "valid_negative" and r.scene != "negative_confusion":
+            raise ValueError("请保留负样本场景")
         if s.source_signature != source_signature(s):
             raise ValueError("源文件发生改变，请核对后重新导入")
         if s.simulated and not profile:
@@ -107,7 +125,7 @@ def review(s: SampleRecord, r: Review) -> None:
         "review",
         dict(
             r.model_dump(),
-            revision=s.revision,
+            revision=s.basis_revision,
             human_reviewed=approved and not profile,
             test_review=approved and bool(profile),
             based_on_mask_hash=s.mask_revision_hash,
@@ -123,6 +141,6 @@ def set_osm(s: SampleRecord, enabled: bool) -> dict:
     else:
         result = gis.fetch(s)
     if result["status"] != s.osm_status:
-        invalidate(s, True)
+        invalidate_all(s, True)
         s.osm_status = result["status"]
     return result

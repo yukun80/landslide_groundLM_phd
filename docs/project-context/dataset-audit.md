@@ -27,4 +27,14 @@
 3. **历史构建脚本退役说明**：
    - `src/xiaomi_lens/full_dataset/common.py` 中用于 2026-11 构建期核对旧快照的 `check_protection` 随核心集 1 定稿自然退役；所有活跃训练、推理、评测、本地演示页与三大创新点管线均零依赖且全部通过回归自检。
 
+## 三、双核心集第一步全量筛选与剪切隔离记录（2026-12-13）
+
+- **筛选模型与规则**：使用 `checkpoints/Xiaomi-Lens-0` + `outputs/full-merged-finetune-prefetch1/best.pt`（`rgb_only=False`）按原图有效区 `IoU >= 0.5` 留存正样本；核心集 2 中 `negative_confusion` 负样本按要求全部切出待核查，`evidence_insufficient` 拒答样本经 100% 拼图视觉核查确认有效后留存。
+- **核心集 1（`datasets/landslide_lens_full_positive_v1` → `datasets/landslide_lens_full_positive_v1_to_review`）**：
+  - 全量 `18,987` 例：**留存 `10,282` 例**（`train 8,736 / val 749 / test 797`），**迁出 `8,705` 例**（GDCLD 留 7,070/切 4,502；L4S 留 903/切 1,328；多模态 留 2,309/切 2,875）；已解除顶层软链并写入清洗清单，保持 `review/merged_descriptions/` 只读不动。
+- **核心集 2（`datasets/formal_benchmark_v2` → `datasets/formal_benchmark_v2_to_review`）**：
+  - 评测集 `200` 例：**留存 `74` 例**（`regular 28` + `hidden_conflict 21` + `evidence_insufficient 25`），**迁出 `126` 例**（含 91 例共享低质正例及全部 35 例负例），`_to_review/samples/` 已拷贝实体化自包含；
+  - 补充集 `300` 例：**留存 `120` 例**拒答样本，**迁出 `180` 例**负样本；负例池 `240` 例已全部迁出；`rag/cases.json` 同步由 `57` 例更新为 `22` 例并落盘 `rag/rag_cases_audit.json`；
+  - 回归验证：`leaks_found == 0`、`calibrate_benchmark_gemini4.py --validate` 零报错、`check_rag_framework.py` 9 项全过。
+
 外部未处理原始数据（`/home/yukun80/codes/datasets/`）严禁删除，接入规划见 [未处理原始数据路线图](raw-datasets-roadmap.md)。

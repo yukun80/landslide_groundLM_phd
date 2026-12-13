@@ -10,6 +10,7 @@ from PIL import Image
 from rasterio.features import shapes
 from shapely.geometry import Polygon
 
+from backend.core.hazard_taxonomy import require
 from backend.core.mask_quality import assess
 from backend.core.raster_engine import (
     instance_pixels,
@@ -20,6 +21,7 @@ from backend.core.raster_engine import (
     optical,
     perceptual_hash,
     png,
+    read,
 )
 from backend.schemas import Derived, Edit, Instance, SampleRecord
 from backend.settings import WORK, digest, write_json
@@ -61,13 +63,77 @@ def extract(
     return instances
 
 
+# 同一影像共享实例历史。派生数据只跟随本灾种的几何变化。
+STATE_FIELDS = {
+    "review",
+    "derived",
+    "reviewed_hash",
+    "provider",
+    "text_pipeline_mode",
+    "text_warning",
+    "cited_rules",
+    "mask_revision_hash",
+    "hazard_revision",
+    "fraction",
+    "mask_quality_score",
+    "quality_flags",
+    "prompt_template_id",
+    "prompt_template_version",
+    "prompt_hash",
+    "prompt_components",
+}
+
+
+def targets(s: SampleRecord) -> list[str]:
+    return sorted(
+        {o.label for o in s.working_instances if o.label != "hard_negative"}
+    ) or [s.hazard_type]
+
+
+def activate(s: SampleRecord, code: str) -> None:
+    if code == s.hazard_type:
+        return
+    require(code)
+    s.hazard_states[s.hazard_type] = s.model_dump(include=STATE_FIELDS)
+    saved = s.hazard_states.pop(code, {})
+    restored = SampleRecord(
+        id=s.id, key=s.key, paths=s.paths, source=s.source, split=s.split, **saved
+    )
+    for field in STATE_FIELDS:
+        setattr(s, field, getattr(restored, field))
+    s.hazard_type = code
+    if not saved:
+        s.hazard_revision = s.revision
+        s.mask_revision_hash = geometry_hash(s)
+        assess(s, mask(s), observed(s))
+
+
+def variants(s: SampleRecord):
+    for code in targets(s):
+        view = s.model_copy(deep=True)
+        activate(view, code)
+        yield view
+
+
+def invalidate_all(s: SampleRecord, keep_som: bool = False) -> None:
+    current = s.hazard_type
+    for code in [current, *s.hazard_states]:
+        activate(s, code)
+        invalidate(s, keep_som)
+    activate(s, current)
+
+
 def geometry_hash(s: SampleRecord) -> str:
     return digest(
         json.dumps(
             [
-                s.id,
+                s.unit_id,
                 s.replaced_from_raw,
-                [obj.model_dump() for obj in s.working_instances],
+                [
+                    obj.model_dump()
+                    for obj in s.working_instances
+                    if obj.label == s.hazard_type
+                ],
             ],
             sort_keys=True,
         )
@@ -106,7 +172,25 @@ def initial(s: SampleRecord) -> str:
     if not s.phash:
         s.phash = perceptual_hash(optical(s))
     raw = legacy_mask(original)
-    s.working_instances = extract(raw, "raw")
+    if s.class_map:
+        data, _ = read(s, "mask")
+        if data.ndim != 2:
+            raise ValueError("多类别掩码只接受单通道像元编码")
+        s.working_instances = []
+        if (raw & ~np.isin(data, list(s.class_map))).any():
+            s.image_flags.append("unmapped_class")
+        for label in sorted(set(s.class_map.values())):
+            values = [k for k, v in s.class_map.items() if v == label]
+            objects = extract(
+                raw & np.isin(data, values), "raw", 1 + len(s.working_instances)
+            )
+            for obj in objects:
+                obj.label = label
+            s.working_instances.extend(objects)
+    else:
+        s.working_instances = extract(raw, "raw")
+        for obj in s.working_instances:
+            obj.label = s.hazard_type
     original_state = snapshot(s)
     if s.revision:
         s.working_instances = extract(legacy_mask(s), "manual")
@@ -115,6 +199,10 @@ def initial(s: SampleRecord) -> str:
         s.working_instances = [
             o for o in s.working_instances if o.area_px >= s.minimum_area_px
         ]
+    s.hazard_types = targets(s)
+    if s.hazard_type not in s.hazard_types:
+        s.hazard_type = s.hazard_types[0]
+    s.hazard_revision = s.revision
     s.mask_revision_hash = geometry_hash(s)
     assess(s, mask(s), observed(s))
     if s.review.answers or s.review.status in ("Approved", "Abstain"):
@@ -178,6 +266,12 @@ def candidate(s: SampleRecord, key: str) -> dict:
 def apply_edit(s: SampleRecord, edit: Edit, history: dict | None = None) -> None:
     if edit.revision != s.revision:
         raise ValueError("标注已更新，请刷新")
+    if edit.label is not None:
+        require(edit.label)
+    if "corrupted" in s.image_flags or s.triage_status == "excluded_invalid":
+        raise ValueError("不可修改损坏或已排除样本")
+    if s.hazard_revision is None:
+        s.hazard_revision = s.revision
     action = edit.action
     objects = s.working_instances
     selected = next((o for o in objects if o.instance_id == edit.instance_id), None)
@@ -244,7 +338,7 @@ def apply_edit(s: SampleRecord, edit: Edit, history: dict | None = None) -> None
             first = max((o.instance_id for o in objects), default=0) + 1
             new = extract(binary, source, first, confidence=confidence)
             for o in new:
-                o.label = edit.label or "landslide"
+                o.label = edit.label or s.hazard_type
                 o.replaced_from_raw = action == "replace"
             if action == "replace":
                 s.replaced_from_raw = True
@@ -263,10 +357,23 @@ def apply_edit(s: SampleRecord, edit: Edit, history: dict | None = None) -> None
         s.undo.append(s.revision)
         s.redo = []
     s.revision += 1
-    s.mask_revision_hash = geometry_hash(s)
     s.candidate = ""
-    invalidate(s)
-    assess(s, mask(s), observed(s))
+    s.hazard_types = targets(s)
+    current = s.hazard_type
+    for code in [current, *s.hazard_states]:
+        activate(s, code)
+        new_hash = geometry_hash(s)
+        if new_hash != s.mask_revision_hash:
+            s.mask_revision_hash = new_hash
+            s.hazard_revision = s.revision
+            invalidate(s)
+            assess(s, mask(s), observed(s))
+    activate(s, current if current in s.hazard_types else s.hazard_types[0])
+    if s.triage_status == "valid_negative" and any(
+        o.label != "hard_negative" for o in s.working_instances
+    ):
+        s.triage_status = "active"
+        s.quality_reason = ""
     if not s.fraction:
         s.review.scene = "negative_confusion"
     elif s.review.scene == "negative_confusion":

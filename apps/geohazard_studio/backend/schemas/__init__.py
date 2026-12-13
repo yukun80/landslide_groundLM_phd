@@ -30,7 +30,10 @@ class Review(BaseModel):
         return self
 
 
-Label = Literal["landslide", "debris_flow", "hard_negative"]
+Label = str
+Disposition = Literal[
+    "active", "quarantined", "excluded_invalid", "valid_negative", "abstain_quality"
+]
 PixelPolygon = list[list[list[tuple[float, float]]]]
 
 
@@ -86,6 +89,43 @@ class Derived(BaseModel):
 
 
 class SampleRecord(BaseModel):
+    source_id: str = ""
+    hazard_type: str = "landslide"
+    hazard_types: list[str] = []
+    hazard_states: dict[str, dict] = {}
+    hazard_revision: int | None = None
+    class_map: dict[int, str] = {}
+    triage_status: Disposition = "active"
+    quality_checked: bool = False
+    quality_metrics: dict = {}
+    quality_reason: str = ""
+    thresholds: dict = {}
+    image_flags: list[str] = []
+    prompt_template_id: str = ""
+    prompt_template_version: int = 0
+    prompt_hash: str = ""
+    prompt_components: dict[str, int] = {}
+
+    @property
+    def unit_id(self) -> str:
+        return (
+            self.id
+            if self.hazard_type == "landslide"
+            else f"{self.id}--{self.hazard_type}"
+        )
+
+    @property
+    def basis_revision(self) -> int:
+        return self.revision if self.hazard_revision is None else self.hazard_revision
+
+    @property
+    def target_instances(self) -> list[Instance]:
+        return [
+            o
+            for o in self.working_instances
+            if o.label == self.hazard_type and o.label != "hard_negative"
+        ]
+
     version: int = 0
     source_mask_path: str | None = None
     working_instances: list[Instance] = []

@@ -5,9 +5,11 @@ from pathlib import Path
 import numpy as np
 from affine import Affine
 from PIL import Image, ImageDraw
+from rasterio.errors import RasterioError
 from rasterio.features import rasterize
 from rasterio.warp import transform_geom
 
+from backend.core.quality_triage import unreadable
 from backend.core.raster_engine import describe, mask, mask_path, observed, png
 from backend.schemas import ImportRequest, Review, SampleRecord
 from backend.settings import digest, root, within, write_bytes
@@ -82,7 +84,14 @@ def create(
         and geojson is None,
         window=window,
     )
-    describe(sample)
+    try:
+        describe(sample)
+    except (RasterioError, OSError) as exc:
+        return unreadable(sample, str(exc))
+    except ValueError as exc:
+        if "有效区为空" in str(exc) or "无有效像素" in str(exc):
+            return unreadable(sample, str(exc))
+        raise
     if "mask" not in files:
         im = Image.new("L", (sample.width, sample.height))
         draw = ImageDraw.Draw(im)
@@ -112,7 +121,10 @@ def create(
             mask_path(sample),
             png(np.where(observed(sample), pixels, 0).astype(np.uint8)),
         )
-    sample.fraction = float(mask(sample).sum() / max(1, observed(sample).sum()))
+    try:
+        sample.fraction = float(mask(sample).sum() / max(1, observed(sample).sum()))
+    except (RasterioError, OSError) as exc:
+        return unreadable(sample, str(exc))
     if "光学图无对比度，需核验遮挡" in sample.warnings:
         sample.review = Review(scene="evidence_insufficient")
     elif sample.fraction == 0:

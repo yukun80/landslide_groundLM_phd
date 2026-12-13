@@ -5,7 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from backend.core.instance_engine import apply_edit, initial, snapshot
+from backend.core import quality_triage as qc
+from backend.core.instance_engine import apply_edit, initial, snapshot, targets
 from backend.core.mask_quality import prioritize
 from backend.schemas import Edit, SampleRecord, SourceDeclaration
 from backend.settings import WORK
@@ -28,7 +29,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 2:
+        if version > 3:
             raise ValueError("此工作区由更高版本创建")
         legacy = (
             not version
@@ -36,11 +37,11 @@ def init() -> None:
                 "select 1 from sqlite_master where name='samples'"
             ).fetchone()
         )
-        if legacy:
+        if legacy or version in (1, 2):
             base = (
                 WORK
                 / "backups"
-                / datetime.now(UTC).strftime("before-v2-%Y%m%d-%H%M%S-%f")
+                / datetime.now(UTC).strftime("before-v3-%Y%m%d-%H%M%S-%f")
             )
             base.mkdir(parents=True)
             backup = sqlite3.connect(base / DB.name)
@@ -69,6 +70,7 @@ def init() -> None:
         CREATE TABLE IF NOT EXISTS stage_times(job TEXT,stage INTEGER,elapsed REAL DEFAULT 0,PRIMARY KEY(job,stage));
         CREATE TABLE IF NOT EXISTS calls(key TEXT PRIMARY KEY, job TEXT,state TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS declarations(source TEXT,split TEXT,prefix TEXT,record TEXT,PRIMARY KEY(source,split,prefix));
+        CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT UNIQUE, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,job TEXT,manifest_hash TEXT);
         """)
         if not version:
@@ -83,7 +85,19 @@ def init() -> None:
                     )
                     history_init(con, s, original)
                     index(con, s)
-                con.execute("PRAGMA user_version=2")
+        if version < 3:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            for row in con.execute("select record from samples"):
+                s = SampleRecord.model_validate_json(row[0])
+                s.hazard_types = targets(s)
+                s.hazard_revision = s.revision
+                con.execute(
+                    "update samples set record=? where id=?",
+                    (s.model_dump_json(), s.id),
+                )
+                index(con, s)
+            con.execute("PRAGMA user_version=3")
 
 
 def history_init(con: sqlite3.Connection, s: SampleRecord, original: str) -> None:
@@ -112,10 +126,44 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "quality_flags",
             "replaced_from_raw",
             "text_warning",
+            "version",
+            "hazard_type",
+            "hazard_types",
+            "triage_status",
+            "quality_checked",
+            "quality_metrics",
+            "quality_reason",
+            "image_flags",
+            "source_id",
+            "prompt_components",
+            "prompt_template_id",
+            "prompt_template_version",
         }
     )
-    summary["review"] = {"status": s.review.status, "hard": s.review.hard}
-    summary["stale"] = any(d.stale for d in s.derived.values())
+    summary["prompts"] = {
+        code: state.get("prompt_components", {})
+        for code, state in s.hazard_states.items()
+        if code in s.hazard_types
+    }
+    summary["prompts"][s.hazard_type] = s.prompt_components
+    others = [
+        s.hazard_states.get(code, {})
+        for code in s.hazard_types
+        if code != s.hazard_type
+    ]
+    pending = any(
+        state.get("review", {}).get("status") not in ("Approved", "Abstain")
+        for state in others
+    )
+    status = (
+        "Edit"
+        if pending and s.review.status in ("Approved", "Abstain")
+        else s.review.status
+    )
+    summary["review"] = {"status": status, "hard": s.review.hard}
+    summary["stale"] = any(d.stale for d in s.derived.values()) or any(
+        ref["stale"] for state in others for ref in state.get("derived", {}).values()
+    )
     sig = s.model_dump(
         include={
             "id",
@@ -139,7 +187,7 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             s.source,
             s.split,
             s.key,
-            s.review.status,
+            status,
             s.fraction,
             s.review.hard,
             bool(s.warnings or s.quality_flags),
@@ -182,6 +230,7 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
             original = initial(s)
         else:
             original = snapshot(s)
+        qc.inspect(s)
     prioritize(s)
     with connect() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -219,7 +268,9 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
                 s.id,
                 datetime.now(UTC).isoformat(),
                 action,
-                json.dumps(detail, ensure_ascii=False),
+                json.dumps(
+                    {"hazard_type": s.hazard_type, **detail}, ensure_ascii=False
+                ),
             ),
         )
     return True
@@ -279,6 +330,9 @@ def page(
     sort: str = "risk",
     job: str = "",
     split: str = "",
+    triage: str = "",
+    hazard: str = "",
+    old_template: bool = False,
 ) -> dict:
     clauses = []
     params = []
@@ -286,6 +340,16 @@ def page(
         if value:
             clauses.append(column + "=?")
             params.append(value)
+    if triage:
+        clauses.append("json_extract(summary,'$.triage_status')=?")
+        params.append(triage)
+    if hazard:
+        clauses.append(
+            "exists(select 1 from json_each(summary,'$.hazard_types') where value=?)"
+        )
+        params.append(hazard)
+    if old_template:
+        clauses.append("outdated(summary)")
     if layer:
         clauses.append("instr(mods,?)>0")
         params.append("," + layer + ",")
@@ -306,12 +370,16 @@ def page(
                 "warning": "warning=1",
                 "stale": "stale=1",
                 "risk": "priority<4",
-                "pending": "status NOT IN ('Approved','Abstain','Rejected')",
+                "pending": "status NOT IN ('Approved','Abstain','Rejected') AND json_extract(summary,'$.triage_status') NOT IN ('excluded_invalid','quarantined')",
             }[quality]
         )
     where = " FROM catalog" + (" WHERE " + " AND ".join(clauses) if clauses else "")
     order = "priority,id" if sort == "risk" else "rowid"
     with connect() as con:
+        if old_template:
+            from backend.core.prompt_templates import outdated_filter
+
+            con.create_function("outdated", 1, outdated_filter())
         con.execute("begin")
         counts = dict(
             con.execute(
@@ -339,3 +407,55 @@ def page(
         "sources": sources,
         "total": counts["total"],
     }
+
+
+def check_quality(s: SampleRecord) -> None:
+    if s.quality_checked or not s.mask_revision_hash:
+        return
+    try:
+        qc.inspect(s)
+    except (ValueError, OSError, RuntimeError) as exc:
+        s.image_flags = ["corrupted"]
+        s.quality_flags = list(dict.fromkeys([*s.quality_flags, "corrupted"]))
+        s.warnings.append(str(exc)[:200])
+        s.quality_checked = True
+        s.quality_metrics = {"readable": False}
+        s.triage_status = "quarantined"
+    save(s, "quality_check", {"flags": s.image_flags})
+
+
+def decide_many(decision: qc.Decision) -> dict:
+    samples = [get(i) for i in dict.fromkeys(decision.ids)]
+    for s in samples:
+        if not s.quality_checked:
+            qc.inspect(s)
+    with connect() as con:
+        con.execute("begin immediate")
+        for s in samples:
+            before = s.triage_status
+            qc.decide(s, decision)
+            s.version += 1
+            if not con.execute(
+                "update samples set record=? where id=? and json_extract(record,'$.version')=?",
+                (s.model_dump_json(), s.id, s.version - 1),
+            ).rowcount:
+                raise ValueError("样本已变化，请刷新隔离区")
+            index(con, s)
+            con.execute(
+                "insert into audit values(?,?,?,?)",
+                (
+                    s.id,
+                    datetime.now(UTC).isoformat(),
+                    "triage",
+                    json.dumps(
+                        {
+                            "previous": before,
+                            "status": s.triage_status,
+                            "reviewer": decision.reviewer,
+                            "reason": s.quality_reason,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+    return {"count": len(samples), "status": decision.status}

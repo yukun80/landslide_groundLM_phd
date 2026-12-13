@@ -15,6 +15,12 @@ STUDIO_PORT=8766 bash scripts/start_studio.sh
 
 打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
 
+## V3 扩展
+
+- [通用目录](incremental.md)可在配方中通过 source_id 引用。启动时记录配方副本，移除登记不影响已创建任务。
+- 已隔离或被排除项跳过模型。已有空掩码须先由人分流，缺少掩码的图可生成候选。分流或修订后可在工作台刷新，也可从同一目录重建批次。
+- [灾种模板](templates.md)按目标分别生成。已保存的审核不随模板编辑而重写。
+
 ## 正式配方与单卡分工
 
 “批量任务”支持直接填写与粘贴 YAML 或 JSON。参照 [正式配方示例](../recipes/batch_example.yaml) 或 [验收配方](../recipes/acceptance_offline.yaml)。示例中的付费上限为 0，配置真实服务与上限后再启用外部调用。无模型可选“本地事实模板”和“保留现状”。

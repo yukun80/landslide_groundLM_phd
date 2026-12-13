@@ -24,7 +24,7 @@ type Props = DeskProps & {
   edited: boolean;
   mark: (v: boolean) => void;
 };
-const tasks = ["存在性与拒答", "滑坡形态", "条件分割", "空间问答", "综合研判"];
+const tasks = ["存在性与拒答", "实例形态", "条件分割", "空间问答", "综合研判"];
 export function AnnotationAuditPane({
   s,
   page,
@@ -93,6 +93,12 @@ export function AnnotationAuditPane({
   });
   return (
     <>
+      {s.prompt_hash && (
+        <small title={s.prompt_template_id + " · " + s.prompt_hash}>
+          文字来源 · 模板第 {s.prompt_template_version} 版 ·{" "}
+          {s.prompt_hash.slice(0, 8)}
+        </small>
+      )}
       {!!s.warnings.length && (
         <div className="note">{s.warnings.join(" · ")}</div>
       )}
@@ -288,7 +294,14 @@ export function AnnotationAuditPane({
             {provider.endsWith("deepseek") && (
               <small>{config.deepseek.join(" · ")} · 仅文字</small>
             )}
-            <button className="accent wide" disabled={!!busy} onClick={refresh}>
+            <button
+              className="accent wide"
+              disabled={
+                !!busy ||
+                ["excluded_invalid", "quarantined"].includes(s.triage_status)
+              }
+              onClick={refresh}
+            >
               生成 T1–T5 草稿
             </button>
             {tasks.map((title, i) => {
@@ -395,12 +408,18 @@ export function AnnotationAuditPane({
             disabled={edited || !!busy}
             onClick={() =>
               run("检查入库条件", async () => {
-                await api("/knowledge/cases/C-" + s.id, "PUT", {
-                  sample_id: s.id,
-                  required_modalities: s.available_modalities,
-                  case_type: review.abstention_type || review.scene,
-                  summary_text: review.answers.T5 || review.notes,
-                });
+                await api(
+                  "/knowledge/cases/C-" +
+                    s.id +
+                    (s.hazard_type === "landslide" ? "" : "-" + s.hazard_type),
+                  "PUT",
+                  {
+                    sample_id: s.id,
+                    required_modalities: s.available_modalities,
+                    case_type: review.abstention_type || review.scene,
+                    summary_text: review.answers.T5 || review.notes,
+                  },
+                );
                 await reload();
                 notify("已收录案例");
               })

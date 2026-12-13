@@ -1,8 +1,10 @@
 [project]
 name = "geohazard-studio"
-version = "2.0.0"
+version = "3.0.0"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
+[tool.setuptools.package-data]
+"backend.core" = ["default_prompts.json"]
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 [tool.setuptools.packages.find]

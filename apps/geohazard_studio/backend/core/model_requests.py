@@ -87,7 +87,7 @@ def simulate(request: httpx.Request) -> httpx.Response:
         else:
             answer = {
                 "T1": "离线模拟，存在性待核验。",
-                "T2": f"滑坡编号 {facts['ids']}，共 {facts['mask_pixels']} 个有效像素。",
+                "T2": f"{facts.get('hazard_name', '滑坡')}编号 {facts['ids']}，共 {facts['mask_pixels']} 个有效像素。",
                 "T3": "据已核实的条件选择实例，证据不足时拒答。",
                 "T4": "观测事实需对照原图复核。" + " ".join(facts["refusals"]),
                 "T5": "形态特征待核对，物理和周边信息仅以已有证据为准。调查建议为人工复核。规范条款待核实。",

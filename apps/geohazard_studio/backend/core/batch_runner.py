@@ -14,12 +14,14 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend import db
-from backend.core.adapters import SCENES, from_line, ingest, scene
+from backend.core.adapters import SCENES, from_line, generic, ingest, scene
 from backend.core.annotations import observe, refresh, set_osm
-from backend.core.instance_engine import from_png, store_candidate
+from backend.core.hazard_taxonomy import require
+from backend.core.instance_engine import activate, from_png, store_candidate, targets
 from backend.core.leakage_audit import audit_scope
 from backend.core.mask_quality import assess
 from backend.core.model_requests import BudgetStop, segment
+from backend.core.quality_triage import BLOCKED, Thresholds, pending_mask
 from backend.core.raster_engine import mask, observed
 from backend.core.sam2_service import sam
 from backend.schemas import Edit, ImportRequest, Prompt, SampleRecord
@@ -28,7 +30,13 @@ from backend.settings import WORK, profile, root, within, write_json
 
 class Dataset(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["GDCLD", "mm-dataset", "GVLM", "GeoTIFF", "LabelMe", "COCO"]
+    source: Literal[
+        "GDCLD", "mm-dataset", "GVLM", "GeoTIFF", "LabelMe", "COCO", "generic_dir"
+    ]
+    source_id: str = ""
+    directory: generic.Source | None = None
+    thresholds: Thresholds | None = None
+    hazard_type: str = ""
     root: str = ""
     split: Literal["train", "val", "test"] = "train"
     offset: int = Field(default=0, ge=0)
@@ -57,6 +65,13 @@ class Dataset(BaseModel):
 
     @model_validator(mode="after")
     def validate_split(self):
+        if self.hazard_type:
+            require(self.hazard_type)
+        if self.source == "generic_dir":
+            if not self.directory:
+                self.directory = generic.lookup(self.source_id)
+            self.root = self.directory.root
+            self.split = self.directory.split
         if self.source == "GVLM" and self.split != "test":
             raise ValueError("GVLM 只能用于独立测试")
         return self
@@ -105,6 +120,8 @@ def parse(text: str) -> Recipe:
 def inputs(d: Dataset, limit: int) -> list[dict]:
     base = d.base()
     count = min(d.count, limit)
+    if d.source == "generic_dir":
+        return list(islice(generic.scan(d.directory), d.offset, d.offset + count))
     if d.source in ("mm-dataset", "GDCLD"):
         name = (
             f"list_06/{d.split}.txt"
@@ -157,7 +174,9 @@ def create_job(recipe: Recipe) -> str:
 
 
 def import_item(d: Dataset, row: dict) -> SampleRecord:
-    if "line" in row:
+    if d.source == "generic_dir":
+        s = generic.sample(d.directory, row["paths"], d.source_id)
+    elif "line" in row:
         s = from_line(
             d.source, d.split, row["line"], d.base(), d.mask_policy != "required"
         )
@@ -174,6 +193,10 @@ def import_item(d: Dataset, row: dict) -> SampleRecord:
             ),
             d.base(),
         )[0]
+    if d.thresholds:
+        s.thresholds = d.thresholds.model_dump()
+    if d.hazard_type:
+        s.hazard_type = d.hazard_type
     s.minimum_area_px = d.minimum_area_px
     if s.original_missing and d.mask_policy == "required":
         raise ValueError("要求原始掩码")
@@ -182,7 +205,9 @@ def import_item(d: Dataset, row: dict) -> SampleRecord:
 
 def propose(s: SampleRecord, d: Dataset, recipe: Recipe) -> None:
     if (
-        s.revision
+        s.triage_status != "active"
+        or len(targets(s)) > 1
+        or s.revision
         or s.reviewed_hash
         or d.mask_policy != "candidate"
         or (s.mask_quality_score >= d.threshold and not s.original_missing)
@@ -230,6 +255,9 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
             s = db.get(s.id)
             if s.split != d.split:
                 raise ValueError("同一原图被分配至不同划分，已拦截")
+        db.check_quality(s)
+        if s.triage_status in BLOCKED or s.reviewed_hash:
+            return s.id
         key = f"{s.mask_revision_hash}-{d.max_fragments}-{d.consistency}-{recipe.simulate}"
         cache = WORK / "cache" / f"quality-{key}.json"
         if cache.exists():
@@ -247,13 +275,27 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
         db.save(s, "quality", {"score": s.mask_quality_score, "flags": s.quality_flags})
     else:
         s = db.get(item["sid"])
-        if s.reviewed_hash:
+        if s.triage_status in BLOCKED or (stage > 1 and pending_mask(s)):
+            return s.id
+        if s.reviewed_hash and len(targets(s)) == 1:
             return s.id
         if stage == 1:
             propose(s, d, recipe)
         elif stage == 2:
-            status = set_osm(s, d.enable_osm)
-            observe(s)
+            status = (
+                set_osm(s, d.enable_osm)
+                if not (
+                    s.reviewed_hash
+                    or any(h["reviewed_hash"] for h in s.hazard_states.values())
+                )
+                else {"status": s.osm_status}
+            )
+            current = s.hazard_type
+            for code in targets(s):
+                activate(s, code)
+                if not s.reviewed_hash:
+                    observe(s)
+            activate(s, current)
             db.save(
                 s,
                 "facts",
@@ -270,19 +312,25 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
                 in ("qwen_deepseek", "xiaomi_deepseek", "gemini", "openai")
             ):
                 return s.id
-            if (
-                not s.review.answers
-                or s.derived.get("annotations")
-                and s.derived["annotations"].stale
-            ):
-                refresh(
-                    s,
-                    d.provider or recipe.provider,
-                    recipe.simulate,
-                    job,
-                    recipe.max_paid_calls,
-                    recipe.rule_ids,
-                )
+            current = s.hazard_type
+            for code in targets(s):
+                activate(s, code)
+                if not s.reviewed_hash and (
+                    not s.review.answers
+                    or s.derived.get("annotations")
+                    and s.derived["annotations"].stale
+                ):
+                    refresh(
+                        s,
+                        d.provider or recipe.provider,
+                        recipe.simulate,
+                        job,
+                        recipe.max_paid_calls,
+                        recipe.rule_ids,
+                    )
+            if current != s.hazard_type:
+                activate(s, current)
+                db.save(s, "target", {"code": current})
     return s.id
 
 

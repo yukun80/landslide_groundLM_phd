@@ -13,15 +13,19 @@ import {
 } from "lucide-react";
 import {
   labels,
+  Hazard,
+  disposition,
   Sample,
   statuses,
-  url,
   name,
   fraction,
   priorities,
 } from "./api";
 export const emptyFilters = {
   q: "",
+  hazard: "",
+  triage: "",
+  old_template: "false",
   source: "",
   status: "",
   layer: "",
@@ -40,6 +44,7 @@ export type Page = {
 };
 export function SampleListPane({
   filters,
+  hazards,
   change,
   result,
   turn,
@@ -49,6 +54,7 @@ export function SampleListPane({
   start,
 }: {
   filters: Filters;
+  hazards: Record<string, Hazard>;
   change: (k: keyof Filters, v: string) => void;
   result: Page;
   turn: (p: number) => void;
@@ -203,13 +209,53 @@ export function SampleListPane({
             </option>
           ))}
         </select>
+        <select
+          aria-label="按灾种筛选"
+          value={filters.hazard}
+          onChange={(e) => change("hazard", e.target.value)}
+        >
+          <option value="">全部灾种</option>
+          {Object.values(hazards).map((h) => (
+            <option key={h.code} value={h.code}>
+              {h.name}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="按处置筛选"
+          value={filters.triage}
+          onChange={(e) => change("triage", e.target.value)}
+        >
+          <option value="">全部处置</option>
+          {Object.entries(disposition).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <label className="inline">
+          <input
+            type="checkbox"
+            checked={filters.old_template === "true"}
+            onChange={(e) => change("old_template", String(e.target.checked))}
+          />
+          旧模板
+        </label>
         <small>共 {counts.total} 例</small>
       </div>
       <div className="gallery">
         {items.map((s) => (
           <button className="tile" key={s.id} onClick={() => open(s)}>
             <div className="photo">
-              <img src={url(s, "RGB")} loading="lazy" alt={s.key} />
+              {s.quality_metrics?.readable === false ? (
+                <span className="blank">文件不可用</span>
+              ) : (
+                <img
+                  src={"/api/samples/" + s.id + "/thumbnail"}
+                  loading="lazy"
+                  alt={s.key}
+                />
+              )}
               {s.warnings.some((k) => k.includes("无对比度")) && (
                 <span className="blank">
                   <AlertCircle />
@@ -239,6 +285,10 @@ export function SampleListPane({
                 </small>
                 {s.crs && <MapPin size={14} />}
               </div>
+              <small>
+                {s.hazard_types.map((k) => hazards[k]?.name).join(" / ")} ·{" "}
+                {s.quality_checked ? disposition[s.triage_status] : "待质检"}
+              </small>
               <strong title={s.key}>{name(s)}</strong>
               <div className="row">
                 <div>

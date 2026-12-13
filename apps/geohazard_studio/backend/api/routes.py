@@ -16,18 +16,27 @@ from backend.core import rag_workshop as rag
 from backend.core.adapters import ingest
 from backend.core.benchmark_exporter import export_package
 from backend.core.instance_engine import (
+    activate,
     candidate,
     from_png,
-    invalidate,
+    invalidate_all,
     store_candidate,
 )
 from backend.core.leakage_audit import audit_scope, declare
 from backend.core.llm_providers import deepseek_model
 from backend.core.model_requests import segment
+from backend.core.quality_triage import BLOCKED
 from backend.core.raster_engine import render
 from backend.core.sam2_service import sam
 from backend.core.som_renderer import panel
-from backend.schemas import Edit, ImportRequest, Prompt, Review, SourceDeclaration
+from backend.schemas import (
+    Edit,
+    ImportRequest,
+    Prompt,
+    Review,
+    SampleRecord,
+    SourceDeclaration,
+)
 from backend.settings import WORK, offline, profile
 
 router = APIRouter(prefix="/api")
@@ -54,6 +63,12 @@ class RecipeBody(BaseModel):
 def settings() -> dict:
     return {
         "offline": offline(),
+        "adapters": ImportRequest.model_json_schema()["properties"]["source"]["enum"],
+        "adapter_roots": {
+            "GDCLD": "GDCLD_ROOT",
+            "mm-dataset": "MULTI_ROOT",
+            "GVLM": "GVLM_ROOT",
+        },
         "test_profile": bool(profile),
         "sam": Path(os.getenv("SAM2_CHECKPOINT", "")).is_file(),
         "roots": {
@@ -112,9 +127,25 @@ def samples(
     sort: Literal["risk", "created"] = "risk",
     job: str = "",
     split: str = "",
+    triage: str = "",
+    hazard: str = "",
+    old_template: bool = False,
 ) -> dict:
     return db.page(
-        page, page_size, source, status, layer, area, quality, q, sort, job, split
+        page,
+        page_size,
+        source,
+        status,
+        layer,
+        area,
+        quality,
+        q,
+        sort,
+        job,
+        split,
+        triage,
+        hazard,
+        old_template,
     )
 
 
@@ -175,14 +206,22 @@ def review(sid: str, change: ReviewChange) -> dict:
     return s.model_dump()
 
 
+def model_sample(sid: str) -> SampleRecord:
+    s = db.get(sid)
+    db.check_quality(s)
+    if s.triage_status in BLOCKED:
+        raise ValueError("请先在隔离区完成处置")
+    return s
+
+
 @router.post("/sam2/encode")
 def encode(prompt: Prompt) -> dict:
-    return sam.encode(db.get(prompt.id))
+    return sam.encode(model_sample(prompt.id))
 
 
 @router.post("/sam2/predict")
 def predict(prompt: Prompt, simulate: bool = False) -> dict:
-    s = db.get(prompt.id)
+    s = model_sample(prompt.id)
     if simulate:
         result = segment(s, True, prompt.points, prompt.box)
         result.update(device="simulation", predict_ms=0, cache="offline")
@@ -212,7 +251,7 @@ def osm(sid: str, enabled: bool = True) -> dict:
 def upload(sid: str, file: UploadFile) -> dict:
     s = db.get(sid)
     count = gis.upload(s, file.filename or "", file.file.read(20_000_001))
-    invalidate(s, True)
+    invalidate_all(s, True)
     db.save(s, "vectors", {"count": count})
     return {"count": count}
 
@@ -223,7 +262,7 @@ def default_vectors(sid: str) -> dict:
     path = gis.vector_path(s)
     if path.exists():
         path.rename(path.with_suffix(f".previous-{s.version}"))
-        invalidate(s, True)
+        invalidate_all(s, True)
         db.save(s, "restore_osm", {})
     return {"restored": True}
 
@@ -243,9 +282,12 @@ def generate(
     ] = "local",
     simulate: bool = False,
     revision: int | None = None,
+    version: int | None = None,
 ) -> dict:
     s = db.get(sid)
-    if revision is not None and revision != s.revision:
+    if (revision is not None and revision != s.revision) or (
+        version is not None and version != s.version
+    ):
         raise ValueError("标注已更新")
     return annotations.refresh(s, provider, simulate)
 
@@ -256,6 +298,7 @@ def knowledge() -> dict:
     for card in cases:
         if card.get("sample_id"):
             s = db.get(card["sample_id"])
+            activate(s, card.get("hazard_type", "landslide"))
             card["stale"] = not annotations.current(s, "rag_case_sync")
     return {
         "rules": rag.load("rules"),

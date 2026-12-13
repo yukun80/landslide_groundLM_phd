@@ -11,7 +11,9 @@ const states: Record<string, string> = {
   interrupted: "已中断",
 };
 const defaults = {
-  source: "GDCLD",
+  source: "",
+  source_id: "",
+  hazard_type: "",
   split: "train",
   root: "",
   enable_osm: false,
@@ -30,10 +32,13 @@ export function BatchJobDrawer({
   notify: Notify;
   close: () => void;
 }) {
-  const initial = config.test_profile
-    ? defaults
-    : { ...defaults, mask_policy: "keep" };
-  const [list, set] = useState([initial, { ...initial, source: "mm-dataset" }]);
+  const adapters = config.adapters.filter((k) => k !== "demo");
+  const initial = {
+    ...defaults,
+    source: adapters[0],
+    mask_policy: config.test_profile ? "candidate" : "keep",
+  };
+  const [list, set] = useState([{ ...initial }]);
   const [pauseBeforeText, switchStage] = useState(false);
   const [mode, choose] = useState(
     config.test_profile || config.providers.qwen_deepseek
@@ -264,30 +269,36 @@ export function BatchJobDrawer({
                     <strong>数据源 {i + 1}</strong>
                     <select
                       aria-label="适配器"
-                      value={d.source}
-                      onChange={(e) =>
+                      value={d.source_id || d.source}
+                      onChange={(e) => {
+                        const source = config.sources.find(
+                          (v) => v.id === e.target.value,
+                        );
                         update(i, {
-                          source: e.target.value,
-                          split: e.target.value === "GVLM" ? "test" : "train",
-                          root: "",
-                        })
-                      }
+                          source: source ? "generic_dir" : e.target.value,
+                          source_id: source?.id || "",
+                          split:
+                            source?.split ||
+                            (e.target.value === "GVLM" ? "test" : "train"),
+                          root: source?.root || "",
+                          hazard_type: "",
+                          index: "",
+                        });
+                      }}
                     >
-                      {[
-                        "GDCLD",
-                        "mm-dataset",
-                        "GVLM",
-                        "GeoTIFF",
-                        "COCO",
-                        "LabelMe",
-                      ].map((k) => (
+                      {config.sources.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                      {adapters.map((k) => (
                         <option key={k}>{k}</option>
                       ))}
                     </select>
                     <select
                       aria-label="划分"
                       value={d.split}
-                      disabled={d.source === "GVLM"}
+                      disabled={!!d.source_id || d.source === "GVLM"}
                       onChange={(e) => update(i, { split: e.target.value })}
                     >
                       <option>train</option>
@@ -302,23 +313,34 @@ export function BatchJobDrawer({
                       <Trash2 />
                     </button>
                   </div>
+                  <label>
+                    灾种
+                    <select
+                      value={d.hazard_type}
+                      onChange={(e) =>
+                        update(i, { hazard_type: e.target.value })
+                      }
+                    >
+                      <option value="">沿用数据源</option>
+                      {Object.values(config.hazards).map((h) => (
+                        <option key={h.code} value={h.code}>
+                          {h.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <input
+                    readOnly={!!d.source_id}
                     aria-label={"数据目录 " + (i + 1)}
                     value={d.root}
                     onChange={(e) => update(i, { root: e.target.value })}
                     placeholder={
                       config.roots[
-                        (
-                          {
-                            GDCLD: "GDCLD_ROOT",
-                            "mm-dataset": "MULTI_ROOT",
-                            GVLM: "GVLM_ROOT",
-                          } as Record<string, string>
-                        )[d.source] || "IMPORT_ROOT"
+                        config.adapter_roots[d.source] || "IMPORT_ROOT"
                       ] || "输入本地数据目录"
                     }
                   />
-                  {d.source !== "GVLM" && (
+                  {!d.source_id && d.source !== "GVLM" && (
                     <input
                       aria-label="清单文件"
                       value={d.index}

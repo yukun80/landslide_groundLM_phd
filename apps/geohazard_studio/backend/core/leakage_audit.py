@@ -36,6 +36,11 @@ def declare(declaration: SourceDeclaration) -> int:
         if s.declaration == d:
             continue
         s.declaration = d
+        for state in s.hazard_states.values():
+            state["reviewed_hash"] = ""
+            state["review"]["status"] = "Edit"
+            if "rag_case_sync" in state["derived"]:
+                state["derived"]["rag_case_sync"]["stale"] = True
         if s.reviewed_hash:
             s.reviewed_hash = ""
             s.review.status = "Edit"
@@ -146,7 +151,9 @@ def audit_scope(ids: set[str] | None = None, cases: list[dict] | None = None) ->
     with db.connect() as con:
         workspace = [
             comparable(json.loads(row[0]))
-            for row in con.execute("select signature from catalog")
+            for row in con.execute(
+                "select signature from catalog where coalesce(json_extract(summary,'$.triage_status'),'active')!='excluded_invalid' and coalesce(json_extract(summary,'$.quality_metrics.readable'),1)!=0"
+            )
         ]
     current = [r for r in workspace if ids is None or r["id"] in ids]
     common = ReferenceIndex(workspace + existing)

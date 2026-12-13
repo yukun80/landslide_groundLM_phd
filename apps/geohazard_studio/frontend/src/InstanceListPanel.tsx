@@ -9,11 +9,8 @@ import {
   Replace,
   Shapes,
 } from "lucide-react";
-import { Sample, EditAction, Candidate, priorities } from "./api";
+import { Hazard, Sample, EditAction, Candidate, priorities } from "./api";
 const names: Record<string, string> = {
-  landslide: "滑坡",
-  debris_flow: "泥石流",
-  hard_negative: "混淆负例",
   raw: "原始导入",
   manual: "手绘",
   sam2: "SAM-2",
@@ -21,6 +18,8 @@ const names: Record<string, string> = {
 };
 type Props = {
   s: Sample;
+  hazards: Record<string, Hazard>;
+  newLabel: string;
   selected?: number;
   pick: (id?: number) => void;
   hidden: number[];
@@ -38,6 +37,8 @@ type Props = {
 export function InstanceListPanel({
   s,
   selected,
+  hazards,
+  newLabel,
   pick,
   hidden,
   hide,
@@ -55,6 +56,7 @@ export function InstanceListPanel({
   const apply = (action: string) =>
     edit({
       action,
+      ...(["append", "replace"].includes(action) ? { label: newLabel } : {}),
       ...(candidate?.candidate
         ? { candidate: candidate.candidate }
         : { polygon: candidate?.polygon }),
@@ -97,7 +99,7 @@ export function InstanceListPanel({
                 }
               >
                 <b>#{o.instance_id}</b>
-                {names[o.label]}
+                {hazards[o.label]?.name}
                 <small>
                   {o.area_px.toLocaleString()} px · {names[o.source]}
                 </small>
@@ -134,9 +136,9 @@ export function InstanceListPanel({
                 })
               }
             >
-              {["landslide", "debris_flow", "hard_negative"].map((k) => (
+              {Object.keys(hazards).map((k) => (
                 <option key={k} value={k}>
-                  {names[k]}
+                  {hazards[k].name}
                 </option>
               ))}
             </select>

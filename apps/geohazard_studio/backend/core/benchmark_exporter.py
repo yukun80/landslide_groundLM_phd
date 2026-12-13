@@ -9,6 +9,9 @@ import numpy as np
 
 from backend import db
 from backend.core import lineage
+from backend.core import quality_triage as qc
+from backend.core.hazard_taxonomy import require
+from backend.core.instance_engine import variants
 from backend.core.llm_providers import questions, template, validate_answers
 from backend.core.osm_gis_engine import facts
 from backend.core.rag_workshop import audit, check_card, load
@@ -50,9 +53,14 @@ def make_tasks(
     f: AtomicFacts, sample: SampleRecord, mask_name: str, folder: Path, full: bool
 ) -> dict:
     review = sample.review
-    answers = template(f)
+    name = require(sample.hazard_type)["name"]
+    answers = template(f, name)
     if full:
         answers.update(review.answers)
+    if sample.triage_status == "abstain_quality":
+        answers = {k: "图像质量不足，无法可靠判断。" for k in answers}
+    elif sample.triage_status == "valid_negative":
+        answers["T1"] = f"经人工分流，未发现{name}目标。"
     validate_answers(answers, f.available_modalities, f.physical)
     targets = []
     for row in f.instances:
@@ -87,7 +95,7 @@ def make_tasks(
                 )
             for prefix, description, objects in variants:
                 ids = [r["id"] for r in objects]
-                name = f"{sample.id}/{prefix}{distance_m}.png"
+                name = f"{sample.unit_id}/{prefix}{distance_m}.png"
                 (folder / name).write_bytes(
                     png(
                         (
@@ -95,7 +103,7 @@ def make_tasks(
                                 sample,
                                 [
                                     o
-                                    for o in sample.working_instances
+                                    for o in sample.target_instances
                                     if o.instance_id in ids
                                 ],
                             )
@@ -112,7 +120,7 @@ def make_tasks(
                         "mask": name,
                     }
                 )
-        condition = sample.id + "/road100.png"
+        condition = sample.unit_id + "/road100.png"
     qa = []
     for m, values in f.physical.items():
         if values.get("count"):
@@ -142,16 +150,23 @@ def make_tasks(
     return {
         "T1": {
             "text": answers["T1"],
-            "abstention_type": review.abstention_type if full else None,
-            "negative": review.scene == "negative_confusion",
-            "refusal_tests": questions(f.available_modalities, f.physical),
+            "abstention_type": "quality_occlusion"
+            if sample.triage_status == "abstain_quality"
+            else review.abstention_type
+            if full
+            else None,
+            "negative": sample.triage_status != "abstain_quality"
+            and review.scene == "negative_confusion",
+            "refusal_tests": questions(f.available_modalities, f.physical, name),
         },
         "T2": {
+            "evaluate": sample.triage_status != "abstain_quality",
             "text": answers["T2"],
             "mask": mask_name,
             "scene": review.scene if full else "pending",
         },
         "T3": {
+            "evaluate": sample.triage_status != "abstain_quality",
             "text": answers["T3"],
             "target_ids": targets,
             "conditional_mask": condition,
@@ -169,10 +184,21 @@ def make_tasks(
 
 
 def export_package(
-    samples: list[SampleRecord], mode: str, job: str = "", parent: str = ""
+    samples: list[SampleRecord],
+    mode: str,
+    job: str = "",
+    parent: str = "",
+    *,
+    temporary: Path | None = None,
 ) -> dict:
     if not samples:
         raise ValueError("无样本可供导出")
+    for s in samples:
+        db.check_quality(s)
+    exclusions = qc.report(samples)
+    samples = [view for s in samples if qc.eligible(s) for view in variants(s)]
+    if not samples:
+        raise ValueError("没有可导出的样本，请先处理隔离记录或缺失掩码")
     rules, cases = load("rules"), load("cases")
     if mode == "reviewed":
         samples = [s for s in samples if s.review.status in ("Approved", "Abstain")]
@@ -199,20 +225,20 @@ def export_package(
         if any(not item.get("route_reviewed") for item in rules + cases):
             raise ValueError("知识卡片尚有适用条件待复核")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    target = WORK / "exports" / stamp
+    target = (temporary or WORK / "exports") / stamp
     target.mkdir()
     rows = []
     for sample in samples:
         approved = sample.review.status in ("Approved", "Abstain")
 
-        sub = target / sample.id
+        sub = target / sample.unit_id
         sub.mkdir()
         full_facts = facts(sample)
         if versioned:
             lineage.verify_derived(sample, full_facts)
             write_json(
                 sub / "instances.json",
-                [o.model_dump() for o in sample.working_instances],
+                [o.model_dump() for o in sample.target_instances],
             )
             (sub / "som.png").write_bytes(lineage.panel(sample))
         (sub / "mask.png").write_bytes(png(mask(sample).astype(np.uint8) * 255))
@@ -223,39 +249,39 @@ def export_package(
             (sub / f"{m}-valid.png").write_bytes(png(valid.astype(np.uint8) * 255))
         history = db.audit(sample.id)
         write_json(sub / "audit.json", history)
-        versions[sample.id] = lineage.capture(sample, history)
+        versions[sample.unit_id] = lineage.capture(sample, history)
         for mods in [sample.available_modalities] if gold else subsets(sample):
             full = set(mods) == set(sample.available_modalities)
             view = filtered(full_facts, mods)
-            mask_name = sample.id + "/mask.png"
+            mask_name = sample.unit_id + "/mask.png"
             row = BenchmarkExport(
-                id=sample.id + "-" + "-".join(mods),
+                id=sample.unit_id + "-" + "-".join(mods),
                 source_sample_id=sample.key,
                 split=sample.split,
                 available_modalities=mods,
                 raw={k: sample.paths[k] for k in mods},
-                valid_mask=sample.id + "/valid.png",
+                valid_mask=sample.unit_id + "/valid.png",
                 mask=mask_name,
                 atomic_facts=view,
                 tasks=make_tasks(view, sample, mask_name, target, full),
                 human_reviewed=full and approved and not (versioned and profile),
                 audit_trail=history
                 if full
-                else [{"action": "derived", "revision": sample.revision}],
+                else [{"action": "derived", "revision": sample.basis_revision}],
             ).model_dump(mode="json")
             row.update(
                 layers={
                     m: dict(
                         sample.layers[m],
-                        valid_mask=f"{sample.id}/{m}-valid.png",
-                        view=f"{sample.id}/{m}.png",
+                        valid_mask=f"{sample.unit_id}/{m}-valid.png",
+                        view=f"{sample.unit_id}/{m}.png",
                     )
                     for m in mods
                 },
                 crs=sample.crs,
                 transform=sample.affine,
                 source_flip_y=sample.flip_y,
-                revision=sample.revision,
+                revision=sample.basis_revision,
                 render={
                     "insar": "symmetric_p98",
                     "dem": "hillshade_relative_31",
@@ -264,9 +290,18 @@ def export_package(
                 status=sample.review.status if full else "Pending",
                 mode=mode,
             )
+            row.update(
+                hazard_type=sample.hazard_type, triage_status=sample.triage_status
+            )
             if versioned:
                 row.update(lineage.metadata(sample, gold))
                 if not full:
+                    row.update(
+                        prompt_template_id="facts",
+                        prompt_template_version=1,
+                        prompt_components={"facts": 1},
+                        prompt_hash=digest(json.dumps(row["tasks"], sort_keys=True)),
+                    )
                     row["text_pipeline_mode"] = "template"
                     row["provider"] = "local"
                     row["derived"] = {
@@ -279,8 +314,8 @@ def export_package(
                             key=digest(json.dumps(row["tasks"], sort_keys=True)),
                         ),
                     }
-                row["instances"] = sample.id + "/instances.json"
-                row["som"] = sample.id + "/som.png" if full else None
+                row["instances"] = sample.unit_id + "/instances.json"
+                row["som"] = sample.unit_id + "/som.png" if full else None
             row["eligible_knowledge"] = {
                 kind: [
                     item[key]
@@ -308,6 +343,7 @@ def export_package(
         for row in rows:
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
     write_json(target / "benchmark.json", {"samples": rows})
+    write_json(target / "exclusion_audit_report.json", exclusions)
     write_json(target / "leakage_audit.json", report)
     for kind, items in (("rules", rules), ("cases", cases)):
         write_json(target / f"{kind}.json", {kind: items})
@@ -354,6 +390,8 @@ def export_package(
         if p.is_file()
     }
     write_json(target / "manifest.json", summary)
+    if temporary:
+        return summary
     shutil.make_archive(str(target), "zip", target)
     if mode == "benchmark_v1":
         with db.connect() as con:

@@ -4,6 +4,7 @@
 
 |**2026-12-12 的阶段记录**|本机验证范围|
 |---|---|
+|[GeoHazard Studio V3.0](../../apps/geohazard_studio/README.md)|支持目录预检、异常分流、同图多灾种审核与增量合并。原 200 条开发记录用途不变。新测试包不计入人工金标。[V3 验收](../../apps/geohazard_studio/docs/acceptance-report-v3.md)|
 |[GeoHazard Studio V2.0](../../apps/geohazard_studio/README.md)|24 例离线流程，5 例疑似重叠隔离。v1 收入 19 例，v2 仅为 3 例自动化流程测试。外部模型、专家审核和独立区域核验待完成。[V2 验收](../../apps/geohazard_studio/docs/acceptance-report-v2.md)|
 |[V1 历史验收](../../apps/geohazard_studio/docs/acceptance-report.md)|12 例、24 个预览视图。历史数据保留。|
 

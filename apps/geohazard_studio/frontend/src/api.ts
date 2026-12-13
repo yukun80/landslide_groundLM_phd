@@ -27,6 +27,17 @@ export type EditAction = {
   candidate?: string;
 };
 export type Sample = {
+  hazard_type: string;
+  hazard_types: string[];
+  hazard_revision: number | null;
+  image_flags: string[];
+  quality_metrics: Record<string, number | boolean>;
+  quality_reason: string;
+  triage_status: string;
+  quality_checked: boolean;
+  prompt_template_id: string;
+  prompt_template_version: number;
+  prompt_hash: string;
   working_instances: Instance[];
   candidate: string;
   mask_revision_hash: string;
@@ -64,6 +75,16 @@ export type Sample = {
   window?: number[];
 };
 export type Settings = {
+  hazards: Record<string, Hazard>;
+  sources: {
+    id: string;
+    name: string;
+    split: string;
+    root: string;
+    hazard_type: string;
+  }[];
+  adapters: string[];
+  adapter_roots: Record<string, string>;
   offline: boolean;
   test_profile: boolean;
   deepseek: string[];
@@ -120,8 +141,8 @@ export const labels: Record<string, string> = {
   IR: "红外",
   SAR: "雷达",
   MS: "多光谱",
-  regular: "常规滑坡",
-  hidden_conflict: "隐蔽 / 活动滑坡",
+  regular: "常规灾害",
+  hidden_conflict: "隐蔽 / 活动灾害",
   negative_confusion: "混淆负例",
   evidence_insufficient: "证据不足",
   quality_occlusion: "质量 / 遮挡",
@@ -161,7 +182,36 @@ export function stale(s: Sample) {
       ([, d]) =>
         d.stale ||
         d.based_on_mask_hash !== s.mask_revision_hash ||
-        d.revision !== s.revision,
+        d.revision !== (s.hazard_revision ?? s.revision),
     )
     .map(([k]) => k);
 }
+export type Hazard = {
+  code: string;
+  name: string;
+  english: string;
+  color: string;
+  group: string;
+};
+export const disposition: Record<string, string> = {
+  quarantined: "待隔离审核",
+  active: "正常样本",
+  excluded_invalid: "已排除",
+  valid_negative: "有效负样本",
+  abstain_quality: "质量拒答",
+};
+export const flagNames: Record<string, string> = {
+  uniform: "单一像素",
+  blurry: "模糊",
+  noisy: "噪点过多",
+  striped: "条带异常",
+  non_target_suspected: "疑似无目标",
+  corrupted: "文件损坏",
+  too_small: "尺寸过小",
+  high_nodata: "有效区过小",
+  mask_area: "掩码面积异常",
+  fragmented: "碎片过多",
+  mask_unmatched: "掩码未匹配",
+  unmapped_class: "未映射类别",
+  unrelated: "无关图像",
+};

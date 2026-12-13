@@ -12,7 +12,7 @@
                 模型草稿 → 人工核对 → 规则和案例 → 审计与导出
 ```
 
-backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处理，frontend/src 提供四个页面。生产页面由后端提供。开发时可先启动后端，再运行前端的 npm run dev，代理默认连接 8765 端口。
+backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处理，frontend/src 提供工作台及四个新增管理页面。生产页面由后端提供。开发时可先启动后端，再运行前端的 npm run dev，代理默认连接 8765 端口。
 
 ## 原始数据
 
@@ -44,10 +44,16 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 ## 编辑与一致性
 
 - source_mask_path 只读，缺源标注时可为空。导入时按八连通区域提取，保留孔洞和多块轮廓。minimum_area_px 只过滤初始工作层。working_instances 以像素角点表示，结束点与起点相同。
-- 每个实例保存 instance_id、label、source、polygon、bbox、area_px、confidence、replaced_from_raw。滑坡二值图对 landslide 并集取有效区，单个实例面积相加可能重复。
+- 每个实例保存 instance_id、label、source、polygon、bbox、area_px、confidence、replaced_from_raw。按当前灾种对同类实例并集取有效区，单个实例面积相加可能重复。
 - POST /api/samples/{id}/instances 带 revision 与 action。可选 append、update、union、subtract、delete、clear、replace、restore、undo、redo。候选限同样本同版。旧 PUT mask 在工作层执行替换或清空。
 - 原始快照保存在 revisions 的 -1 版，工作层从 0 版开始。撤销和恢复也产生新版本。对旧库升级时保留可读的原标注和当前修改，旧有 PNG 仍在 annotations。无法证明来源的旧审核需要复核。
 - SQLite 采用 WAL 和 15 秒写等待。编辑、版本栈、列表索引及审计同笔提交，旧写入通过 version 拒绝。模型或地图请求不持有长写事务。
-- mask_revision_hash 同时包含实例及来源信息。派生内容绑定 based_on_mask_hash 和 revision，撤销回同一形状也需复核。统计、图、规则、案例及对应 v1 清单在导出时再次核对。
+- mask_revision_hash 同时包含实例及来源信息。派生内容绑定 based_on_mask_hash 和对应灾种的有效版号，撤销回同一形状也需复核。统计、图、规则、案例及对应 v1 清单在导出时再次核对。
 - 前端由 SampleListPane、MultiSourceCanvas、InstanceListPanel、AnnotationAuditPane、BatchJobDrawer 负责相应操作。Desk 协调编辑和刷新。主题变量位于 frontend/src/styles/tokens.css。
 - 处理逻辑分别位于 backend/core 的 instance_engine、annotations、batch_runner、llm_providers、model_requests、leakage_audit、lineage 和 benchmark_exporter。数据库入口位于 backend/db。
+
+## V3 增量入口
+
+- backend/api/v3.py 提供 /api/sources 登记、预检和导入，/api/triage 批量处置，/api/hazards 与 /api/templates 维护字典和模板，/api/merge 执行预检或合并。
+- core/adapters/generic.py 和 quality_triage.py 负责配对和复核。core/benchmark_merger.py 复用泄漏检查，维护版本索引。详见[动态接入](incremental.md)。
+- core/hazard_taxonomy.py 与 prompt_templates.py 维护[灾种和提示词](templates.md)。样本表保留图像主键，hazard_states 保存非当前目标的派生内容。版本 3 迁移不重建旧实例。StudioTools 和 TemplateStudio 提供管理界面。

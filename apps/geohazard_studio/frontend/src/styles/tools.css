@@ -1,0 +1,214 @@
+.toolNav,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.toolNav {
+  margin: auto;
+  width: min(1440px, 92%);
+  padding-top: 18px;
+  gap: 6px;
+}
+.toolNav button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--sidebar);
+}
+.toolNav button.active,
+.tools button.active {
+  background: var(--faint);
+  border-color: var(--accent);
+  color: var(--primary);
+}
+.toolNav + main {
+  margin-top: 20px;
+}
+.toolLayout {
+  display: grid;
+  grid-template-columns: minmax(235px, 1fr) minmax(0, 2.6fr);
+  gap: 22px;
+  align-items: start;
+}
+.tools section {
+  min-width: 0;
+  box-shadow: var(--shadow);
+}
+.tools .sourceItem {
+  white-space: normal;
+  justify-content: space-between;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.tools .fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.tools details {
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+}
+.tools details label {
+  margin-top: 12px;
+}
+.tools summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+.tools small,
+.tools p {
+  line-height: 1.7;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.tools .actions {
+  align-items: end;
+}
+.tools .actions input[type="number"] {
+  width: 105px;
+}
+.tools .actions button,
+.tools .button {
+  padding: 10px 13px;
+  font-size: 13px;
+}
+.tools .chips button {
+  padding: 5px 9px;
+  background: var(--subtle);
+  color: var(--sidebar);
+  font-size: 12px;
+}
+.tools .guard,
+.tools .preview {
+  padding: 15px 18px;
+  border-radius: 8px;
+  line-height: 1.9;
+  background: var(--subtle);
+  overflow-wrap: anywhere;
+}
+.tools .preview {
+  background: var(--faint);
+  color: var(--hover);
+}
+.tools .preview p {
+  white-space: pre-wrap;
+  color: var(--sidebar);
+}
+.tools .preview pre {
+  max-height: 210px;
+}
+.tools .row {
+  flex-wrap: wrap;
+}
+.tools textarea {
+  line-height: 1.65;
+}
+.tools input[type="color"] {
+  padding: 3px;
+  min-height: 36px;
+}
+.triageGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 16px;
+  margin: 20px auto;
+}
+.triageGrid section {
+  padding: 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.triageGrid section.picked {
+  border-color: var(--primary);
+  background: var(--faint);
+}
+.triageGrid label {
+  cursor: pointer;
+}
+.triageGrid button {
+  margin-top: auto;
+}
+.thumb {
+  height: 150px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--nav);
+  color: var(--accent);
+}
+.thumb img {
+  width: 100%;
+  height: 150px;
+  object-fit: contain;
+}
+.flag {
+  display: inline-block;
+  background: var(--warm);
+  color: var(--warning);
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 12px;
+  margin: 0 4px 3px 0;
+}
+.hazardTools {
+  padding: 10px 16px;
+  display: flex;
+  gap: 6px;
+  flex-direction: column;
+  border-bottom: 1px solid var(--line);
+}
+.hazardTools .actions > * {
+  flex: 1;
+  font-size: 12px;
+}
+.hazardTools button {
+  white-space: normal;
+}
+@media (max-width: 760px) {
+  .toolLayout,
+  .tools .fields {
+    grid-template-columns: 1fr;
+  }
+  .toolNav {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .toolNav button {
+    font-size: 13px;
+    padding: 8px 3px;
+  }
+  .tools section {
+    padding: 14px;
+  }
+  .tools .heading {
+    flex-wrap: wrap;
+  }
+  .tools .actions > * {
+    max-width: 100%;
+  }
+}
+.tools .heading {
+  margin-bottom: 20px;
+}
+.tools .actions {
+  align-items: center;
+}
+.tools .actions:has(input[type="number"]) {
+  align-items: flex-end;
+}
+.hazardTools label.inline {
+  white-space: nowrap;
+}
+.hazardTools label.inline select {
+  flex: 1;
+  min-width: 0;
+}
+.hazardTools > small {
+  line-height: 1.6;
+}
+.tools .sourceItem i {
+  margin-right: 5px;
+}

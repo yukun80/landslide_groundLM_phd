@@ -273,9 +273,7 @@ def facts(sample: SampleRecord) -> AtomicFacts:
     binary = mask(sample) & observed(sample)
     rows = []
     instances = (
-        [o for o in sample.working_instances if o.label == "landslide"]
-        if sample.mask_revision_hash
-        else extract(binary, "raw")
+        sample.target_instances if sample.mask_revision_hash else extract(binary, "raw")
     )
     for obj in instances:
         left, top, right, bottom = obj.bbox
@@ -287,9 +285,9 @@ def facts(sample: SampleRecord) -> AtomicFacts:
             }
         )
     result = AtomicFacts(
-        sample_id=sample.id,
+        sample_id=sample.unit_id,
         based_on_mask_hash=sample.mask_revision_hash,
-        revision=sample.revision,
+        revision=sample.basis_revision,
         available_modalities=sample.available_modalities,
         mask_pixels=int(binary.sum()),
         geo={"status": "geo_context_unavailable"},

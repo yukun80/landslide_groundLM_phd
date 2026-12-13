@@ -2,12 +2,15 @@ import json
 import os
 import re
 import threading
+import uuid
 from itertools import combinations
 from pathlib import Path
 
 from pyproj import Geod
 
 from backend import db
+from backend.core.instance_engine import activate
+from backend.core.quality_triage import eligible
 from backend.schemas import Card, Derived, SampleRecord
 from backend.settings import WORK, write_json
 
@@ -22,6 +25,35 @@ def reference(name: str) -> dict:
 
 
 def load(kind: str) -> list[dict]:
+    items = stored(kind)
+    if kind != "cases":
+        return items
+    visible = []
+    for item in items:
+        if item.get("sample_id"):
+            s = db.get(item["sample_id"])
+            db.check_quality(s)
+            if not eligible(s):
+                continue
+        visible.append(item)
+    return visible
+
+
+def archive_excluded(ids: set[str]) -> None:
+    path = FOLDER / "cases.json"
+    if not path.exists():
+        return
+    items = stored("cases")
+    removed = [r for r in items if r.get("sample_id") in ids]
+    if removed:
+        write_json(
+            WORK / "backups" / f"excluded-cases-{uuid.uuid4().hex}.json",
+            {"cases": removed},
+        )
+        write_json(path, {"cases": [r for r in items if r.get("sample_id") not in ids]})
+
+
+def stored(kind: str) -> list[dict]:
     if kind not in ("rules", "cases"):
         raise ValueError("未知知识类型")
     path = FOLDER / f"{kind}.json"
@@ -160,7 +192,7 @@ def check_card(kind: str, card: dict) -> None:
 
 def edit(kind: str, identifier: str, card: dict | None) -> dict:
     with LOCK:
-        items = load(kind)
+        items = stored(kind)
         field = "rule_id" if kind == "rules" else "case_id"
         old = next((r for r in items if r[field] == identifier), None)
         sample = None
@@ -168,6 +200,11 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
             if kind == "cases":
                 if old is None or old.get("sample_id"):
                     sample = db.get(old["sample_id"] if old else card["sample_id"])
+                    db.check_quality(sample)
+                    if not eligible(sample):
+                        raise ValueError("隔离、排除或未确认样本不能入库")
+                    if old:
+                        activate(sample, old.get("hazard_type", "landslide"))
                     if sample.split != "train" or sample.source == "GVLM":
                         raise ValueError("验证、测试及隔离样本不可入库")
                     if sample.review.status not in ("Approved", "Abstain"):
@@ -191,15 +228,16 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                         and card.get("based_on_mask_hash")
                         and (
                             card["based_on_mask_hash"] != sample.mask_revision_hash
-                            or card.get("revision") != sample.revision
+                            or card.get("revision") != sample.basis_revision
                         )
                     ):
                         raise ValueError("存在过期内容，请刷新并复核")
                     original = signature(sample)
                     original.update(
                         sample_id=sample.id,
+                        hazard_type=sample.hazard_type,
                         based_on_mask_hash=sample.mask_revision_hash,
-                        revision=sample.revision,
+                        revision=sample.basis_revision,
                     )
                     original["available_modalities"] = sample.available_modalities
                 else:
@@ -232,6 +270,8 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                 if any(
                     row[field] != identifier
                     and row["source_sample_id"] == card["source_sample_id"]
+                    and row.get("hazard_type", "landslide")
+                    == card.get("hazard_type", "landslide")
                     for row in items
                 ):
                     raise ValueError("该案例已入库")
@@ -245,7 +285,7 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
         if sample is not None:
             sample.derived["rag_case_sync"] = Derived(
                 based_on_mask_hash=sample.mask_revision_hash,
-                revision=sample.revision,
+                revision=sample.basis_revision,
                 key=identifier,
             )
             db.save(
@@ -258,6 +298,7 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
             )
         elif card is None and old and old.get("sample_id"):
             sample = db.get(old["sample_id"])
+            activate(sample, old.get("hazard_type", "landslide"))
             sample.derived.pop("rag_case_sync", None)
             db.save(sample, "rag_remove", {"case_id": identifier})
         return {"count": len(items)}

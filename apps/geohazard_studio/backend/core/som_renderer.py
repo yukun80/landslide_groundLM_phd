@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from shapely.geometry import Polygon
 
+from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import extract
 from backend.core.raster_engine import diverging, mask, render
 from backend.schemas import SampleRecord
@@ -11,8 +12,9 @@ from backend.settings import WORK, digest, write_bytes
 
 
 def panel(sample: SampleRecord, scale: int = 0) -> bytes:
+    color = require(sample.hazard_type)["color"]
     key = digest(
-        f"v2:{sample.id}:{sample.mask_revision_hash}:{sample.revision}:{sample.layers}:{scale}"
+        f"v3:{color}:{sample.unit_id}:{sample.mask_revision_hash}:{sample.basis_revision}:{sample.layers}:{scale}"
     )
     file = WORK / "cache" / f"som-{key}.png"
     if file.exists():
@@ -28,7 +30,7 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
     except OSError:
         label = ImageFont.load_default(size=15)
     instances = (
-        sample.working_instances
+        sample.target_instances
         if sample.mask_revision_hash
         else extract(mask(sample), "raw")
     )
@@ -64,11 +66,7 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
                 for ring in part:
                     draw.line(
                         [project((p[0] - 0.5, p[1] - 0.5)) for p in ring],
-                        fill={
-                            "landslide": "#ff704f",
-                            "debris_flow": "#ec4899",
-                            "hard_negative": "#a78bfa",
-                        }[obj.label],
+                        fill=color,
                         width=2,
                     )
             main = max(

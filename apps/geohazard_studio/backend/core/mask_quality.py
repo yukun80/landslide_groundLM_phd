@@ -28,7 +28,7 @@ def assess(
         union = np.count_nonzero(candidate | active)
         if union and intersection / union < 0.5:
             flags.append("模型与原标注不一致")
-    sample.quality_flags = flags
+    sample.quality_flags = flags + sample.image_flags
     sample.mask_quality_score = (
         0 if not active.any() else max(0, round(1 - 0.55 * len(flags), 2))
     )

@@ -41,7 +41,7 @@ def selection(
         if not samples:
             raise ValueError("尚无已核验样本，导出已拦截")
     report = audit_scope({s.id for s in samples}, cases)
-    if not report["reference_samples"] or report["unavailable"]:
+    if gold and (not report["reference_samples"] or report["unavailable"]):
         raise ValueError("缺少对照清单，请检查配置")
     if gold and not report["review_gate_passed"]:
         raise ValueError("存在疑似重复或缺少来源证明，金标导出已拦截")
@@ -58,7 +58,7 @@ def selection(
     selected_cases = set()
     for s in samples:
         if gold and (
-            s.id not in baseline
+            s.unit_id not in baseline
             or s.reviewed_hash != s.mask_revision_hash
             or (s.simulated and not profile)
         ):
@@ -86,7 +86,7 @@ def selection(
                 not card
                 or not card.get("route_reviewed")
                 or card.get("based_on_mask_hash") != s.mask_revision_hash
-                or card.get("revision") != s.revision
+                or card.get("revision") != s.basis_revision
             ):
                 raise ValueError("案例同步已过期")
             selected_cases.add(key)
@@ -119,9 +119,21 @@ def metadata(s: SampleRecord, gold: bool) -> dict:
         )
     )
     return {
-        "sample_id": s.id,
+        "sample_id": s.unit_id,
+        "image_id": s.id,
+        "hazard_type": s.hazard_type,
+        "footprint": s.footprint,
+        "optical_sha256": s.optical_sha256,
+        "source": s.source,
+        "source_id": s.source_id,
+        "triage_status": s.triage_status,
+        "quality_metrics": s.quality_metrics,
+        "prompt_template_id": s.prompt_template_id,
+        "prompt_template_version": s.prompt_template_version,
+        "prompt_hash": s.prompt_hash,
+        "prompt_components": s.prompt_components,
         "annotation_tier": tier,
-        "mask_source": sorted({o.source for o in s.working_instances}) or ["empty"],
+        "mask_source": sorted({o.source for o in s.target_instances}) or ["empty"],
         "replaced_from_raw": s.replaced_from_raw,
         "mask_quality_score": s.mask_quality_score,
         "quality_flags": s.quality_flags,
@@ -146,7 +158,7 @@ def capture(s: SampleRecord, history: list[dict]) -> dict:
     return {
         "hash": s.mask_revision_hash,
         "version": s.version,
-        "revision": s.revision,
+        "revision": s.basis_revision,
         "answers": s.review.answers,
         "reason": s.review.abstention_type,
         "events": len(history),
@@ -163,7 +175,7 @@ def diff(baseline: dict, versions: dict, parent: str) -> dict:
         old = baseline[sid]
         actions = [
             event["detail"]["action"]
-            for event in db.audit(sid)[old["events"] :]
+            for event in db.audit(sid.split("--")[0])[old["events"] :]
             if event["action"] == "mask" and "action" in event["detail"]
         ]
         changes[sid] = {

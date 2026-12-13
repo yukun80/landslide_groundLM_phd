@@ -245,7 +245,9 @@ export function MultiSourceCanvas({
         const active = selected === obj.instance_id;
         const outline = active && vertex ? vertex.shape : obj.polygon;
         const path = polygon(outline);
-        c.fillStyle = c.strokeStyle = color(active ? "selected" : obj.label);
+        c.fillStyle = c.strokeStyle = active
+          ? color("selected")
+          : config.hazards[obj.label]?.color || color("landslide");
         c.globalAlpha = opacity / 100;
         c.fill(path, "evenodd");
         c.globalAlpha = 1;
@@ -624,7 +626,8 @@ export function MultiSourceCanvas({
       </div>
       <div className="foot">
         <span>
-          <i /> 滑坡标注 · {fraction(s)}
+          <i style={{ background: config.hazards[s.hazard_type]?.color }} />{" "}
+          {config.hazards[s.hazard_type]?.name}标注 · {fraction(s)}
         </span>
         <span>
           {w} × {h} px

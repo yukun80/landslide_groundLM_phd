@@ -144,7 +144,7 @@ def mask(sample: SampleRecord) -> np.ndarray:
     if sample.mask_revision_hash:
         return instance_pixels(
             sample,
-            [obj for obj in sample.working_instances if obj.label == "landslide"],
+            sample.target_instances,
         )
     return legacy_mask(sample)
 

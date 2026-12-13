@@ -3,7 +3,9 @@ import json
 import os
 import re
 
+from backend.core import prompt_templates as prompts
 from backend.core import rag_workshop as rag
+from backend.core.hazard_taxonomy import require
 from backend.core.model_requests import request_json
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, SampleRecord
@@ -39,7 +41,9 @@ def validate_answers(
             raise ValueError("缺少有效 InSAR，不能判断形变活动性")
 
 
-def questions(modalities: list[str], physical: dict) -> list[dict]:
+def questions(
+    modalities: list[str], physical: dict, hazard_name: str = "滑坡"
+) -> list[dict]:
     missing = []
     for layer, question in (
         ("InSAR", "能否判定滑坡形变活动性和年速率？"),
@@ -48,7 +52,7 @@ def questions(modalities: list[str], physical: dict) -> list[dict]:
         if layer not in modalities:
             missing.append(
                 {
-                    "question": question,
+                    "question": question.replace("滑坡", hazard_name),
                     "answer": f"缺少 {layer} 观测，无法可靠回答。",
                     "abstention_type": "modality_overreach",
                 }
@@ -56,7 +60,7 @@ def questions(modalities: list[str], physical: dict) -> list[dict]:
         elif not physical.get(layer, {}).get("count"):
             missing.append(
                 {
-                    "question": question,
+                    "question": question.replace("滑坡", hazard_name),
                     "answer": f"{layer} 缺少有效观测，无法判定。",
                     "abstention_type": "quality_occlusion",
                 }
@@ -64,7 +68,7 @@ def questions(modalities: list[str], physical: dict) -> list[dict]:
     return missing
 
 
-def template(f: AtomicFacts) -> dict[str, str]:
+def template(f: AtomicFacts, hazard_name: str = "滑坡") -> dict[str, str]:
     physical = f.physical
     detail = []
     if physical.get("DEM", {}).get("slope_deg", {}).get("count"):
@@ -85,7 +89,7 @@ def template(f: AtomicFacts) -> dict[str, str]:
     )
     if f.quality_flags:
         judgement = "光学影像缺少可辨信息，无法可靠判别。"
-    return {
+    answers = {
         "T1": judgement,
         "T2": f"当前标注 {len(f.instances)} 个连通区域，共 {f.mask_pixels} 个有效像素。",
         "T3": "分割距道路 100 米以内的已标注滑坡。"
@@ -94,6 +98,7 @@ def template(f: AtomicFacts) -> dict[str, str]:
         "T4": "，".join(detail + [exposure]) + "。" + refusal,
         "T5": f"形态特征｜见编号轮廓，待核验。\n物理证据｜{'，'.join(detail) or '不足'}。\n周边环境｜{exposure}。\n调查建议｜复核边界与现场记录。\n证据位置｜{f.sample_id} 第 {f.revision} 版，规范条款待人工核对。",
     }
+    return {k: v.replace("滑坡", hazard_name) for k, v in answers.items()}
 
 
 def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
@@ -116,7 +121,7 @@ def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
             raise ValueError("缺少地理坐标")
         for number in re.findall(r"(?:编号|实例|#)\s*#?(\d+)", text):
             if int(number) not in {o["id"] for o in f.instances}:
-                raise ValueError("文字引用了不存在的滑坡实例")
+                raise ValueError("文字引用了不存在的灾害实例")
 
 
 def deepseek_model() -> tuple[str, str]:
@@ -231,9 +236,21 @@ def draft(
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
 ) -> dict:
-    if provider == "local":
+    name = require(sample.hazard_type)["name"]
+    if provider == "local" or sample.triage_status in {
+        "valid_negative",
+        "abstain_quality",
+    }:
+        answers = template(f, name)
+        if sample.triage_status == "valid_negative":
+            answers.update(T1=f"经人工分流，未发现{name}目标。", T3="无正例分割目标。")
+        if sample.triage_status == "abstain_quality":
+            answers = {k: "图像质量不足，无法可靠判断。" for k in TASKS}
         return {
-            "answers": template(f),
+            **prompts.provenance(
+                {"facts": 1}, [sample.unit_id, f.model_dump_json(), json.dumps(answers)]
+            ),
+            "answers": answers,
             "provider": "local",
             "mode": "template",
             "cached": False,
@@ -274,6 +291,10 @@ def draft(
             for r in selected
         ],
     }
+    info["hazard_name"] = name
+    templates = prompts.library()
+    components = {}
+    texts = []
     context = sample.mask_revision_hash
     mode = "cloud" if provider in ("gemini", "openai") else "local"
     vision_cached = True
@@ -281,17 +302,18 @@ def draft(
     if provider in ("qwen_deepseek", "xiaomi_deepseek"):
         mode = "hybrid"
         kind = "deepseek"
-        prompt = (
-            "仅观察编号图，返回 JSON，observations 是客观形态及地物描述字符串列表，instance_ids 是对应的整数编号列表。禁止输出图片、路径、坐标或链接。\n输入资料："
-            + json.dumps({"ids": info["ids"]})
+        prompt, components = prompts.compose(
+            sample.hazard_type, "local_visual_obs", info, True, templates
         )
+        texts.append(prompt)
         observation, vision_key, vision_cached = call_model(
             provider.split("_")[0], prompt, image, simulated, job, maximum, context
         )
         notes = observation.get("observations")
         ids = observation.get("instance_ids")
         if (
-            not isinstance(notes, list)
+            set(observation) != {"observations", "instance_ids"}
+            or not isinstance(notes, list)
             or not notes
             or len(notes) > 100
             or not all(
@@ -309,14 +331,20 @@ def draft(
         info["visual"] = {"observations": notes, "instance_ids": ids}
         write_json(WORK / "cache" / f"observations-{vision_key}.json", info["visual"])
         image = ""
-    prompt = (
-        "请仅输出中文 JSON，T1 至 T5 五个字符串，依次为存在性及拒答、编号滑坡形态、条件分割、客观问答、含形态特征/物理证据/周边环境/调查建议/规范条款与证据位置的报告。不得虚构编号、位置、规范、地形、年速率和设施。缺少观测须拒答，区分遮挡和缺模态。\n输入资料："
-        + json.dumps(info, ensure_ascii=False, sort_keys=True)
-    )
+    phase = {
+        "hybrid": "deepseek_synthesis",
+        "cloud": "cloud_vlm_direct",
+        "local": "local_visual_obs",
+    }[mode]
+    prompt, more = prompts.compose(sample.hazard_type, phase, info, templates=templates)
+    texts.append(prompt)
+    components.update(more)
     result, key, cached = call_model(
         kind, prompt, image, simulated, job, maximum, context
     )
-    if not all(isinstance(result.get(k), str) and result[k].strip() for k in TASKS):
+    if set(result) != set(TASKS) or not all(
+        isinstance(result.get(k), str) and result[k].strip() for k in TASKS
+    ):
         raise ValueError("响应缺少 T1～T5 文本，已保留原始记录")
     answers = {k: result[k] for k in TASKS}
     for refusal in info["refusals"]:
@@ -324,6 +352,7 @@ def draft(
             answers["T4"] += " " + refusal
     check_grounding(answers, f)
     return {
+        **prompts.provenance(components, texts),
         "answers": answers,
         "cached": cached and vision_cached,
         "provider": provider,

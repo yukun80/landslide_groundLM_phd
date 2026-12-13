@@ -18,6 +18,7 @@ import { SampleListPane, emptyFilters, Filters, Page } from "./SampleListPane";
 import { BatchJobDrawer } from "./BatchJobDrawer";
 import { api, labels, Sample, Settings, name } from "./api";
 import "./styles/tokens.css";
+import { StudioTools, ToolNav } from "./StudioTools";
 import { Desk } from "./Desk";
 import { Knowledge } from "./Knowledge";
 import "./style.css";
@@ -54,10 +55,12 @@ function App() {
   const notify = (text: string, error = false) => setToast({ text, error });
   const init = () => refresh((k) => k + 1);
   useEffect(() => {
-    api<Settings>("/settings")
-      .then(configure)
+    Promise.all([api<Settings>("/settings"), api("/sources"), api("/hazards")])
+      .then(([settings, sources, hazards]) =>
+        configure({ ...settings, sources, hazards }),
+      )
       .catch((e) => notify(String(e), true));
-  }, []);
+  }, [tick]);
   useEffect(() => {
     let active = true;
     const timer = setTimeout(() => {
@@ -89,7 +92,7 @@ function App() {
     if (
       !confirmed &&
       dirty &&
-      ((s && s.id !== sample?.id) || p === 0 || p === 3) &&
+      ((s && s.id !== sample?.id) || p === 0 || p >= 3) &&
       !confirm("尚有未保存的修改，确认离开？")
     )
       return;
@@ -99,7 +102,11 @@ function App() {
           show(true);
           return;
         }
-        if (!sample || sample.id !== next.id || page === 0 || page === 3) {
+        if (next.quality_metrics?.readable === false) {
+          notify("文件无法读取，请在隔离审核区处置", true);
+          return;
+        }
+        if (!sample || sample.id !== next.id || page === 0 || page >= 3) {
           select(await api<Sample>("/samples/" + next.id));
           setDirty(false);
         }
@@ -108,6 +115,7 @@ function App() {
         init();
         select(undefined);
       }
+      setToast({ text: "", error: false });
       setPage(p);
       window.scrollTo(0, 0);
     } catch (e) {
@@ -201,11 +209,23 @@ function App() {
             : config?.offline
               ? "离线工作区"
               : "本地工作区"}{" "}
-          <small>V2.0</small>
+          <small>V3.0</small>
         </div>
       </header>
-      {page === 0 ? (
+      {(page === 0 || page >= 3) && <ToolNav page={page} go={go} />}
+      {page >= 4 ? (
+        config && (
+          <StudioTools
+            page={page}
+            config={config}
+            reload={init}
+            go={go}
+            notify={notify}
+          />
+        )
+      ) : page === 0 ? (
         <SampleListPane
+          hazards={config?.hazards || {}}
           result={result}
           filters={filters}
           change={change}
@@ -247,7 +267,7 @@ function App() {
               </div>
             </div>
             <Desk
-              key={sample.id}
+              key={sample.id + "-" + sample.hazard_type}
               s={sample}
               page={page}
               setPage={go}
@@ -285,6 +305,15 @@ function App() {
               </button>
             </div>
             <p>原始数据只读，重复导入将保留已有的审核记录。</p>
+            <button
+              type="button"
+              onClick={() => {
+                show(false);
+                go(4);
+              }}
+            >
+              登记任意本地目录
+            </button>
             <label>
               数据格式
               <select
@@ -292,15 +321,7 @@ function App() {
                 value={adapter}
                 onChange={(e) => setAdapter(e.target.value)}
               >
-                {[
-                  "demo",
-                  "GDCLD",
-                  "mm-dataset",
-                  "GVLM",
-                  "GeoTIFF",
-                  "LabelMe",
-                  "COCO",
-                ].map((k) => (
+                {config?.adapters.map((k) => (
                   <option key={k} value={k}>
                     {k === "demo" ? "首轮样本 · 3 个来源，共 12 例" : k}
                   </option>
@@ -317,13 +338,7 @@ function App() {
                   本地目录（.env）
                   <code>
                     {config?.roots[
-                      (
-                        {
-                          GDCLD: "GDCLD_ROOT",
-                          "mm-dataset": "MULTI_ROOT",
-                          GVLM: "GVLM_ROOT",
-                        } as Record<string, string>
-                      )[adapter] || "IMPORT_ROOT"
+                      config.adapter_roots[adapter] || "IMPORT_ROOT"
                     ] || "尚未设置 IMPORT_ROOT"}
                   </code>
                 </label>

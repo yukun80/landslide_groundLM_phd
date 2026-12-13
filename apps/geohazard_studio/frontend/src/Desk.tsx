@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import {
   api,
+  disposition,
+  flagNames,
   Candidate,
   EditAction,
   Notify,
@@ -32,6 +34,9 @@ const titles: Record<string, string> = {
 };
 export function Desk(props: DeskProps) {
   const { s, page, setPage, update, notify, config, setDirty } = props;
+  const [newLabel, label] = useState(s.hazard_type),
+    [reason, note] = useState(""),
+    [reviewer, sign] = useState(s.review.reviewer);
   const [selected, pick] = useState<number>(),
     [hidden, hide] = useState<number[]>([]),
     [original, compare] = useState(false);
@@ -105,6 +110,11 @@ export function Desk(props: DeskProps) {
   function refresh() {
     if (edited && !confirm("将替换表单中的未保存文字，继续？")) return;
     if (
+      ["Approved", "Abstain"].includes(s.review.status) &&
+      !confirm("重新生成将保留历史文字，并要求重新审核。继续？")
+    )
+      return;
+    if (
       !simulate &&
       ["gemini", "openai", "qwen_deepseek", "xiaomi_deepseek"].includes(
         provider,
@@ -122,6 +132,8 @@ export function Desk(props: DeskProps) {
           p +
             "/refresh?revision=" +
             s.revision +
+            "&version=" +
+            s.version +
             "&provider=" +
             provider +
             "&simulate=" +
@@ -165,23 +177,122 @@ export function Desk(props: DeskProps) {
             {page === 1 ? "研判" : "精修"} <ArrowRight />
           </button>
         </div>
-        {s.simulated && <div className="note">含模拟结果 · 仅供流程测试</div>}
-        {!!expired.length && (
-          <div className="note stale">
-            <strong>已过期 · {expired.map((k) => titles[k]).join("、")}</strong>
-            {expired.some((k) => k !== "rag_case_sync") ? (
-              <button disabled={!!busy} onClick={refresh}>
-                <RefreshCw />
-                一键刷新
-              </button>
-            ) : (
-              <p>重新审核后，请更新或移除关联案例。</p>
+        <div className="hazardTools">
+          <div className="row">
+            <b>
+              {config.hazards[s.hazard_type]?.name} ·{" "}
+              {disposition[s.triage_status]}
+            </b>
+            {s.hazard_types.length > 1 && (
+              <select
+                aria-label="当前研判灾种"
+                value={s.hazard_type}
+                disabled={!!busy || edited || draft}
+                onChange={(e) =>
+                  run("切换灾种", async () =>
+                    update(
+                      await api(
+                        p +
+                          "/hazard?version=" +
+                          s.version +
+                          "&code=" +
+                          e.target.value,
+                        "PUT",
+                      ),
+                    ),
+                  )
+                }
+              >
+                {s.hazard_types.map((k) => (
+                  <option key={k} value={k}>
+                    {config.hazards[k]?.name}
+                  </option>
+                ))}
+              </select>
             )}
           </div>
-        )}
+          {page === 1 && (
+            <label className="inline">
+              新实例类别
+              <select
+                aria-label="新实例类别"
+                value={newLabel}
+                onChange={(e) => label(e.target.value)}
+              >
+                {Object.values(config.hazards).map((h) => (
+                  <option key={h.code} value={h.code}>
+                    {h.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {s.triage_status === "quarantined" && (
+            <small>先在隔离审核区处置，才能生成文字与导出。</small>
+          )}
+          <details>
+            <summary>排除此低质样本</summary>
+            <div className="actions">
+              <select
+                aria-label="排除原因"
+                value={reason}
+                onChange={(e) => note(e.target.value)}
+              >
+                <option value="">选择原因</option>
+                {Object.values(flagNames).map((v) => (
+                  <option key={v}>{v}</option>
+                ))}
+              </select>
+              <input
+                aria-label="处理人"
+                value={reviewer}
+                placeholder="处理人"
+                onChange={(e) => sign(e.target.value)}
+              />
+              <button
+                className="danger"
+                disabled={!!busy || !reason || !reviewer.trim()}
+                onClick={() =>
+                  run("排除", async () => {
+                    await api("/triage", "POST", {
+                      ids: [s.id],
+                      versions: { [s.id]: s.version },
+                      reason,
+                      reviewer,
+                      status: "excluded_invalid",
+                    });
+                    await reload();
+                    notify("已排除，可在隔离审核区恢复");
+                  })
+                }
+              >
+                确认排除
+              </button>
+            </div>
+          </details>
+        </div>
+        {s.simulated && <div className="note">含模拟结果 · 仅供流程测试</div>}
+        {!!expired.length &&
+          !["excluded_invalid", "quarantined"].includes(s.triage_status) && (
+            <div className="note stale">
+              <strong>
+                已过期 · {expired.map((k) => titles[k]).join("、")}
+              </strong>
+              {expired.some((k) => k !== "rag_case_sync") ? (
+                <button disabled={!!busy} onClick={refresh}>
+                  <RefreshCw />
+                  一键刷新
+                </button>
+              ) : (
+                <p>重新审核后，请更新或移除关联案例。</p>
+              )}
+            </div>
+          )}
         {!!s.text_warning && <div className="note">{s.text_warning}</div>}
-        {page === 1 && (
+        {page === 1 && s.triage_status !== "excluded_invalid" && (
           <InstanceListPanel
+            hazards={config.hazards}
+            newLabel={newLabel}
             {...{
               s,
               selected,

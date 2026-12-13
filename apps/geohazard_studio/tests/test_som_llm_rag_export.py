@@ -147,6 +147,19 @@ def test_explicit_review_routing_and_clean_release(synthetic, monkeypatch, tmp_p
     db.save(synthetic, "import", {})
     from backend.core import annotations
 
+    # 该统计测试的原始掩码覆盖全图，需先在隔离区确认。
+    from backend.core.quality_triage import Decision
+
+    assert "mask_area" in synthetic.image_flags
+    db.decide_many(
+        Decision(
+            ids=[synthetic.id],
+            status="active",
+            reason="全幅统计对照",
+            reviewer="fixture",
+        )
+    )
+    synthetic = db.get(synthetic.id)
     annotations.refresh(synthetic)
     reviewed = Review(
         status="Approved",
