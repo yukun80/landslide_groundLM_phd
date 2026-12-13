@@ -316,6 +316,11 @@ def export_package(
                     crs=sample.crs,
                     transform=sample.affine,
                     source_flip_y=sample.flip_y,
+                    validity_sources={
+                        key: sample.paths[key]
+                        for key in ("valid", "coherent")
+                        if key in sample.paths and (key == "valid" or "InSAR" in mods)
+                    },
                     revision=sample.basis_revision,
                     render={
                         "insar": "symmetric_p98",

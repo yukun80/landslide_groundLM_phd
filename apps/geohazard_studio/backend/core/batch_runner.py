@@ -17,7 +17,7 @@ from backend import db
 from backend.core import assessment, local_runtime, source_plan
 from backend.core import cohort_planner as cohorts
 from backend.core.adapters import SCENES, from_line, generic, ingest, scene
-from backend.core.annotations import observe, refresh, set_osm
+from backend.core.annotations import access, blocked, observe, refresh, set_osm
 from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import (
     activate,
@@ -25,6 +25,7 @@ from backend.core.instance_engine import (
     source_signature,
     store_candidate,
     targets,
+    variants,
 )
 from backend.core.leakage_audit import audit_scope
 from backend.core.mask_quality import assess
@@ -265,7 +266,10 @@ def preview_assessment(recipe: Recipe) -> dict:
     audit = audit_scope(set(ids), strict_training=cohorts.guarded(recipe.cohort_id))
     conflicts = set(audit["leaks"])
     result = assessment.preview(
-        [i for i in ids if i not in conflicts], recipe.provider, recipe.regenerate
+        [i for i in ids if i not in conflicts],
+        recipe.provider,
+        recipe.regenerate,
+        recipe.rule_ids,
     )
     return {**result, "total": len(ids), "conflicts": len(conflicts)}
 
@@ -563,19 +567,12 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
                 },
             )
         elif stage == 3:
-            if (
-                "疑似重复" in s.quality_flags
-                and not recipe.simulate
-                and (d.provider or recipe.provider)
-                in ("qwen_deepseek", "xiaomi_deepseek", "gemini", "openai")
-            ):
-                return s.id
             current = s.hazard_type
             for code in targets(s):
                 if code in done:
                     continue
                 activate(s, code)
-                if not s.reviewed_hash and s.review.status != "Rejected":
+                if access(s) not in ("verified", "blocked"):
                     refresh(
                         s,
                         d.provider or recipe.provider,
@@ -756,7 +753,9 @@ def process(job: str, recipe: Recipe) -> None:
                     entry = db.get(sid)
                     outcome = (
                         "blocked"
-                        if entry.triage_status in BLOCKED
+                        if blocked(entry)
+                        else "suggested"
+                        if any(v.assessment.get("proposal") for v in variants(entry))
                         else "processed"
                         if all(db.is_complete(entry, c) for c in targets(entry))
                         else "pending_review"

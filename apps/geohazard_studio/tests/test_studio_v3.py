@@ -296,7 +296,13 @@ def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase
     prompts.update({kind: {phase: "验收区别 {{hazard_name}} {{modalities}}"}})
     assert db.page(1, 10, old_template=True)["total"] == 1
     assert db.get(s.id).review.status == "Approved"
-    ann.refresh(s, provider, True)
+    with pytest.raises(ValueError, match="已核验"):
+        ann.refresh(s, provider, True)
+    assert not seen
+    ann.review(s, Review(status="Edit", answers=s.review.answers))
+    assert ann.refresh(s, provider, True)["outcome"] == "suggested"
+    assert s.prompt_hash == old_hash
+    ann.adopt(s, s.version)
     content = json.dumps(seen, ensure_ascii=False)
     assert "验收区别" in content and prompts.GUARD in content and "严格 JSON" in content
     if "deepseek" in provider:

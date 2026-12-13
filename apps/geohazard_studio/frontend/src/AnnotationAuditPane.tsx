@@ -9,7 +9,7 @@ import {
   BookPlus,
   History,
 } from "lucide-react";
-import { Review, api, pathOf, labels, statuses, providers } from "./api";
+import { Review, api, pathOf, labels, stale, statuses, providers } from "./api";
 import type { DeskProps, Runner } from "./Desk";
 type Props = DeskProps & {
   run: Runner;
@@ -349,6 +349,31 @@ export function AnnotationAuditPane({
                 )}
               </section>
             )}
+            {s.manual_text && stale(s).includes("annotations") && (
+              <button
+                className="wide"
+                disabled={!!busy || edited}
+                title={edited ? "请先保存修订" : "沿用后仍需提交核验"}
+                onClick={() => {
+                  if (
+                    confirm(
+                      "已逐项对照当前标注校对 T1–T5？沿用后仍需提交核验。",
+                    )
+                  )
+                    run("重新校对", async () => {
+                      update(
+                        await api<DeskProps["s"]>(
+                          p + "/recheck?version=" + s.version,
+                          "POST",
+                        ),
+                      );
+                      notify("已沿用人工文字，请提交核验");
+                    });
+                }}
+              >
+                已按新标注校对，沿用人工文字
+              </button>
+            )}
             {s.assessment?.proposal && (
               <div className="readings">
                 <b>对照建议 · 已保留人工文字</b>
@@ -382,6 +407,7 @@ export function AnnotationAuditPane({
                   )}
                   <textarea
                     rows={i === 4 ? 6 : 3}
+                    disabled={!!busy}
                     value={review.answers[k] || ""}
                     onChange={(e) =>
                       change({
@@ -403,6 +429,7 @@ export function AnnotationAuditPane({
         <label>
           场景
           <select
+            disabled={!!busy}
             value={review.scene}
             onChange={(e) => change({ scene: e.target.value })}
           >
@@ -422,6 +449,7 @@ export function AnnotationAuditPane({
           审核状态 · 数字键 1–5
           <select
             aria-label="审核选择"
+            disabled={!!busy}
             value={review.status}
             onChange={(e) => change({ status: e.target.value })}
           >
@@ -435,6 +463,7 @@ export function AnnotationAuditPane({
         {review.status === "Abstain" && (
           <select
             aria-label="拒答原因"
+            disabled={!!busy}
             value={review.abstention_type || ""}
             onChange={(e) =>
               change({ abstention_type: e.target.value || null })
@@ -448,6 +477,7 @@ export function AnnotationAuditPane({
         <label className="inline">
           <input
             type="checkbox"
+            disabled={!!busy}
             checked={review.hard}
             onChange={(e) => change({ hard: e.target.checked })}
           />
@@ -456,12 +486,14 @@ export function AnnotationAuditPane({
         <input
           aria-label="审核人"
           placeholder="审核人"
+          disabled={!!busy}
           value={review.reviewer}
           onChange={(e) => change({ reviewer: e.target.value })}
         />
         <textarea
           aria-label="审核备注"
           placeholder="审核备注或证据位置"
+          disabled={!!busy}
           value={review.notes}
           onChange={(e) => change({ notes: e.target.value })}
         />

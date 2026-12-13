@@ -312,11 +312,12 @@ def generate(
         raise ValueError("标注已更新")
     if provider == "deepseek_vision" and not simulate and not confirm_upload:
         raise ValueError("请先确认发送图片和提示词")
-    if provider in assessment.PROVIDERS:
-        if s.review.status in ("Approved", "Abstain"):
-            raise ValueError("已核验，请先显式改为修订中")
-        return assessment.single(s, provider, simulate)
     return annotations.refresh(s, provider, simulate)
+
+
+@router.post("/samples/{sid}/recheck")
+def recheck(sid: str, version: int):
+    return annotations.recheck(db.get(sid), version)
 
 
 @router.post("/samples/{sid}/adopt")

@@ -31,7 +31,15 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         rag_workshop,
         "reference",
-        lambda _: {"samples": [{"id": "outside", "footprint": [30, 30, 31, 31]}]},
+        lambda _: {
+            "samples": [
+                {
+                    "id": "outside",
+                    "source_sample_id": "outside",
+                    "footprint": [30, 30, 31, 31],
+                }
+            ]
+        },
     )
     for key in ("TRAIN_MANIFEST", "SUPPLEMENT_MANIFEST"):
         monkeypatch.delenv(key, raising=False)

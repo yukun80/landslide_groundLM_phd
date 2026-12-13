@@ -122,7 +122,9 @@ def test_readonly_crud_cascade_and_reopen(rgb):
     assert all(d.stale for d in s.derived.values())
     with pytest.raises(ValueError, match="过期"):
         approve(s)
-    ann.refresh(s)
+    assert ann.refresh(s)["outcome"] == "suggested"
+    assert not ann.current(s, "annotations")
+    ann.adopt(s, s.version)
     assert s.derived["rag_case_sync"].stale
     assert all(
         ann.current(s, k) for k in ("annotations", "atomic_facts", "som_preview")

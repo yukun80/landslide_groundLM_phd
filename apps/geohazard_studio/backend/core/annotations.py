@@ -1,7 +1,11 @@
+import json
+
 from backend import db
-from backend.core import local_runtime
+from backend.core import joint_vision, local_runtime, prompt_templates, rag_workshop
+from backend.core import llm_providers as llm
 from backend.core import osm_gis_engine as gis
 from backend.core.instance_engine import invalidate_all, source_signature
+from backend.core.leakage_audit import audit_scope
 from backend.core.llm_providers import TASKS, check_grounding, draft, model_recipe
 from backend.core.quality_triage import eligible
 from backend.core.som_renderer import panel
@@ -36,6 +40,71 @@ def observe(s: SampleRecord) -> AtomicFacts:
     return f
 
 
+def manual(s):
+    if s.manual_text is not None:
+        return s.manual_text
+    if not s.review.answers:
+        return False
+    # 旧库保守处理。仅当有证据表明当前文字由机器写入且之后没有人工保存，才自动覆盖。
+    with db.connect() as con:
+        last = con.execute(
+            """select action,detail from audit where id=? and action in ('draft','review')
+        and coalesce(json_extract(detail,'$.hazard_type'),'landslide')=? order by rowid desc limit 1""",
+            (s.id, s.hazard_type),
+        ).fetchone()
+    return (
+        not last
+        or last[0] == "review"
+        or json.loads(last[1]).get("answers") != s.review.answers
+    )
+
+
+def basis(s, f, rule_ids):
+    info, selected = llm.evidence(s, f, rule_ids)
+    return digest(
+        json.dumps(
+            [
+                s.mask_revision_hash,
+                s.basis_revision,
+                s.triage_status,
+                s.source_signature,
+                f.model_dump(),
+                info,
+                [rag_workshop.rule_digest(r) for r in selected],
+                prompt_templates.library()[s.hazard_type],
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+
+
+def blocked(s):
+    if not eligible(s) or s.review.status == "Rejected":
+        return True
+    # 对照图可能已被人工排除，历史标记不能永久冻结有效样本。
+    return "疑似重复" in s.quality_flags and s.id in audit_scope({s.id})["leaks"]
+
+
+def access(s):
+    if blocked(s):
+        return "blocked"
+    if s.reviewed_hash or s.review.status in ("Approved", "Abstain"):
+        return "verified"
+    return "protect" if manual(s) else "draft"
+
+
+def check_access(s):
+    action = access(s)
+    if action == "blocked":
+        raise ValueError("请先完成隔离审核或确认缺失的掩码、重复及拒绝状态")
+    if action == "verified":
+        raise ValueError("已核验，请先显式改为修订中")
+    if db.get(s.id).version != s.version:
+        raise ValueError("记录已更新，请刷新")
+    return action
+
+
 def refresh(
     s: SampleRecord,
     provider: str = "local",
@@ -44,23 +113,98 @@ def refresh(
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
 ) -> dict:
-    if not eligible(s):
-        raise ValueError("请先完成隔离审核或确认缺失的掩码")
+    action = check_access(s)
     f = observe(s)
+    key = basis(s, f, rule_ids)
     try:
         with local_runtime.session():
-            response = draft(s, f, provider, simulated, job, maximum, rule_ids)
+            if provider == "dual_local" and s.triage_status == "active":
+                views = {
+                    kind: joint_vision.independent(s, f, kind, simulated, rule_ids)
+                    for kind in ("xiaomi", "qwen")
+                }
+                response = joint_vision.combine(s, f, views, simulated, rule_ids)
+            else:
+                response = draft(s, f, provider, simulated, job, maximum, rule_ids)
     except ValueError as error:
-        s.text_warning = str(error)
-        db.save(s, "draft_error", {"message": s.text_warning})
+        if action != "protect":
+            s.text_warning = str(error)
+            db.save(s, "draft_error", {"message": s.text_warning})
         raise
-    return apply_draft(s, response, job)
+    outcome = finish(s, response, job, key, rule_ids)
+    return {**response, "outcome": outcome}
 
 
-def apply_draft(s: SampleRecord, response: dict, job: str = "") -> dict:
-    check_grounding(response["answers"], gis.facts(s))
+def finish(s, response, job, expected_basis, rule_ids):
+    action = check_access(s)
+    facts = gis.facts(s)
+    if (
+        source_signature(s) != s.source_signature
+        or basis(s, facts, rule_ids) != expected_basis
+    ):
+        raise ValueError("研判依据已变化，结果未写入")
+    check_grounding(response["answers"], facts)
+    if action == "protect":
+        s.manual_text = True
+        s.assessment = {
+            **s.assessment,
+            "proposal": response,
+            "basis": expected_basis,
+            "rule_ids": rule_ids,
+            "job": job,
+        }
+        db.save(
+            s,
+            "suggestion",
+            {"provider": response["provider"], "job": job, "response": response},
+        )
+        return "suggested"
+    _write_answers(s, response, job)
+    return "disputed" if response.get("differences") else "processed"
+
+
+def adopt(s, version):
+    item = s.assessment
+    if s.version != version or not item.get("proposal") or check_access(s) != "protect":
+        raise ValueError("记录已变化或没有可采用的建议")
+    facts = observe(s)
+    if basis(s, facts, item.get("rule_ids")) != item.get("basis"):
+        raise ValueError("研判依据已变化，请重新生成")
+    check_grounding(item["proposal"]["answers"], facts)
+    return _write_answers(s, item["proposal"], item["job"], adopted=True)
+
+
+def recheck(s, version):
+    if (
+        s.version != version
+        or check_access(s) != "protect"
+        or current(s, "annotations")
+    ):
+        raise ValueError("仅可重新校对当前版本中过期的人工文字")
+    if not all(s.review.answers.get(k, "").strip() for k in TASKS):
+        raise ValueError("请先补齐 T1～T5 并保存")
+    facts = observe(s)
+    check_grounding(s.review.answers, facts)
+    s.assessment = {}
+    s.manual_text = True
+    s.text_warning = ""
+    s.review.status = "Edit"
+    s.derived["annotations"] = ref(
+        s, digest(json.dumps(s.review.answers, sort_keys=True))
+    )
+    if "rag_case_sync" in s.derived:
+        s.derived["rag_case_sync"].stale = True
+    db.save(
+        s,
+        "recheck",
+        {"revision": s.basis_revision, "based_on_mask_hash": s.mask_revision_hash},
+    )
+    return s
+
+
+def _write_answers(s: SampleRecord, response: dict, job: str, *, adopted=False) -> dict:
     old = s.review.model_dump()
-    s.manual_text = False
+    s.manual_text = adopted
     s.assessment = (
         {
             "views": response.get("views", {}),
@@ -70,6 +214,8 @@ def apply_draft(s: SampleRecord, response: dict, job: str = "") -> dict:
         if response.get("views")
         else {}
     )
+    if adopted:
+        s.assessment["adopted"] = True
     s.review = s.review.model_copy(
         update={
             "answers": response["answers"],
@@ -101,7 +247,7 @@ def apply_draft(s: SampleRecord, response: dict, job: str = "") -> dict:
     s.text_warning = ""
     db.save(
         s,
-        "draft",
+        "adopt" if adopted else "draft",
         {
             "revision": s.revision,
             "based_on_mask_hash": s.mask_revision_hash,
@@ -141,8 +287,8 @@ def review(s: SampleRecord, r: Review) -> None:
         s.derived["rag_case_sync"].stale = True
     if approved or r.answers != s.review.answers:
         s.manual_text = True
-    if approved:
         s.assessment.pop("proposal", None)
+        s.assessment.pop("adopted", None)
     s.review = r
     s.reviewed_hash = s.mask_revision_hash if approved else ""
     if approved:
