@@ -13,8 +13,6 @@ from backend.settings import WORK, digest, write_json
 single = ann.refresh
 adopt = ann.adopt
 
-PROVIDERS = ("local", "qwen", "xiaomi", "dual_local", "deepseek_vision")
-
 
 def decision(s, provider, regenerate=False, rule_ids=None):
     action = ann.access(s)

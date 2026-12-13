@@ -81,9 +81,7 @@ def sample_pool(base, n=3):
 
 
 def run(**kwargs):
-    job = batch.create_job(
-        batch.Recipe(provider="qwen_deepseek", simulate=True, **kwargs)
-    )
+    job = batch.create_job(batch.Recipe(provider="qwen", simulate=True, **kwargs))
     batch.run(job)
     result = batch.status(job)
     assert result["state"] == "completed", result
@@ -180,7 +178,7 @@ def test_multihazard_and_durable_first_silver(tmp_path, monkeypatch):
     pool = sample_pool(tmp_path)
     a = pool[0]
     assert len(targets(a)) == 2
-    ann.refresh(a, "qwen", True)
+    ann.refresh(a, "xiaomi", True)
     first_hash = a.prompt_hash
     calls = []
     real = batch.refresh

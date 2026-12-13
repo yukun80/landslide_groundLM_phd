@@ -3,6 +3,7 @@
 import json
 import zipfile
 
+import httpx
 import numpy as np
 import pytest
 import rasterio
@@ -12,12 +13,15 @@ from test_studio_v42 import isolate, run  # noqa: F401 复用独立工作区夹�
 
 from backend import db
 from backend.api import routes
+from backend.api.v4 import Screenshot
+from backend.core import adapters, model_requests
 from backend.core import annotations as ann
 from backend.core import batch_runner as batch
 from backend.core.adapters import create
 from backend.core.benchmark_exporter import export_package
-from backend.schemas import Edit, Review
+from backend.schemas import Edit, ImportRequest, Review
 from backend.settings import WORK
+from scripts import check_demo, check_live
 from scripts.verify_export import verify
 
 pytestmark = pytest.mark.usefixtures("isolate")
@@ -45,11 +49,8 @@ def manual_sample(tmp_path, status="Edit"):
 @pytest.mark.parametrize("status", ["Approved", "Edit"])
 def test_old_entry_never_overwrites(tmp_path, provider, status):
     s = manual_sample(tmp_path, status)
-    if status == "Approved":
-        with pytest.raises(ValueError, match="已核验"):
-            routes.generate(s.id, provider, True)
-    else:
-        assert routes.generate(s.id, provider, True)["outcome"] == "suggested"
+    with pytest.raises(ValueError, match="停用"):
+        routes.generate(s.id, provider, True)
     saved = db.get(s.id)
     assert (saved.review, saved.reviewed_hash) == (s.review, s.reviewed_hash)
 
@@ -154,3 +155,86 @@ def test_window_validity_and_statistics(tmp_path, synthetic, kind):
         src.write(data, 1)
     with pytest.raises(ValueError, match="统计不一致"):
         verify(path)
+
+
+def test_retired_recipe_readable_no_resume_or_spend(tmp_path):
+    sample_pool(tmp_path, 2)
+    job = batch.create_job(batch.Recipe(scope_mode="all_active", provider="qwen"))
+    original = batch.status(job)["recipe"]
+    for override in (
+        {"provider": "openai"},
+        {"options": {"provider": "gemini"}},
+        {"source_options": {"a": {"provider": "qwen_deepseek"}}},
+    ):
+        old = {**original, **override}
+        with db.connect() as con:
+            con.execute(
+                "update batch_jobs set recipe=?,state='paused' where id=?",
+                (json.dumps(old), job),
+            )
+        before = batch.status(job)
+        assert before["retired_provider"] and before["recipe"] == old
+        with pytest.raises(ValueError, match="停用"):
+            batch.run(job, [0], max_paid_calls=30)
+        with pytest.raises(ValueError, match="正在运行"):
+            routes.update_job(job, "pause")
+        assert batch.status(job) == before
+    with pytest.raises(ValueError, match="停用"):
+        batch.parse("datasets: [{source: GeoTIFF, provider: xiaomi_deepseek}]")
+    assert set(routes.settings()["providers"]) == {
+        "local",
+        "qwen",
+        "xiaomi",
+        "dual_local",
+        "deepseek_vision",
+    }
+
+
+def test_old_requests_blocked_before_cache_and_demo_gated(monkeypatch):
+    with pytest.raises(ValueError):
+        Screenshot(path="unread", provider="gemini")
+    for old in ("openai", "gemini", "deepseek"):
+        with pytest.raises(ValueError, match="停用"):
+            model_requests.request_json(old, "", {}, {}, True)
+    monkeypatch.setattr(routes, "profile", "")
+    monkeypatch.setattr(adapters, "profile", "")
+    assert "demo" not in routes.settings()["adapters"]
+    with pytest.raises(ValueError):
+        ImportRequest.model_validate({})
+    with pytest.raises(ValueError, match="独立测试"):
+        adapters.ingest(ImportRequest(source="demo"))
+
+
+def test_demo_requires_separate_matching_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(check_demo, "profile", "")
+    monkeypatch.setattr(check_live, "profile", "")
+    for script in (check_demo, check_live):
+        with pytest.raises(ValueError, match="独立"):
+            script.check()
+    monkeypatch.setattr(check_live, "profile", "demo12")
+    monkeypatch.setattr(check_live, "WORK", tmp_path)
+    monkeypatch.setenv("STUDIO_PORT", "8766")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/demo-samples.json").write_text(
+        json.dumps({"ids": [str(i) for i in range(12)]})
+    )
+
+    def serve(request):
+        assert request.method == "GET"
+        assert request.url.path in ("/", "/docs", "/api/settings")
+        return httpx.Response(
+            200, json={"test_profile": True, "test_profile_id": "other"}
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        check_live.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    with pytest.raises(ValueError, match="不一致"):
+        check_live.check()
+    monkeypatch.setattr(adapters, "profile", "demo12")
+    monkeypatch.delenv("GDCLD_ROOT", raising=False)
+    with pytest.raises(ValueError, match="GDCLD_ROOT"):
+        adapters.ingest(ImportRequest(source="demo"))

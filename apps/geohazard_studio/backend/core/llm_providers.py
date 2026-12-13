@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+from typing import get_args
 
 from backend.core import prompt_templates as prompts
 from backend.core import rag_workshop as rag
@@ -9,10 +10,16 @@ from backend.core.hazard_taxonomy import require
 from backend.core.model_requests import request_json
 from backend.core.raster_engine import optical, png
 from backend.core.som_renderer import panel
-from backend.schemas import AtomicFacts, SampleRecord
-from backend.settings import WORK, write_json
+from backend.schemas import AtomicFacts, DraftProvider, SampleRecord, VisionProvider
 
 TASKS = ["T1", "T2", "T3", "T4", "T5"]
+
+
+def require_provider(provider):
+    if provider not in get_args(DraftProvider):
+        raise ValueError(
+            "所选模型已停用或不支持，请改用本地模型或手动选择 DeepSeek 看图"
+        )
 
 
 def validate_answers(
@@ -128,11 +135,6 @@ def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
 
 def deepseek_model() -> tuple[str, str]:
     name = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"
-    if name in ("deepseek-chat", "deepseek-reasoner"):
-        return (
-            "deepseek-flash",
-            "enabled" if name == "deepseek-reasoner" else "disabled",
-        )
     return name, os.getenv("DEEPSEEK_THINKING") or "disabled"
 
 
@@ -146,36 +148,16 @@ def call_model(
     context: str,
     extra_images: tuple[str, ...] = (),
 ) -> tuple[dict, str, bool]:
+    if kind not in get_args(VisionProvider):
+        raise ValueError("该模型接口已停用或不支持")
     headers = {}
     if kind == "xiaomi":
         url = os.getenv("XIAOMI_LENS_URL", "")
         body = {"prompt": prompt, "image_base64": image}
         if extra_images:
             body["additional_images"] = list(extra_images)
-    elif kind == "gemini":
-        name = os.getenv("GEMINI_MODEL", "")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
-        headers["x-goog-api-key"] = os.getenv("GEMINI_API_KEY", "")
-        if not simulated and (not name or not headers["x-goog-api-key"]):
-            raise ValueError("请配置 Gemini 模型及密钥")
-        body = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": "image/png", "data": image}},
-                    ]
-                }
-            ],
-            "generationConfig": {"responseMimeType": "application/json"},
-        }
     else:
-        prefix = {
-            "qwen": "QWEN",
-            "openai": "OPENAI",
-            "deepseek": "DEEPSEEK",
-            "deepseek_vision": "DEEPSEEK",
-        }[kind]
+        prefix = "QWEN" if kind == "qwen" else "DEEPSEEK"
         url = (
             os.getenv(prefix + "_BASE_URL")
             or ("https://api.deepseek.com" if prefix == "DEEPSEEK" else "")
@@ -188,48 +170,36 @@ def call_model(
             name, thinking = deepseek_model()
             if not simulated and (not token or name != "deepseek-flash"):
                 raise ValueError("请配置支持看图的 deepseek-flash 和密钥")
-        if kind == "deepseek":
-            name, thinking = deepseek_model()
-            if not simulated and not token:
-                raise ValueError("请配置 DEEPSEEK_API_KEY")
-            body = {
-                "model": name,
-                "thinking": {"type": thinking},
-                "messages": [{"role": "user", "content": prompt}],
-            }
-        else:
-            if not name and not simulated:
-                raise ValueError("请设置模型名称")
-            body = {
-                "model": name,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            *[
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": "data:image/png;base64," + v},
-                                }
-                                for v in (image, *extra_images)
-                                if v
-                            ],
+        if not name and not simulated:
+            raise ValueError("请设置模型名称")
+        body = {
+            "model": name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        *[
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/png;base64," + v},
+                            }
+                            for v in (image, *extra_images)
+                            if v
                         ],
-                    }
-                ],
-            }
-            if kind == "deepseek_vision":
-                body.update(
-                    thinking={"type": thinking}, response_format={"type": "json_object"}
-                )
+                    ],
+                }
+            ],
+        }
+        if kind == "deepseek_vision":
+            body.update(
+                thinking={"type": thinking}, response_format={"type": "json_object"}
+            )
     response, key, cached = request_json(
         kind, url, body, headers, simulated, job, maximum, context
     )
     try:
-        if kind == "gemini":
-            content = response["candidates"][0]["content"]["parts"][0]["text"]
-        elif kind == "xiaomi":
+        if kind == "xiaomi":
             content = response.get("answers", response.get("text", response))
         else:
             content = response["choices"][0]["message"]["content"]
@@ -255,14 +225,10 @@ def model_recipe(provider: str) -> dict:
         result.update(vision=["Xiaomi-Lens-0", "Qwen3.5-4B"], synthesis="Qwen3.5-4B")
     elif provider == "deepseek_vision":
         result["vision"], result["thinking"] = deepseek_model()
-    elif provider.startswith("qwen"):
+    elif provider == "qwen":
         result["vision"] = os.getenv("QWEN_MODEL") or "Qwen3.5-4B"
-    elif provider.startswith("xiaomi"):
+    elif provider == "xiaomi":
         result["vision"] = os.getenv("XIAOMI_MODEL") or "Xiaomi-Lens-0"
-    elif provider in ("openai", "gemini"):
-        result["vision"] = os.getenv(provider.upper() + "_MODEL") or "unknown"
-    if provider.endswith("deepseek"):
-        result["synthesis"], result["thinking"] = deepseek_model()
     return result
 
 
@@ -310,6 +276,7 @@ def draft(
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
 ) -> dict:
+    require_provider(provider)
     name = require(sample.hazard_type)["name"]
     if provider == "local" or sample.triage_status in {
         "valid_negative",
@@ -334,70 +301,24 @@ def draft(
         maximum = int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0)
     image = base64.b64encode(panel(sample)).decode()
     info, selected = evidence(sample, f, rule_ids)
-    templates = prompts.library()
-    components = {}
-    texts = []
-    context = sample.mask_revision_hash
-    mode = "cloud" if provider in ("gemini", "openai", "deepseek_vision") else "local"
-    vision_cached = True
-    kind = provider
-    if provider in ("qwen_deepseek", "xiaomi_deepseek"):
-        mode = "hybrid"
-        kind = "deepseek"
-        prompt, components = prompts.compose(
-            sample.hazard_type, "local_visual_obs", info, True, templates
-        )
-        texts.append(prompt)
-        observation, vision_key, vision_cached = call_model(
-            provider.split("_")[0], prompt, image, simulated, job, maximum, context
-        )
-        notes = observation.get("observations")
-        ids = observation.get("instance_ids")
-        if (
-            set(observation) != {"observations", "instance_ids"}
-            or not isinstance(notes, list)
-            or not notes
-            or len(notes) > 100
-            or not all(
-                isinstance(t, str)
-                and len(t) <= 500
-                and not re.search(
-                    r"base64|https?:|[/\\]|[a-zA-Z0-9+]{80}", t, re.IGNORECASE
-                )
-                for t in notes
-            )
-            or not isinstance(ids, list)
-            or not all(type(i) is int and i in info["ids"] for i in ids)
-        ):
-            raise ValueError("视觉观察格式异常或编号不符")
-        info["visual"] = {"observations": notes, "instance_ids": ids}
-        write_json(WORK / "cache" / f"observations-{vision_key}.json", info["visual"])
-        image = ""
-    phase = {
-        "hybrid": "deepseek_synthesis",
-        "cloud": "cloud_vlm_direct",
-        "local": "local_visual_obs",
-    }[mode]
-    prompt, more = prompts.compose(sample.hazard_type, phase, info, templates=templates)
-    texts.append(prompt)
-    components.update(more)
-    if kind == "deepseek_vision":
+    cloud = provider == "deepseek_vision"
+    phase = "cloud_vlm_direct" if cloud else "local_visual_obs"
+    prompt, components = prompts.compose(sample.hazard_type, phase, info)
+    image_args = ()
+    if cloud:
         prompt = "第一张为原始光学图，第二张为编号及可用辅助图层。" + prompt
-        texts[-1] = prompt
-        result, key, cached = call_model(
-            kind,
-            prompt,
-            optical_image(sample),
-            simulated,
-            job,
-            maximum,
-            context,
-            (image,),
-        )
-    else:
-        result, key, cached = call_model(
-            kind, prompt, image, simulated, job, maximum, context
-        )
+        image_args = (image,)
+        image = optical_image(sample)
+    result, key, cached = call_model(
+        provider,
+        prompt,
+        image,
+        simulated,
+        job,
+        maximum,
+        sample.mask_revision_hash,
+        image_args,
+    )
     if set(result) != set(TASKS) or not all(
         isinstance(result.get(k), str) and result[k].strip() for k in TASKS
     ):
@@ -408,12 +329,12 @@ def draft(
             answers["T4"] += " " + refusal
     check_grounding(answers, f)
     return {
-        **prompts.provenance(components, texts),
+        **prompts.provenance(components, [prompt]),
         "answers": answers,
-        "cached": cached and vision_cached,
+        "cached": cached,
         "provider": provider,
         "key": key,
-        "mode": mode,
+        "mode": "cloud" if cloud else "local",
         "simulated": simulated,
         "rules": {r["rule_id"]: rag.rule_digest(r) for r in selected},
     }

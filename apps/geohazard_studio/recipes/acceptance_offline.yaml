@@ -1,17 +1,17 @@
 simulate: true
-provider: qwen_deepseek
+provider: qwen
 max_samples: 24
 max_paid_calls: 0
 refine_sam2: true
 datasets:
   - {source: GDCLD, split: train, count: 5, enable_osm: true, consistency: true}
   - {source: GDCLD, split: val, count: 2, provider: xiaomi}
-  - {source: GDCLD, split: test, count: 1, provider: gemini}
+  - {source: GDCLD, split: test, count: 1, provider: local}
   - {source: mm-dataset, split: train, count: 6, provider: qwen}
-  - {source: mm-dataset, split: val, count: 4, provider: openai}
+  - {source: mm-dataset, split: val, count: 4, provider: xiaomi}
   - source: GVLM
     split: test
-    provider: xiaomi_deepseek
+    provider: xiaomi
     count: 6
     windows:
       Enshi_China: [3200, 1920, 1024, 1024]

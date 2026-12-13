@@ -46,14 +46,15 @@ def test_no_physical():
         Review(status="Abstain", reviewer="test")
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini", "xiaomi"])
+@pytest.mark.parametrize("provider", ["qwen", "deepseek_vision", "xiaomi"])
 def test_protocol_cache_retry(synthetic, monkeypatch, provider):
     f = facts(synthetic)
     calls = []
-    for key in ["OPENAI_BASE_URL", "XIAOMI_LENS_URL"]:
-        monkeypatch.setenv(key, "https://sample.invalid/" + provider)
-    for key in ["OPENAI_MODEL", "GEMINI_MODEL", "GEMINI_API_KEY"]:
-        monkeypatch.setenv(key, "test")
+    monkeypatch.setenv("QWEN_BASE_URL", "http://127.0.0.1:9998/v1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    monkeypatch.setenv("STUDIO_MANAGE_MODELS", "0")
 
     def post(url, **kw):
         calls.append(url)
@@ -61,11 +62,11 @@ def test_protocol_cache_retry(synthetic, monkeypatch, provider):
             raise httpx.ConnectError("test")
         answers = llm.template(f)
         text = json.dumps(answers)
-        payload = {
-            "openai": {"choices": [{"message": {"content": text}}]},
-            "gemini": {"candidates": [{"content": {"parts": [{"text": text}]}}]},
-            "xiaomi": {"answers": answers},
-        }[provider]
+        payload = (
+            {"answers": answers}
+            if provider == "xiaomi"
+            else {"choices": [{"message": {"content": text}}]}
+        )
         return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
 
     monkeypatch.setenv("STUDIO_OFFLINE", "0")

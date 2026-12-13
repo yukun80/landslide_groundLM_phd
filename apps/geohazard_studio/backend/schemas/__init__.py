@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+VisionProvider = Literal["qwen", "xiaomi", "deepseek_vision"]
+DraftProvider = Literal["local", "dual_local", VisionProvider]
 Status = Literal["Pending", "Approved", "Edit", "Rejected", "Abstain"]
 Scene = Literal[
     "regular", "hidden_conflict", "negative_confusion", "evidence_insufficient"
@@ -179,9 +181,7 @@ class SampleRecord(BaseModel):
 
 
 class ImportRequest(BaseModel):
-    source: Literal[
-        "demo", "GDCLD", "mm-dataset", "GVLM", "GeoTIFF", "COCO", "LabelMe"
-    ] = "demo"
+    source: Literal["demo", "GDCLD", "mm-dataset", "GVLM", "GeoTIFF", "COCO", "LabelMe"]
     minimum_area_px: int = Field(default=1, ge=1)
     index: str = ""
     offset: int = Field(default=0, ge=0)

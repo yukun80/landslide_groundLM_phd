@@ -324,7 +324,9 @@ function App() {
           />
         </>
       ) : page === 3 ? (
-        config && <Knowledge config={config} notify={notify} />
+        config && (
+          <Knowledge config={config} notify={notify} openExport={() => go(7)} />
+        )
       ) : (
         sample && (
           <>

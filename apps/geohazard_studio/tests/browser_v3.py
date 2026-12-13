@@ -143,6 +143,7 @@ def exercise(root, url):
             expect(page.locator(".triageGrid section")).to_have_count(0)
             click("批量任务")
             page.get_by_label("适配器").select_option(label="高山调查")
+            page.get_by_label("文字生成方式").select_option("qwen")
             click("启动批处理")
             expect(page.get_by_text("已完成", exact=True)).to_be_visible(timeout=60000)
             job = page.get_by_label("任务编号").input_value()

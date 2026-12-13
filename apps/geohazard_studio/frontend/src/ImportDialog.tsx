@@ -42,7 +42,7 @@ export function ImportDialog({
         if (active) {
           setSources(list);
           setAdapter(
-            list[0]?.id || config.adapters.find((k) => k !== "demo") || "demo",
+            list[0]?.id || config.adapters.find((k) => k !== "demo") || "",
           );
         }
       })

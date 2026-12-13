@@ -15,40 +15,18 @@ import {
 } from "./KnowledgeMedia";
 import { api, Notify, Settings } from "./api";
 export function Knowledge({
+  openExport,
   notify,
   config,
 }: {
+  openExport: () => void;
   notify: Notify;
   config: Settings;
 }) {
   const [store, set] = useState<any>(),
     [kind, tab] = useState("rules"),
     [selected, pick] = useState<any>(),
-    [search, filter] = useState(""),
-    [busy, wait] = useState(false),
-    [result, output] = useState<any>();
-  const [jobs, setJobs] = useState<{ id: string }[]>([]),
-    [job, selectJob] = useState(""),
-    [parents, versions] = useState<string[]>([]),
-    [parent, base] = useState("");
-  useEffect(() => {
-    api("/jobs?annotations_only=true")
-      .then(setJobs)
-      .catch((e) => notify(String(e), true));
-  }, []);
-  useEffect(() => {
-    let active = true;
-    api("/releases?job=" + job)
-      .then((ids) => {
-        if (!active) return;
-        versions(ids);
-        base(ids[0] || "");
-      })
-      .catch((e) => notify(String(e), true));
-    return () => {
-      active = false;
-    };
-  }, [job, result]);
+    [search, filter] = useState("");
   const rule = kind === "rules",
     idKey = rule ? "rule_id" : "case_id",
     textKey = rule ? "rule_text" : "summary_text",
@@ -101,21 +79,6 @@ export function Knowledge({
       notify(String(e), true);
     }
   };
-  async function pack(mode: string) {
-    wait(true);
-    try {
-      const r = await api(
-        "/export?mode=" + mode + "&job=" + job + "&parent=" + parent,
-        "POST",
-      );
-      output(r);
-      notify("已生成 " + r.views + " 个视图");
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      wait(false);
-    }
-  }
   const report = store.audit;
   return (
     <main>
@@ -308,83 +271,14 @@ export function Knowledge({
           <section>
             <h3>
               <Download />
-              导出数据包
+              Benchmark 导出
             </h3>
             <p>
-              包含
-              T1–T6、同地点视图、审核记录及知识库。预览包含未审核内容，原始大图保留本地路径。
+              在「导出与合并」按工作集、批次或全量选样。知识包仍在本页发布。
             </p>
-            <label>
-              导出范围
-              <select
-                aria-label="导出范围"
-                value={job}
-                onChange={(e) => {
-                  base("");
-                  versions([]);
-                  selectJob(e.target.value);
-                  output(undefined);
-                }}
-              >
-                <option value="">当前工作区</option>
-                {jobs.map((j) => (
-                  <option key={j.id}>{j.id}</option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="wide"
-              disabled={busy}
-              onClick={() => pack("preview")}
-            >
-              生成预览包
+            <button className="wide" onClick={openExport}>
+              前往导出与合并
             </button>
-            <button
-              className="wide primary"
-              disabled={busy}
-              onClick={() => pack("benchmark_v1")}
-            >
-              导出 v1 银标池
-            </button>
-            <label>
-              对应的 v1 快照
-              <select
-                aria-label="对应的 v1 快照"
-                value={parent}
-                onChange={(e) => base(e.target.value)}
-              >
-                {!parents.length && <option value="">请先导出 v1</option>}
-                {parents.map((id) => (
-                  <option key={id}>{id}</option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="wide primary"
-              disabled={busy || !parent}
-              onClick={() => pack("benchmark_v2")}
-            >
-              导出 v2 金标集
-            </button>
-            {busy && <p>正在复查并整理文件…</p>}
-            {result?.test_only && (
-              <p className="danger">测试包 · 禁止用作科研金标</p>
-            )}
-            {result?.quarantined > 0 && (
-              <p>隔离 {result.quarantined} 例，详见包内审计记录。</p>
-            )}
-            {result && (
-              <a className="download" href={result.download}>
-                <Download />
-                下载
-                {result.mode === "preview"
-                  ? "预览"
-                  : result.mode === "benchmark_v1"
-                    ? "v1 银标"
-                    : "v2 金标"}
-                包 · {result.samples} 例 / {result.views} 视图
-              </a>
-            )}
           </section>
         </div>
       </div>

@@ -207,10 +207,7 @@ def test_migration_is_idempotent(rgb, monkeypatch, tmp_path):
     [
         ("qwen", ["qwen"], "local"),
         ("xiaomi", ["xiaomi"], "local"),
-        ("qwen_deepseek", ["qwen", "deepseek"], "hybrid"),
-        ("xiaomi_deepseek", ["xiaomi", "deepseek"], "hybrid"),
-        ("openai", ["openai"], "cloud"),
-        ("gemini", ["gemini"], "cloud"),
+        ("deepseek_vision", ["deepseek_vision"], "cloud"),
     ],
 )
 def test_routes_and_refusal(rgb, monkeypatch, provider, kinds, mode):
@@ -221,13 +218,8 @@ def test_routes_and_refusal(rgb, monkeypatch, provider, kinds, mode):
     def trace(request):
         kind = request.url.path[1:]
         seen.append(kind)
-        if kind == "deepseek":
-            assert (
-                b"base64" not in request.content and b"image_url" not in request.content
-            )
-            assert isinstance(
-                json.loads(request.content)["messages"][0]["content"], str
-            )
+        if kind == "deepseek_vision":
+            assert b"image_url" in request.content
         return simulate(request)
 
     monkeypatch.setattr(model, "simulate", trace)
@@ -379,7 +371,12 @@ def test_pause_retry_failed_only(rgb, tmp_path, monkeypatch):
 
 
 def test_budget_resume_no_double_charge(rgb, tmp_path, monkeypatch):
-    job = recipe_file(tmp_path, "openai")
+    db.save(rgb, "import", {})
+    job = batch.create_job(
+        batch.Recipe(
+            scope_mode="all_active", provider="deepseek_vision", confirm_upload=True
+        )
+    )
     assert batch.status(job)["total"] == 1
     seen = []
 
@@ -387,21 +384,24 @@ def test_budget_resume_no_double_charge(rgb, tmp_path, monkeypatch):
         seen.append(url)
         payload = model.simulate(
             httpx.Request(
-                "POST", "http://simulation.invalid/openai", json=kwargs["json"]
+                "POST", "http://simulation.invalid/deepseek_vision", json=kwargs["json"]
             )
         ).json()
         return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.setenv("STUDIO_OFFLINE", "0")
-    monkeypatch.setenv("OPENAI_MODEL", "fixture")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/" + job)
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
     batch.run(job)
     assert batch.status(job)["state"] == "budget_stop" and not seen
     batch.run(job, max_paid_calls=1)
     assert batch.status(job)["state"] == "completed"
     s = db.records(job)[0]
-    assert ann.refresh(s, "openai", False, job, 1)["cached"]
+    assert ann.refresh(s, "deepseek_vision", False, job, 1, confirm_upload=True)[
+        "cached"
+    ]
     with db.connect() as con:
         con.execute("update batch_job_items set stage=3 where job=?", (job,))
     batch.run(job)
@@ -453,7 +453,13 @@ def test_pause_for_model_switch_and_offline_guard(rgb, tmp_path, monkeypatch):
         batch.create_job(recipe)
     with pytest.raises(ValueError, match="离线"):
         model.request_json(
-            "openai", "https://example.invalid", {"job": job}, {}, False, job, 1
+            "deepseek_vision",
+            "https://example.invalid",
+            {"job": job},
+            {},
+            False,
+            job,
+            1,
         )
 
 

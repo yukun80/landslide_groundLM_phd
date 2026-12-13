@@ -101,7 +101,6 @@ export type Settings = {
   adapter_roots: Record<string, string>;
   offline: boolean;
   test_profile: boolean;
-  deepseek: string[];
   roots: Record<string, string>;
   sam: boolean;
   providers: Record<string, boolean>;

@@ -660,8 +660,7 @@ aside {
 .sidehead {
   padding: 16px 19px;
 }
-.sidehead button,
-.subtle {
+.sidehead button {
   font-size: 12px;
   color: var(--primary);
   padding: 6px 9px;

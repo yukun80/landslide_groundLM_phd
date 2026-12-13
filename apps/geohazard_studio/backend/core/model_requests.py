@@ -6,6 +6,7 @@ import json
 import os
 import time
 from datetime import UTC, datetime
+from typing import get_args
 from urllib.parse import urlparse
 
 import httpx
@@ -15,7 +16,7 @@ from PIL import Image
 from backend import db
 from backend.core import local_runtime
 from backend.core.raster_engine import optical, png
-from backend.schemas import SampleRecord
+from backend.schemas import SampleRecord, VisionProvider
 from backend.settings import WORK, digest, offline, profile, write_json
 
 
@@ -70,15 +71,11 @@ def simulate(request: httpx.Request) -> httpx.Response:
             "score": 0.8,
         }
     else:
-        if kind == "gemini":
-            prompt = body["contents"][0]["parts"][0]["text"]
-        elif kind == "xiaomi":
+        if kind == "xiaomi":
             prompt = body["prompt"]
         else:
             content = body["messages"][0]["content"]
             prompt = content if isinstance(content, str) else content[0]["text"]
-        if kind == "deepseek" and ("image" in json.dumps(body) or "base64" in prompt):
-            raise ValueError("文字服务收到图像字段")
         if prompt.startswith("转录这张表格"):
             answer = {
                 "markdown_table": "| 地物 | 特征 |\n| --- | --- |\n| 坡脚 | 碎屑 |"
@@ -96,12 +93,6 @@ def simulate(request: httpx.Request) -> httpx.Response:
                 "建议": "复查植被破坏情况",
                 "分歧": "",
             }
-        elif prompt.startswith("仅观察"):
-            facts = json.loads(prompt.split("\n输入资料：")[-1])
-            answer = {
-                "observations": ["离线模拟观察，须目视核对"],
-                "instance_ids": facts["ids"],
-            }
         else:
             facts = json.loads(prompt.split("\n输入资料：")[-1])
             answer = {
@@ -113,13 +104,9 @@ def simulate(request: httpx.Request) -> httpx.Response:
             }
         text = json.dumps(answer, ensure_ascii=False)
         data = (
-            {"choices": [{"message": {"content": text}}]}
-            if kind not in ("xiaomi", "gemini")
-            else (
-                {"answers": answer}
-                if kind == "xiaomi"
-                else {"candidates": [{"content": {"parts": [{"text": text}]}}]}
-            )
+            {"answers": answer}
+            if kind == "xiaomi"
+            else {"choices": [{"message": {"content": text}}]}
         )
     return httpx.Response(200, json=data)
 
@@ -142,7 +129,9 @@ def request_json(
     maximum: int = 0,
     context: str = "",
 ) -> tuple[dict, str, bool]:
-    paid = kind in ("deepseek_vision", "deepseek", "gemini", "openai")
+    if kind != "segment" and kind not in get_args(VisionProvider):
+        raise ValueError("该模型接口已停用或不支持")
+    paid = kind == "deepseek_vision"
     if simulated:
         if not profile:
             raise ValueError("请在独立测试工作区使用模拟接口")

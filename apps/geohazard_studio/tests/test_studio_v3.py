@@ -200,7 +200,7 @@ def test_multiclass_targets_independent(tmp_path):
     job = batch.create_job(
         batch.Recipe(
             datasets=[batch.Dataset(source="generic_dir", directory=directory)],
-            provider="qwen_deepseek",
+            provider="qwen",
             simulate=True,
         )
     )
@@ -265,10 +265,10 @@ def test_custom_and_unknown_class(tmp_path):
     "kind,provider,phase",
     [
         ("debris_flow", "qwen", "local_visual_obs"),
-        ("talus_slope", "xiaomi_deepseek", "deepseek_synthesis"),
-        ("talus_slope", "openai", "cloud_vlm_direct"),
-        ("debris_flow", "qwen_deepseek", "local_visual_obs"),
-        ("debris_flow", "gemini", "t5_report"),
+        ("talus_slope", "xiaomi", "local_visual_obs"),
+        ("talus_slope", "deepseek_vision", "cloud_vlm_direct"),
+        ("debris_flow", "xiaomi", "local_visual_obs"),
+        ("debris_flow", "deepseek_vision", "t5_report"),
         ("rockfall", "xiaomi", "t1_t4_qa"),
     ],
 )
@@ -276,13 +276,13 @@ def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase
     tile(tmp_path)
     s = db.get(register(tmp_path, hazard_type=kind)[0])
     seen = []
-    text_requests = []
+    vision_requests = []
     simulate = models.simulate
 
     def inspect(request):
         seen.append(json.loads(request.content))
-        if request.url.path == "/deepseek":
-            text_requests.append(seen[-1])
+        if request.url.path == "/deepseek_vision":
+            vision_requests.append(seen[-1])
         return simulate(request)
 
     monkeypatch.setattr(models, "simulate", inspect)
@@ -306,7 +306,7 @@ def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase
     content = json.dumps(seen, ensure_ascii=False)
     assert "验收区别" in content and prompts.GUARD in content and "严格 JSON" in content
     if "deepseek" in provider:
-        assert text_requests and "base64" not in json.dumps(text_requests)
+        assert vision_requests and "image_url" in json.dumps(vision_requests)
     assert s.prompt_hash != old_hash and s.prompt_template_version == 2
     assert db.page(1, 10, old_template=True)["total"] == 0
     assert all(k in s.review.answers["T4"] for k in ("DEM", "InSAR"))

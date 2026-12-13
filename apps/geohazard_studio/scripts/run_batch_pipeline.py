@@ -56,7 +56,7 @@ def main() -> None:
         job = batch.create_job(recipe)
         print(job, flush=True)
     if args.action == "pause":
-        batch.change_state(job, "paused")
+        batch.pause(job)
     elif args.action != "status":
         retry = None
         if args.action == "retry":

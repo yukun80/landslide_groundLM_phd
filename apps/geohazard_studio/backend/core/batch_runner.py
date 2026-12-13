@@ -33,7 +33,7 @@ from backend.core.model_requests import BudgetStop, segment
 from backend.core.quality_triage import BLOCKED, Thresholds, pending_mask
 from backend.core.raster_engine import mask, observed
 from backend.core.sam2_service import sam
-from backend.schemas import Edit, ImportRequest, Prompt, SampleRecord
+from backend.schemas import DraftProvider, Edit, ImportRequest, Prompt, SampleRecord
 from backend.settings import WORK, profile, root, within, write_json
 
 
@@ -62,18 +62,7 @@ class Dataset(BaseModel):
     threshold: float = Field(default=0.6, ge=0, le=1)
     max_fragments: int = Field(default=100, ge=1)
     consistency: bool = False
-    provider: (
-        Literal[
-            "qwen",
-            "xiaomi",
-            "qwen_deepseek",
-            "xiaomi_deepseek",
-            "gemini",
-            "openai",
-            "local",
-        ]
-        | None
-    ) = None
+    provider: Literal["qwen", "xiaomi", "local"] | None = None
 
     @model_validator(mode="after")
     def validate_split(self):
@@ -110,6 +99,21 @@ class Dataset(BaseModel):
         return path
 
 
+def retired_provider(recipe):
+    retired = {"qwen_deepseek", "xiaomi_deepseek", "gemini", "openai", "deepseek"}
+    sources = recipe.get("source_options")
+    datasets = recipe.get("datasets")
+    groups = [recipe, recipe.get("options")]
+    if isinstance(sources, dict):
+        groups.extend(sources.values())
+    if isinstance(datasets, list):
+        groups.extend(datasets)
+    return any(
+        isinstance(item, dict) and str(item.get("provider")) in retired
+        for item in groups
+    )
+
+
 class Recipe(BaseModel):
     model_config = ConfigDict(extra="forbid")
     datasets: list[Dataset] = Field(default_factory=list, max_length=500)
@@ -121,6 +125,15 @@ class Recipe(BaseModel):
     confirm_upload: bool = False
     options: dict = {}
     source_options: dict[str, dict] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def available_models(cls, data):
+        if isinstance(data, dict) and retired_provider(data):
+            raise ValueError(
+                "配方包含已停用模型，请重新选择模型后新建任务。原任务与结果已保留。"
+            )
+        return data
 
     @model_validator(mode="after")
     def scope(self, info: ValidationInfo):
@@ -155,8 +168,6 @@ class Recipe(BaseModel):
                 raise ValueError(
                     "批量研判仅处理已有工作集或活跃样本，请移除目录和分割选项"
                 )
-            if self.provider not in assessment.PROVIDERS:
-                raise ValueError("请选择本地研判或 DeepSeek 看图")
             if (
                 self.provider == "deepseek_vision"
                 and not self.simulate
@@ -184,17 +195,7 @@ class Recipe(BaseModel):
 
     max_samples: int = Field(default=24, ge=1, le=1000000)
     max_paid_calls: int = Field(default=0, ge=0, le=1000000)
-    provider: Literal[
-        "qwen",
-        "xiaomi",
-        "qwen_deepseek",
-        "xiaomi_deepseek",
-        "gemini",
-        "openai",
-        "local",
-        "dual_local",
-        "deepseek_vision",
-    ] = "local"
+    provider: DraftProvider = "local"
     simulate: bool = False
     pause_before_text: bool = False
     refine_sam2: bool = True
@@ -605,6 +606,7 @@ def status(job: str) -> dict:
             raise ValueError("批次不存在")
         info = dict(row)
         info["recipe"] = json.loads(info["recipe"])
+        info["retired_provider"] = retired_provider(info["recipe"])
         cid = info["recipe"].get("cohort_id")
         info["cohort_unavailable"] = bool(
             cid
@@ -662,6 +664,16 @@ def status(job: str) -> dict:
             )
         ]
         return info
+
+
+def pause(job: str) -> None:
+    """旧页面发来的暂停指令不能把已完成的发布来源改为暂停。"""
+    with db.connect() as con:
+        if not con.execute(
+            "update batch_jobs set state='paused',note='' where id=? and state='running'",
+            (job,),
+        ).rowcount:
+            raise ValueError("仅能暂停正在运行的任务，请刷新进度")
 
 
 def change_state(job: str, state: str, note: str = "") -> None:
@@ -827,6 +839,8 @@ def run(
         if isinstance(job, Recipe):
             job = create_job(job)
         info = status(job)
+        # 在修改失败记录、预算或运行状态之前验证旧任务。
+        recipe = Recipe.model_validate(info["recipe"])
         if (
             max_paid_calls is not None
             and not info["spent"] <= max_paid_calls <= 1000000
@@ -837,6 +851,7 @@ def run(
             if cid := info["recipe"].get("cohort_id"):
                 db.active_cohort(con, cid)
             if max_paid_calls is not None:
+                recipe.max_paid_calls = max_paid_calls
                 info["recipe"]["max_paid_calls"] = max_paid_calls
                 con.execute(
                     "update batch_jobs set recipe=? where id=?",
@@ -860,7 +875,7 @@ def run(
             # 保持一个空闲连接，避免每次提交后关闭 WAL 并重复写回整个文件。
             with db.connect() as anchor, local_runtime.session():
                 anchor.execute("select 1 from batch_jobs limit 1").fetchall()
-                process(job, Recipe.model_validate(info["recipe"]))
+                process(job, recipe)
         except Exception as exc:
             change_state(job, "interrupted", str(exc)[:400])
             raise

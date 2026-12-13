@@ -1,28 +1,43 @@
+"""在独立测试工作区登记、检查并导出固定示例。"""
+
 from fastapi.testclient import TestClient
 
+from backend import db
+from backend.core.benchmark_exporter import export_package
+from backend.core.quality_triage import eligible
 from backend.main import app
+from backend.settings import WORK, profile, write_json
 
-with TestClient(app) as c:
-    r = c.post("/api/datasets/import", json={})
-    print(r.text)
-    assert r.status_code == 200
-    ids = r.json()["ids"]
-    assert len(ids) == 12
-    for s in c.get("/api/samples").json()["items"]:
-        if s["id"] not in ids:
-            continue
-        path = "/api/samples/" + s["id"]
-        for action in ["/gis", "/som", "/draft"]:
-            r = c.post(path + action) if action == "/draft" else c.get(path + action)
-            print(
-                s["key"],
-                action,
-                r.status_code,
-                len(r.content),
-                r.text[:300] if r.status_code != 200 else "",
-            )
-            assert r.status_code == 200
-    print(c.get("/api/knowledge").json()["audit"])
-    r = c.post("/api/export")
-    print(r.status_code, r.text[:500])
-    assert r.status_code == 200
+
+def check():
+    if not profile:
+        raise ValueError("请先设置独立的 STUDIO_TEST_PROFILE，禁止向正式库导入示例")
+    with TestClient(app) as client:
+        result = (
+            client.post("/api/datasets/import", json={"source": "demo"})
+            .raise_for_status()
+            .json()
+        )
+        ids = result["ids"]
+        if len(set(ids)) != 12 or len(ids) != 12:
+            raise ValueError("首轮示例应为 12 张不同原图，请检查三个来源目录")
+        ready = []
+        for sid in ids:
+            s = db.get(sid)
+            if not eligible(s) or s.review.status == "Rejected":
+                print(s.key, "待人工检查，跳过")
+                continue
+            path = f"/api/samples/{sid}"
+            for action in ("/gis", "/som"):
+                client.get(path + action).raise_for_status()
+            if not s.review.answers:
+                client.post(path + "/draft?provider=local").raise_for_status()
+            ready.append(db.get(sid))
+        package = export_package(ready, "preview")
+        print("测试预览包", WORK / "exports" / (package["id"] + ".zip"))
+        write_json(WORK / "logs/demo-samples.json", result)
+        print(f"测试工作区 {profile} · 示例 {len(ids)} · 预览 {len(ready)}")
+
+
+if __name__ == "__main__":
+    check()

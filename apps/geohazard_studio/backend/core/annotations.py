@@ -112,7 +112,12 @@ def refresh(
     job: str = "",
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
+    *,
+    confirm_upload: bool = False,
 ) -> dict:
+    llm.require_provider(provider)
+    if provider == "deepseek_vision" and not simulated and not confirm_upload:
+        raise ValueError("请先确认发送图片和提示词")
     action = check_access(s)
     f = observe(s)
     key = basis(s, f, rule_ids)

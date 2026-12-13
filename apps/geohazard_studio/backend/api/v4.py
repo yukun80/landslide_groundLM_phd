@@ -16,6 +16,7 @@ from backend.core import knowledge_pack, local_runtime, rag_workshop
 from backend.core.adapters import generic
 from backend.core.benchmark_exporter import ScopedExport, scoped
 from backend.core.llm_providers import call_model
+from backend.schemas import VisionProvider
 from backend.settings import offline
 
 router = APIRouter(prefix="/api")
@@ -45,7 +46,7 @@ def parse_table(body: TableInput):
 
 class Screenshot(BaseModel):
     path: str
-    provider: Literal["qwen", "xiaomi", "openai", "gemini", "deepseek_vision"]
+    provider: VisionProvider
     confirm_upload: bool = False
     simulate: bool = False
 

@@ -11,29 +11,41 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from backend.settings import WORK, write_json
+from backend.settings import WORK, profile, write_json
 
 
 def check() -> None:
-    port = int(os.environ.get("STUDIO_PORT", "8765"))
+    if not profile or not os.environ.get("STUDIO_PORT"):
+        raise ValueError("请指定独立测试区 STUDIO_TEST_PROFILE 和该区的 STUDIO_PORT")
+    port = int(os.environ["STUDIO_PORT"])
     live = []
-    expected = json.loads(
-        next(
-            line
-            for line in (WORK / "logs/final-demo.log").read_text().splitlines()
-            if line.startswith('{"added"')
-        )
-    )["ids"]
-    assert len(expected) == 12
+    manifest = WORK / "logs/demo-samples.json"
+    if not manifest.is_file():
+        raise ValueError("请先在同一测试区运行 scripts.check_demo")
+    expected = json.loads(manifest.read_text())["ids"]
+    if len(expected) != 12 or len(set(expected)) != 12:
+        raise ValueError("测试样本清单不完整")
     with httpx.Client(
         base_url=f"http://127.0.0.1:{port}", timeout=90, trust_env=False
     ) as client:
         assert client.get("/").status_code == client.get("/docs").status_code == 200
-        before = client.get("/api/samples").raise_for_status().json()
-        for sample in before["items"]:
+        config = client.get("/api/settings").raise_for_status().json()
+        if not config.get("test_profile") or config.get("test_profile_id") != profile:
+            raise ValueError("服务与所选测试区不一致，未调用分割服务")
+
+        def details():
+            return [
+                client.get(f"/api/samples/{sid}").raise_for_status().json()
+                for sid in expected
+            ]
+
+        before = details()
+        if any(
+            s["triage_status"] in ("excluded_invalid", "quarantined") for s in before
+        ):
+            raise ValueError("示例有待分流或排除项，未调用模型")
+        for sample in before:
             sid = sample["id"]
-            if sid not in expected:
-                continue
             width, height = sample["width"], sample["height"]
             prepared = (
                 client.post("/api/sam2/encode", json={"id": sid})
@@ -67,7 +79,7 @@ def check() -> None:
             }
             print(record, flush=True)
             live.append(record)
-        assert len(live) == 12 and client.get("/api/samples").json() == before
+        assert len(live) == 12 and details() == before
         report = {
             "count": len(live),
             "memory_hits": sum(i["cache"] == "memory" for i in live),

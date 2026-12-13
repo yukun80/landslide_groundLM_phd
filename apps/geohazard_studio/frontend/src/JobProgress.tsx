@@ -5,6 +5,7 @@ export type Job = {
   state: string;
   done: number;
   cohort_unavailable?: boolean;
+  retired_provider?: boolean;
   total: number;
   spent: number;
   note: string;
@@ -49,7 +50,8 @@ export function JobProgress({
   send: (action: string) => void;
   viewJob: (id: string) => void;
 }) {
-  const blocked = !!job.recipe.cohort_id && !compatible;
+  const outdated = !!job.recipe.cohort_id && !compatible;
+  const blocked = outdated || !!job.retired_provider;
   return (
     <>
       <div className="row">
@@ -110,7 +112,7 @@ export function JobProgress({
           </div>
           {job.outcomes && (
             <div className="preview">
-              {job.recipe.assessment_only && (
+              {(job.recipe.assessment_only || !!job.outcomes.suggested) && (
                 <>
                   <b>批量研判</b> · 分歧 {job.outcomes.disputed || 0} · 对照建议{" "}
                   {job.outcomes.suggested || 0} · 资料已变化{" "}
@@ -130,10 +132,21 @@ export function JobProgress({
       {job.cohort_unavailable && (
         <p className="note">
           上方任务关联的旧工作集已移除，历史进度已保留。
-          {job.state !== "completed" && "请先恢复工作集再继续。"}
+          {job.state !== "completed" &&
+            !job.retired_provider &&
+            "请先恢复工作集再继续。"}
         </p>
       )}
-      {blocked && job.state !== "completed" && (
+      {job.retired_provider && (
+        <details>
+          <summary>查看历史配方 · 含已停用的模型</summary>
+          <p>历史结果已保留。如需再次处理，请改选当前支持的模型后新建任务。</p>
+          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+            {JSON.stringify(job.recipe, null, 2)}
+          </pre>
+        </details>
+      )}
+      {outdated && job.state !== "completed" && (
         <p className="note">{cohortUpdate}</p>
       )}
       {job.state === "budget_stop" && !job.cohort_unavailable && !blocked && (
@@ -199,7 +212,12 @@ export function JobProgress({
             序号 {f.seq} · {f.error}
           </span>
           <button
-            disabled={busy || job.cohort_unavailable || job.state === "running"}
+            disabled={
+              busy ||
+              blocked ||
+              job.cohort_unavailable ||
+              job.state === "running"
+            }
             onClick={() => send("retry?seq=" + f.seq)}
           >
             重试此项

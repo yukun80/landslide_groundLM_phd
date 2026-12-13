@@ -12,7 +12,7 @@ from rasterio.warp import transform_geom
 from backend.core.quality_triage import unreadable
 from backend.core.raster_engine import describe, mask, mask_path, observed, png
 from backend.schemas import ImportRequest, Review, SampleRecord
-from backend.settings import digest, root, within, write_bytes
+from backend.settings import digest, profile, root, within, write_bytes
 
 SCENES = {
     "Enshi_China": (3200, 1920),
@@ -191,6 +191,8 @@ def ingest(request: ImportRequest, base: Path | None = None) -> list[SampleRecor
     source = request.source
     section = slice(request.offset, request.offset + request.count)
     if source == "demo":
+        if not profile:
+            raise ValueError("示例仅可导入独立测试工作区")
         return (
             from_list("GDCLD", "train", [0, 1, 2])
             + from_list("GDCLD", "test", [0])

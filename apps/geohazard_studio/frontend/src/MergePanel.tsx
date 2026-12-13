@@ -1,8 +1,9 @@
 import { useState, useEffect } from "react";
+import { JobExport } from "./JobExport";
 import { ScopeExport } from "./Cohorts";
 import { api } from "./api";
 import type { ToolProps } from "./StudioTools";
-export function MergePanel({ notify, go, config }: ToolProps) {
+export function MergePanel({ notify, config }: ToolProps) {
   const [jobs, setJobs] = useState<any[]>([]),
     [job, pick] = useState(""),
     [result, show] = useState<any>(),
@@ -40,14 +41,10 @@ export function MergePanel({ notify, go, config }: ToolProps) {
     <>
       <ScopeExport config={config} notify={notify} />
       <div className="toolLayout">
-        <section>
-          <h3>已有版本</h3>
-          <p>合并会生成独立目录，保留基座与原始文件。新清单仍引用本机图像。</p>
-          <button onClick={() => go(3)}>导出当前工作区</button>
-          <p>
-            仅完整的工作台记录进入任务子集。原开发集保留用途，跨划分冲突直接隔离。
-          </p>
-        </section>
+        <JobExport
+          jobs={jobs.filter((j) => j.state === "completed")}
+          notify={notify}
+        />
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -58,6 +55,9 @@ export function MergePanel({ notify, go, config }: ToolProps) {
           }}
         >
           <section>
+            <p>
+              合并结果写入新目录，保留原版本。新清单仍引用本机图像，跨划分冲突单独隔离。
+            </p>
             <h3>合并到已有本地 Benchmark</h3>
             <label>
               基座目录或文件

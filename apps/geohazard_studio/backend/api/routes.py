@@ -30,6 +30,7 @@ from backend.core.raster_engine import render
 from backend.core.sam2_service import sam
 from backend.core.som_renderer import panel
 from backend.schemas import (
+    DraftProvider,
     Edit,
     ImportRequest,
     Prompt,
@@ -64,7 +65,14 @@ def settings() -> dict:
     return {
         "cohort_api_version": 2,
         "offline": offline(),
-        "adapters": ImportRequest.model_json_schema()["properties"]["source"]["enum"],
+        "adapters": [
+            name
+            for name in ImportRequest.model_json_schema()["properties"]["source"][
+                "enum"
+            ]
+            if name != "demo" or profile
+        ],
+        "test_profile_id": profile,
         "adapter_roots": {
             "GDCLD": "GDCLD_ROOT",
             "mm-dataset": "MULTI_ROOT",
@@ -82,10 +90,6 @@ def settings() -> dict:
         "interactive_limit": int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
         "providers": {
             "local": True,
-            "gemini": bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL"))
-            and not offline(),
-            "openai": bool(os.getenv("OPENAI_BASE_URL") and os.getenv("OPENAI_MODEL"))
-            and not offline(),
             "xiaomi": local_runtime.available("XIAOMI"),
             "qwen": local_runtime.available("QWEN"),
             "dual_local": all(
@@ -94,14 +98,6 @@ def settings() -> dict:
             "deepseek_vision": bool(os.getenv("DEEPSEEK_API_KEY"))
             and not offline()
             and deepseek_model()[0] == "deepseek-flash",
-            "qwen_deepseek": bool(
-                os.getenv("QWEN_BASE_URL") and os.getenv("DEEPSEEK_API_KEY")
-            )
-            and not offline(),
-            "xiaomi_deepseek": bool(
-                os.getenv("XIAOMI_LENS_URL") and os.getenv("DEEPSEEK_API_KEY")
-            )
-            and not offline(),
         },
     }
 
@@ -289,17 +285,7 @@ def default_vectors(sid: str) -> dict:
 @router.post("/samples/{sid}/refresh")
 def generate(
     sid: str,
-    provider: Literal[
-        "local",
-        "dual_local",
-        "deepseek_vision",
-        "qwen",
-        "xiaomi",
-        "qwen_deepseek",
-        "xiaomi_deepseek",
-        "gemini",
-        "openai",
-    ] = "local",
+    provider: DraftProvider = "local",
     simulate: bool = False,
     confirm_upload: bool = False,
     revision: int | None = None,
@@ -310,9 +296,7 @@ def generate(
         version is not None and version != s.version
     ):
         raise ValueError("标注已更新")
-    if provider == "deepseek_vision" and not simulate and not confirm_upload:
-        raise ValueError("请先确认发送图片和提示词")
-    return annotations.refresh(s, provider, simulate)
+    return annotations.refresh(s, provider, simulate, confirm_upload=confirm_upload)
 
 
 @router.post("/samples/{sid}/recheck")
@@ -388,7 +372,7 @@ def update_job(
     max_paid_calls: int | None = None,
 ) -> dict:
     if action == "pause":
-        batch.change_state(job, "paused")
+        batch.pause(job)
     else:
         retry = None
         if action == "retry":
