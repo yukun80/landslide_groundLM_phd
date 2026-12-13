@@ -78,13 +78,18 @@ def simulate(request: httpx.Request) -> httpx.Response:
             prompt = content if isinstance(content, str) else content[0]["text"]
         if kind == "deepseek" and ("image" in json.dumps(body) or "base64" in prompt):
             raise ValueError("文字服务收到图像字段")
-        facts = json.loads(prompt.split("\n输入资料：")[-1])
-        if prompt.startswith("仅观察"):
+        if prompt.startswith("转录这张表格"):
+            answer = {
+                "markdown_table": "| 地物 | 特征 |\n| --- | --- |\n| 坡脚 | 碎屑 |"
+            }
+        elif prompt.startswith("仅观察"):
+            facts = json.loads(prompt.split("\n输入资料：")[-1])
             answer = {
                 "observations": ["离线模拟观察，须目视核对"],
                 "instance_ids": facts["ids"],
             }
         else:
+            facts = json.loads(prompt.split("\n输入资料：")[-1])
             answer = {
                 "T1": "离线模拟，存在性待核验。",
                 "T2": f"{facts.get('hazard_name', '滑坡')}编号 {facts['ids']}，共 {facts['mask_pixels']} 个有效像素。",

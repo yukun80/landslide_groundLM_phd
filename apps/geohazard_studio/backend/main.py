@@ -9,6 +9,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend import db
 from backend.api.routes import router
 from backend.api.v3 import router as v3
+from backend.api.v4 import router as v4
 from backend.settings import HOME
 
 
@@ -18,7 +19,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="GeoHazard Studio", version="3.0", lifespan=lifespan)
+app = FastAPI(title="GeoHazard Studio", version="4.0", lifespan=lifespan)
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )
@@ -52,6 +53,7 @@ for error in (
     app.add_exception_handler(error, invalid)
 app.include_router(router)
 app.include_router(v3)
+app.include_router(v4)
 dist = HOME / "frontend/dist"
 if dist.is_dir():
     app.mount("/", StaticFiles(directory=dist, html=True), name="web")

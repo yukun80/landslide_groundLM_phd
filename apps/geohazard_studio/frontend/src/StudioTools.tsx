@@ -1,4 +1,11 @@
-import { FolderPlus, ShieldAlert, BookOpenText, Combine } from "lucide-react";
+import { Cohorts } from "./Cohorts";
+import {
+  Layers,
+  FolderPlus,
+  ShieldAlert,
+  BookOpenText,
+  Combine,
+} from "lucide-react";
 import type { Notify, Sample, Settings } from "./api";
 import { Sources } from "./Sources";
 import { Quarantine } from "./Quarantine";
@@ -6,8 +13,14 @@ import { MergePanel } from "./MergePanel";
 import { TemplateStudio } from "./TemplateStudio";
 import "./styles/tools.css";
 
-const tools = ["数据源管理", "隔离审核区", "灾种与提示词", "导出与合并"];
-const icons = [FolderPlus, ShieldAlert, BookOpenText, Combine];
+const tools = [
+  "数据源管理",
+  "隔离审核区",
+  "灾种与提示词",
+  "导出与合并",
+  "工作集管理",
+];
+const icons = [FolderPlus, ShieldAlert, BookOpenText, Combine, Layers];
 export function ToolNav({
   page,
   go,
@@ -37,6 +50,7 @@ export type ToolProps = {
   config: Settings;
   notify: Notify;
   reload: () => void;
+  reviewCohort: (id: string) => void;
   go: (p: number, s?: Sample) => void;
 };
 export function StudioTools({ page, ...props }: ToolProps & { page: number }) {
@@ -52,6 +66,8 @@ export function StudioTools({ page, ...props }: ToolProps & { page: number }) {
         <Quarantine {...props} />
       ) : page === 6 ? (
         <TemplateStudio {...props} />
+      ) : page === 8 ? (
+        <Cohorts {...props} />
       ) : (
         <MergePanel {...props} />
       )}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Layers, Plus, Trash2, X, Play, Pause, RotateCcw } from "lucide-react";
 import { api, providers, Settings, Notify } from "./api";
+import { CohortOptions } from "./Cohorts";
 const states: Record<string, string> = {
   queued: "等待中",
   running: "运行中",
@@ -54,11 +55,27 @@ export function BatchJobDrawer({
     [busy, wait] = useState(false);
   const [text, load] = useState(""),
     [custom, toggle] = useState(false);
+  const [scope, setScope] = useState("datasets"),
+    [cid, chooseCohort] = useState(""),
+    [only, quality] = useState(false);
+  const directories = scope === "datasets",
+    check = scope === "check";
   const formatted = JSON.stringify(
     {
-      datasets: list,
+      datasets: directories ? list : [],
+      scope_mode: check ? "datasets" : scope,
+      catalog_only: check || (directories && only),
+      cohort_id: scope === "cohort" ? cid : "",
+      options:
+        directories || check
+          ? {}
+          : {
+              enable_osm: list[0].enable_osm,
+              mask_policy: list[0].mask_policy,
+              auto_replace_low_quality: list[0].auto_replace_low_quality,
+            },
       provider: mode,
-      max_samples: limit,
+      max_samples: directories ? limit : undefined,
       max_paid_calls: budget,
       pause_before_text: pauseBeforeText,
       simulate,
@@ -169,6 +186,16 @@ export function BatchJobDrawer({
                       ),
                     )}
                   </div>
+                  {job.outcomes && (
+                    <div className="preview">
+                      已复用 {job.skipped_already_completed} 张 · 新处理{" "}
+                      {job.processed} 张 · 仅质检 {job.outcomes.cataloged || 0}{" "}
+                      张 · 待处理 {job.outcomes.pending_review || 0} 张 · 已拦截{" "}
+                      {(job.outcomes.blocked || 0) +
+                        (job.outcomes.conflict || 0)}{" "}
+                      张
+                    </div>
+                  )}
                   {job.note && <p className="danger">{job.note}</p>}
                   {job.state === "budget_stop" && (
                     <button
@@ -263,155 +290,216 @@ export function BatchJobDrawer({
             </>
           ) : (
             <>
-              {list.map((d, i) => (
-                <section key={i}>
-                  <div className="row">
-                    <strong>数据源 {i + 1}</strong>
-                    <select
-                      aria-label="适配器"
-                      value={d.source_id || d.source}
-                      onChange={(e) => {
-                        const source = config.sources.find(
-                          (v) => v.id === e.target.value,
-                        );
-                        update(i, {
-                          source: source ? "generic_dir" : e.target.value,
-                          source_id: source?.id || "",
-                          split:
-                            source?.split ||
-                            (e.target.value === "GVLM" ? "test" : "train"),
-                          root: source?.root || "",
-                          hazard_type: "",
-                          index: "",
-                        });
-                      }}
-                    >
-                      {config.sources.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
-                      {adapters.map((k) => (
-                        <option key={k}>{k}</option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="划分"
-                      value={d.split}
-                      disabled={!!d.source_id || d.source === "GVLM"}
-                      onChange={(e) => update(i, { split: e.target.value })}
-                    >
-                      <option>train</option>
-                      <option>val</option>
-                      <option>test</option>
-                    </select>
-                    <button
-                      title="移除目录"
-                      disabled={list.length === 1}
-                      onClick={() => set(list.filter((_, n) => n !== i))}
-                    >
-                      <Trash2 />
-                    </button>
-                  </div>
-                  <label>
-                    灾种
-                    <select
-                      value={d.hazard_type}
-                      onChange={(e) =>
-                        update(i, { hazard_type: e.target.value })
-                      }
-                    >
-                      <option value="">沿用数据源</option>
-                      {Object.values(config.hazards).map((h) => (
-                        <option key={h.code} value={h.code}>
-                          {h.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+              <label>
+                批处理范围
+                <select
+                  value={scope}
+                  onChange={(e) => {
+                    setScope(e.target.value);
+                    load("");
+                  }}
+                >
+                  <option value="datasets">扫描目录</option>
+                  <option value="check">补查旧样本</option>
+                  <option value="cohort">指定工作集</option>
+                  <option value="all_active">全量补标</option>
+                </select>
+              </label>
+              {directories && (
+                <label className="inline">
                   <input
-                    readOnly={!!d.source_id}
-                    aria-label={"数据目录 " + (i + 1)}
-                    value={d.root}
-                    onChange={(e) => update(i, { root: e.target.value })}
-                    placeholder={
-                      config.roots[
-                        config.adapter_roots[d.source] || "IMPORT_ROOT"
-                      ] || "输入本地数据目录"
-                    }
+                    type="checkbox"
+                    checked={only}
+                    onChange={(e) => quality(e.target.checked)}
                   />
-                  {!d.source_id && d.source !== "GVLM" && (
-                    <input
-                      aria-label="清单文件"
-                      value={d.index}
-                      placeholder="清单相对路径，内置数据源可留空"
-                      onChange={(e) => update(i, { index: e.target.value })}
-                    />
-                  )}
-                  <div className="row">
-                    <label>
-                      起始序号
-                      <input
-                        type="number"
-                        min={0}
-                        value={d.offset}
-                        onChange={(e) => update(i, { offset: +e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      样本数量
-                      <input
-                        type="number"
-                        min={1}
-                        value={d.count}
-                        onChange={(e) => update(i, { count: +e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      掩码策略
-                      <select
-                        value={d.mask_policy}
-                        onChange={(e) =>
-                          update(i, { mask_policy: e.target.value })
-                        }
-                      >
-                        <option value="candidate">生成候选</option>
-                        <option value="keep">保留现状</option>
-                        <option value="required">必须有原标注</option>
-                      </select>
-                    </label>
-                  </div>
-                  <div className="row">
-                    <label className="inline">
-                      <input
-                        type="checkbox"
-                        checked={d.enable_osm}
-                        onChange={(e) =>
-                          update(i, { enable_osm: e.target.checked })
-                        }
-                      />
-                      可选 OSM
-                    </label>
-                    <label className="inline">
-                      <input
-                        type="checkbox"
-                        disabled={d.mask_policy !== "candidate"}
-                        checked={d.auto_replace_low_quality}
-                        onChange={(e) =>
-                          update(i, {
-                            auto_replace_low_quality: e.target.checked,
-                          })
-                        }
-                      />
-                      自动替换低分标注
-                    </label>
-                  </div>
-                </section>
-              ))}
-              <button onClick={() => set([...list, initial])}>
-                <Plus />
-                添加目录
-              </button>
+                  只入库质检，不调用模型
+                </label>
+              )}
+              {scope === "cohort" && (
+                <label>
+                  批处理工作集
+                  <select
+                    value={cid}
+                    onChange={(e) => chooseCohort(e.target.value)}
+                  >
+                    <option value="">请选择工作集</option>
+                    <CohortOptions plans={config.cohorts} />
+                  </select>
+                </label>
+              )}
+              {!directories && !check && (
+                <p>从现有样本库续标。跳过已有有效成果，付费上限单独生效。</p>
+              )}
+              {!check &&
+                (directories ? list : [list[0]]).map((d, i) => (
+                  <section key={i}>
+                    {directories && (
+                      <>
+                        <div className="row">
+                          <strong>数据源 {i + 1}</strong>
+                          <select
+                            aria-label="适配器"
+                            value={d.source_id || d.source}
+                            onChange={(e) => {
+                              const source = config.sources.find(
+                                (v) => v.id === e.target.value,
+                              );
+                              update(i, {
+                                source: source ? "generic_dir" : e.target.value,
+                                source_id: source?.id || "",
+                                split:
+                                  source?.split ||
+                                  (e.target.value === "GVLM"
+                                    ? "test"
+                                    : "train"),
+                                root: source?.root || "",
+                                hazard_type: "",
+                                index: "",
+                              });
+                            }}
+                          >
+                            {config.sources.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name}
+                              </option>
+                            ))}
+                            {adapters.map((k) => (
+                              <option key={k}>{k}</option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label="划分"
+                            value={d.split}
+                            disabled={!!d.source_id || d.source === "GVLM"}
+                            onChange={(e) =>
+                              update(i, { split: e.target.value })
+                            }
+                          >
+                            <option>train</option>
+                            <option>val</option>
+                            <option>test</option>
+                          </select>
+                          <button
+                            title="移除目录"
+                            disabled={list.length === 1}
+                            onClick={() => set(list.filter((_, n) => n !== i))}
+                          >
+                            <Trash2 />
+                          </button>
+                        </div>
+                        <label>
+                          灾种
+                          <select
+                            value={d.hazard_type}
+                            onChange={(e) =>
+                              update(i, { hazard_type: e.target.value })
+                            }
+                          >
+                            <option value="">沿用数据源</option>
+                            {Object.values(config.hazards).map((h) => (
+                              <option key={h.code} value={h.code}>
+                                {h.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <input
+                          readOnly={!!d.source_id}
+                          aria-label={"数据目录 " + (i + 1)}
+                          value={d.root}
+                          onChange={(e) => update(i, { root: e.target.value })}
+                          placeholder={
+                            config.roots[
+                              config.adapter_roots[d.source] || "IMPORT_ROOT"
+                            ] || "输入本地数据目录"
+                          }
+                        />
+                        {!d.source_id && d.source !== "GVLM" && (
+                          <input
+                            aria-label="清单文件"
+                            value={d.index}
+                            placeholder="清单相对路径，内置数据源可留空"
+                            onChange={(e) =>
+                              update(i, { index: e.target.value })
+                            }
+                          />
+                        )}
+                      </>
+                    )}
+                    <div className="row">
+                      {directories && (
+                        <>
+                          <label>
+                            起始序号
+                            <input
+                              type="number"
+                              min={0}
+                              value={d.offset}
+                              onChange={(e) =>
+                                update(i, { offset: +e.target.value })
+                              }
+                            />
+                          </label>
+                          <label>
+                            样本数量
+                            <input
+                              type="number"
+                              min={1}
+                              value={d.count}
+                              onChange={(e) =>
+                                update(i, { count: +e.target.value })
+                              }
+                            />
+                          </label>
+                        </>
+                      )}
+                      <label>
+                        掩码策略
+                        <select
+                          value={d.mask_policy}
+                          onChange={(e) =>
+                            update(i, { mask_policy: e.target.value })
+                          }
+                        >
+                          <option value="candidate">生成候选</option>
+                          <option value="keep">保留现状</option>
+                          <option value="required">必须有原标注</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="row">
+                      <label className="inline">
+                        <input
+                          type="checkbox"
+                          checked={d.enable_osm}
+                          onChange={(e) =>
+                            update(i, { enable_osm: e.target.checked })
+                          }
+                        />
+                        可选 OSM
+                      </label>
+                      <label className="inline">
+                        <input
+                          type="checkbox"
+                          disabled={d.mask_policy !== "candidate"}
+                          checked={d.auto_replace_low_quality}
+                          onChange={(e) =>
+                            update(i, {
+                              auto_replace_low_quality: e.target.checked,
+                            })
+                          }
+                        />
+                        自动替换低分标注
+                      </label>
+                    </div>
+                  </section>
+                ))}
+              {directories && (
+                <button onClick={() => set([...list, initial])}>
+                  <Plus />
+                  添加目录
+                </button>
+              )}
               <label>
                 文字生成方式
                 <select value={mode} onChange={(e) => choose(e.target.value)}>
@@ -423,15 +511,17 @@ export function BatchJobDrawer({
                 </select>
               </label>
               <div className="row">
-                <label>
-                  总样本上限
-                  <input
-                    type="number"
-                    value={limit}
-                    min={1}
-                    onChange={(e) => cap(+e.target.value)}
-                  />
-                </label>
+                {directories && (
+                  <label>
+                    总样本上限
+                    <input
+                      type="number"
+                      value={limit}
+                      min={1}
+                      onChange={(e) => cap(+e.target.value)}
+                    />
+                  </label>
+                )}
                 <label>
                   付费调用上限
                   <input
@@ -465,7 +555,7 @@ export function BatchJobDrawer({
         </div>
         <button
           className="primary launch"
-          disabled={busy}
+          disabled={busy || (!custom && scope === "cohort" && !cid)}
           onClick={() => send("")}
         >
           <Play />

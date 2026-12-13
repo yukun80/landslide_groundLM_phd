@@ -10,9 +10,10 @@ from pyproj import Geod
 
 from backend import db
 from backend.core.instance_engine import activate
+from backend.core.knowledge_importer import normalized
 from backend.core.quality_triage import eligible
 from backend.schemas import Card, Derived, SampleRecord
-from backend.settings import WORK, write_json
+from backend.settings import WORK, digest, write_json
 
 LOCK = threading.RLock()
 FOLDER = WORK / "knowledge"
@@ -27,7 +28,10 @@ def reference(name: str) -> dict:
 def load(kind: str) -> list[dict]:
     items = stored(kind)
     if kind != "cases":
-        return items
+        return [
+            {"figure_examples": [], "structured_tables": [], "hazard_types": [], **r}
+            for r in items
+        ]
     visible = []
     for item in items:
         if item.get("sample_id"):
@@ -184,8 +188,14 @@ def check_card(kind: str, card: dict) -> None:
         ("DEM", r"坡度.{0,6}\d+|高差.{0,6}\d+"),
         ("InSAR", r"InSAR.{0,8}\d+"),
     ]:
-        if name not in card["required_modalities"] and re.search(
-            pattern, text, re.IGNORECASE
+        body = [text]
+        for table in card.get("structured_tables", []):
+            body.append(table["linearized_text"])
+        for figure in card.get("figure_examples", []):
+            if figure["modality"] != name:
+                body.extend([figure["caption"], figure["visual_cues"]])
+        if name not in card["required_modalities"] and any(
+            re.search(pattern, t, re.IGNORECASE) for t in body
         ):
             raise ValueError(f"正文依赖 {name}，请核对适用条件")
 
@@ -277,6 +287,12 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                     raise ValueError("该案例已入库")
             card[field] = identifier
             card["route_reviewed"] = True
+            if kind == "rules":
+                if old:
+                    for key in ("figure_examples", "structured_tables", "hazard_types"):
+                        if key in old:
+                            card.setdefault(key, old[key])
+                card = normalized(card)
             check_card(kind, card)
         items = [r for r in items if r[field] != identifier]
         if card is not None:
@@ -302,3 +318,67 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
             sample.derived.pop("rag_case_sync", None)
             db.save(sample, "rag_remove", {"case_id": identifier})
         return {"count": len(items)}
+
+
+def rule_digest(rule: dict) -> str:
+    # V3 规则引用记录不含 V4 的三个默认空数组。
+    return digest(
+        json.dumps(
+            {
+                k: v
+                for k, v in rule.items()
+                if v
+                or k not in ("figure_examples", "structured_tables", "hazard_types")
+            },
+            sort_keys=True,
+        )
+    )
+
+
+def import_drafts(cards: list[dict]) -> dict:
+    if not cards:
+        raise ValueError("请勾选需要的章节")
+    with LOCK:
+        previous = stored("rules")
+        ids = {r["rule_id"] for r in previous}
+        added = []
+        for item in cards:
+            card = normalized({**item, "route_reviewed": False})
+            card.pop("issues", None)
+            for part in card["figure_examples"] + card["structured_tables"]:
+                part["verified"] = False
+            check_card("rules", card)
+            if card["rule_id"] in ids:
+                raise ValueError("编号已存在，请更改编号或取消勾选重复章节")
+            ids.add(card["rule_id"])
+            added.append(card)
+        write_json(FOLDER / "rules.json", {"rules": previous + added})
+        return {"added": len(added), "ids": [row["rule_id"] for row in added]}
+
+
+def usable_rule(rule: dict, code: str, mods: list[str]) -> dict:
+    info = {
+        key: rule[key]
+        for key in ("rule_id", "rule_text", "source_pdf", "source_section_or_page")
+    }
+    for f in rule.get("figure_examples", []):
+        if (
+            f["verified"]
+            and f["hazard_type"] == code
+            and f["modality"] in [*mods, "schematic"]
+        ):
+            info.setdefault("examples", []).append(
+                {
+                    k: f[k]
+                    for k in ("caption", "visual_cues", "source_ref", "source_page")
+                }
+            )
+    for table in rule.get("structured_tables", []):
+        if table["verified"]:
+            info.setdefault("tables", []).append(
+                {
+                    k: table[k]
+                    for k in ("title", "markdown_table", "source_ref", "source_page")
+                }
+            )
+    return info

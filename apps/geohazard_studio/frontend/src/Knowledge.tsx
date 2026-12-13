@@ -8,8 +8,19 @@ import {
   ShieldCheck,
   AlertCircle,
 } from "lucide-react";
-import { api, Notify } from "./api";
-export function Knowledge({ notify }: { notify: Notify }) {
+import {
+  KnowledgeMedia,
+  KnowledgePublish,
+  DirectoryImport,
+} from "./KnowledgeMedia";
+import { api, Notify, Settings } from "./api";
+export function Knowledge({
+  notify,
+  config,
+}: {
+  notify: Notify;
+  config: Settings;
+}) {
   const [store, set] = useState<any>(),
     [kind, tab] = useState("rules"),
     [selected, pick] = useState<any>(),
@@ -67,6 +78,16 @@ export function Knowledge({ notify }: { notify: Notify }) {
       )
         throw Error("编号重复");
       const card = { ...selected };
+      if (rule) {
+        card.structured_tables = await Promise.all(
+          (selected.structured_tables || []).map(async (t: any) => ({
+            ...t,
+            ...(await api("/knowledge/tables/parse", "POST", {
+              text: t.markdown_table,
+            })),
+          })),
+        );
+      }
       delete card.new;
       await api(
         "/knowledge/" + kind + "/" + encodeURIComponent(k),
@@ -119,6 +140,17 @@ export function Knowledge({ notify }: { notify: Notify }) {
           ))}
         </div>
       </div>
+      {rule && (
+        <DirectoryImport
+          config={config}
+          notify={notify}
+          done={async (id) => {
+            const r = await load();
+            filter("");
+            pick(r.rules.find((v: any) => v.rule_id === id));
+          }}
+        />
+      )}
       <div className="knowledge">
         <section>
           <h3>
@@ -223,6 +255,15 @@ export function Knowledge({ notify }: { notify: Notify }) {
                   ),
                 )}
               </div>
+              {rule && (
+                <KnowledgeMedia
+                  key={selected.rule_id || "new"}
+                  card={selected}
+                  config={config}
+                  notify={notify}
+                  change={change}
+                />
+              )}
               <div className="row">
                 <button disabled={selected.new} onClick={() => save(true)}>
                   <Trash2 />
@@ -239,6 +280,7 @@ export function Knowledge({ notify }: { notify: Notify }) {
           )}
         </section>
         <div>
+          <KnowledgePublish notify={notify} />
           <section>
             <h3>
               <ShieldCheck />

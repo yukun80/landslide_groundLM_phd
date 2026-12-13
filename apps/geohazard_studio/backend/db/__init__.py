@@ -9,7 +9,7 @@ from backend.core import quality_triage as qc
 from backend.core.instance_engine import apply_edit, initial, snapshot, targets
 from backend.core.mask_quality import prioritize
 from backend.schemas import Edit, SampleRecord, SourceDeclaration
-from backend.settings import WORK
+from backend.settings import WORK, profile
 
 DB = WORK / "database/studio.sqlite"
 
@@ -19,6 +19,8 @@ def connect() -> Iterator[sqlite3.Connection]:
     con = sqlite3.connect(DB, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=15000")
+    if profile:
+        con.execute("PRAGMA synchronous=NORMAL")
     try:
         with con:
             yield con
@@ -29,7 +31,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 3:
+        if version > 4:
             raise ValueError("此工作区由更高版本创建")
         legacy = (
             not version
@@ -37,11 +39,11 @@ def init() -> None:
                 "select 1 from sqlite_master where name='samples'"
             ).fetchone()
         )
-        if legacy or version in (1, 2):
+        if legacy or version in (1, 2, 3):
             base = (
                 WORK
                 / "backups"
-                / datetime.now(UTC).strftime("before-v3-%Y%m%d-%H%M%S-%f")
+                / datetime.now(UTC).strftime("before-v4-%Y%m%d-%H%M%S-%f")
             )
             base.mkdir(parents=True)
             backup = sqlite3.connect(base / DB.name)
@@ -73,18 +75,36 @@ def init() -> None:
         CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT UNIQUE, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,job TEXT,manifest_hash TEXT);
         """)
-        if not version:
+        if version < 4:
             con.execute("BEGIN IMMEDIATE")
-            if not con.execute("PRAGMA user_version").fetchone()[0]:
-                for row in con.execute("SELECT record FROM samples"):
-                    s = SampleRecord.model_validate_json(row[0])
-                    original = initial(s)
-                    con.execute(
-                        "UPDATE samples SET record=? WHERE id=?",
-                        (s.model_dump_json(), s.id),
-                    )
-                    history_init(con, s, original)
-                    index(con, s)
+            con.execute("""CREATE TABLE IF NOT EXISTS cohort_plans(
+                id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,created TEXT,recipe TEXT,preview TEXT)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS cohort_members(
+                cohort_id TEXT,sid TEXT,ordinal INTEGER,source TEXT,split TEXT,
+                PRIMARY KEY(cohort_id,sid), UNIQUE(cohort_id,ordinal))""")
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS member_lookup ON cohort_members(sid,cohort_id)"
+            )
+            con.execute("""CREATE TABLE IF NOT EXISTS silver_lineage(
+                unit_id TEXT, test_only INTEGER, release_id TEXT, job TEXT, issued TEXT,
+                snapshot TEXT, checksum TEXT, PRIMARY KEY(unit_id,test_only))""")
+            if not any(
+                row[1] == "outcome"
+                for row in con.execute("pragma table_info(batch_job_items)")
+            ):
+                con.execute(
+                    "ALTER TABLE batch_job_items ADD COLUMN outcome TEXT DEFAULT ''"
+                )
+        if not version and not con.execute("PRAGMA user_version").fetchone()[0]:
+            for row in con.execute("SELECT record FROM samples"):
+                s = SampleRecord.model_validate_json(row[0])
+                original = initial(s)
+                con.execute(
+                    "UPDATE samples SET record=? WHERE id=?",
+                    (s.model_dump_json(), s.id),
+                )
+                history_init(con, s, original)
+                index(con, s)
         if version < 3:
             if not con.in_transaction:
                 con.execute("BEGIN IMMEDIATE")
@@ -97,7 +117,14 @@ def init() -> None:
                     (s.model_dump_json(), s.id),
                 )
                 index(con, s)
-            con.execute("PRAGMA user_version=3")
+        if version == 3:
+            for row in con.execute("select record from samples"):
+                index(con, SampleRecord.model_validate_json(row[0]))
+        if version < 4:
+            from backend.core.lineage import migrate_releases
+
+            migrate_releases(con)
+            con.execute("PRAGMA user_version=4")
 
 
 def history_init(con: sqlite3.Connection, s: SampleRecord, original: str) -> None:
@@ -105,6 +132,46 @@ def history_init(con: sqlite3.Connection, s: SampleRecord, original: str) -> Non
     if s.revision:
         con.execute("INSERT INTO revisions VALUES(?,?,?)", (s.id, 0, original))
     con.execute("INSERT INTO revisions VALUES(?,?,?)", (s.id, s.revision, snapshot(s)))
+
+
+def is_complete(s: SampleRecord, code: str, reviewed: bool = False) -> bool:
+    if code == s.hazard_type:
+        review = s.review
+        data = s.derived
+        ref = s.mask_revision_hash
+        revision = s.basis_revision
+        verified = s.reviewed_hash
+        warning = s.text_warning
+    else:
+        from backend.schemas import Derived, Review
+
+        state = s.hazard_states.get(code)
+        if not state:
+            return False
+        data = {k: Derived.model_validate(v) for k, v in state["derived"].items()}
+        review = Review.model_validate(state["review"])
+        ref = state["mask_revision_hash"]
+        revision = state.get("hazard_revision")
+        verified = state["reviewed_hash"]
+        warning = state.get("text_warning")
+    if (
+        warning
+        or not ref
+        or review.status == "Rejected"
+        or not all(review.answers.get(f"T{i}", "").strip() for i in range(1, 6))
+    ):
+        return False
+    if (reviewed or review.status in ("Approved", "Abstain")) and (
+        verified != ref or review.status not in ("Approved", "Abstain")
+    ):
+        return False
+    return all(
+        k in data
+        and not data[k].stale
+        and data[k].based_on_mask_hash == ref
+        and data[k].revision == revision
+        for k in ("atomic_facts", "som_preview", "annotations")
+    )
 
 
 def index(con: sqlite3.Connection, s: SampleRecord) -> None:
@@ -131,6 +198,8 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "hazard_types",
             "triage_status",
             "quality_checked",
+            "original_missing",
+            "phash",
             "quality_metrics",
             "quality_reason",
             "image_flags",
@@ -164,6 +233,12 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
     summary["stale"] = any(d.stale for d in s.derived.values()) or any(
         ref["stale"] for state in others for ref in state.get("derived", {}).values()
     )
+    summary["raw_mask_nonempty"] = bool(s.quality_metrics.get("raw_fraction", 0))
+    summary["raw_mask_good"] = summary["raw_mask_nonempty"] and not any(
+        flag in s.image_flags for flag in ("mask_area", "fragmented", "unmapped_class")
+    )
+    summary["completed_targets"] = sum(is_complete(s, code) for code in targets(s))
+    summary["reviewed_targets"] = sum(is_complete(s, code, True) for code in targets(s))
     sig = s.model_dump(
         include={
             "id",
@@ -290,12 +365,27 @@ def edit(s: SampleRecord, change: Edit) -> SampleRecord:
                 ).fetchone()[0]
             )
     before = s.mask_revision_hash
+
+    def masks():
+        return {
+            s.hazard_type: s.mask_revision_hash,
+            **{
+                code: row["mask_revision_hash"] for code, row in s.hazard_states.items()
+            },
+        }
+
+    previous = masks()
     apply_edit(s, change, state)
+    latest = masks()
+    affected = sorted(
+        k for k in previous.keys() | latest.keys() if previous.get(k) != latest.get(k)
+    )
     save(
         s,
         "mask",
         {
             "action": change.action,
+            "affected_hazards": affected,
             "instance_id": change.instance_id,
             "revision": s.revision,
             "editor": change.editor,
@@ -333,6 +423,7 @@ def page(
     triage: str = "",
     hazard: str = "",
     old_template: bool = False,
+    cohort_id: str = "",
 ) -> dict:
     clauses = []
     params = []
@@ -340,6 +431,9 @@ def page(
         if value:
             clauses.append(column + "=?")
             params.append(value)
+    if cohort_id:
+        clauses.append("id IN (select sid from cohort_members where cohort_id=?)")
+        params.append(cohort_id)
     if triage:
         clauses.append("json_extract(summary,'$.triage_status')=?")
         params.append(triage)
@@ -390,7 +484,12 @@ def page(
             ).fetchone()
         )
         sources = dict(
-            con.execute("select source,count(*) from catalog group by source")
+            con.execute(
+                "select source,count(*) from catalog where id in (select sid from cohort_members where cohort_id=?) group by source",
+                (cohort_id,),
+            )
+            if cohort_id
+            else con.execute("select source,count(*) from catalog group by source")
         )
         items = [
             json.loads(row[0])

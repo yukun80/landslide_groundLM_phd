@@ -143,6 +143,8 @@ class SampleRecord(BaseModel):
     osm_status: str = "disabled_by_config"
     text_pipeline_mode: str = "template"
     provider: str = "local"
+    model_recipe: dict = {}
+    generation_job: str = ""
     simulated: bool = False
     cited_rules: dict[str, str] = {}
     text_warning: str = ""
@@ -235,3 +237,47 @@ class BenchmarkExport(BaseModel):
         ) != set(self.raw):
             raise ValueError("视图模态不一致")
         return self
+
+
+class FigureExample(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    figure_id: str = Field(min_length=1)
+    asset_rel_path: str
+    caption: str = ""
+    visual_cues: str = ""
+    modality: Literal["RGB", "InSAR", "DEM", "schematic"] = "RGB"
+    hazard_type: str = "landslide"
+    source_ref: str = ""
+    source_page: str = ""
+    verified: bool = False
+
+
+class StructuredTable(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    table_id: str = Field(min_length=1)
+    title: str = ""
+    markdown_table: str
+    headers: list[str] = []
+    rows_json: list[dict[str, str]] = []
+    linearized_text: str = ""
+    table_image_rel_path: str = ""
+    source_ref: str = ""
+    source_page: str = ""
+    verified: bool = False
+
+
+class RuleCard(Card):
+    figure_examples: list[FigureExample] = []
+    structured_tables: list[StructuredTable] = []
+    hazard_types: list[str] = []
+
+
+class KnowledgeChunk(Card):
+    chunk_id: str = Field(min_length=1)
+    chunk_type: Literal["rule_text", "rule_figure", "rule_table", "case_prototype"]
+    text_payload: str = Field(min_length=1)
+    image_paths: list[str]
+    hazard_types: list[str]
+    source_ref: str = Field(min_length=1)
+    source_page: str = ""
+    verified: bool

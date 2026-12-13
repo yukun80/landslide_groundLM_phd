@@ -212,3 +212,141 @@
 .tools .sourceItem i {
   margin-right: 5px;
 }
+
+.planForm {
+  margin-bottom: 20px;
+}
+.quotaGrid,
+.mediaEditor .fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 14px;
+}
+.mediaEditor,
+.mediaCard {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mediaEditor img {
+  max-height: 225px;
+  max-width: 100%;
+  object-fit: contain;
+  align-self: center;
+  border-radius: 6px;
+}
+.mediaEditor input:not([type="checkbox"]),
+.mediaEditor textarea,
+.mediaEditor select {
+  width: 100%;
+}
+.mediaEditor .actions {
+  flex-wrap: wrap;
+}
+.mediaEditor .options {
+  flex-wrap: wrap;
+}
+.mediaCard {
+  padding: 14px;
+  border: 1px solid var(--line);
+  background: var(--subtle);
+  border-radius: 10px;
+}
+.mediaEditor button,
+.planForm button,
+.tools .heading button {
+  white-space: normal;
+}
+.dropArea {
+  padding: 15px;
+  border: 1px dashed var(--accent);
+  background: var(--faint);
+  border-radius: 9px;
+  cursor: pointer;
+  color: var(--primary);
+  line-height: 1.8;
+}
+.dropArea label {
+  cursor: pointer;
+}
+.dropArea:focus-within,
+.dropArea:focus {
+  outline: 2px solid var(--primary);
+}
+.dropArea small {
+  color: var(--muted);
+}
+.bookDialog {
+  width: min(780px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  align-self: center;
+}
+.bookDialog > * {
+  flex-shrink: 0;
+}
+.tableWrap {
+  overflow: auto;
+  max-height: 340px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  max-width: 100%;
+  margin: 8px 0;
+}
+.tableWrap table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.tableWrap :is(th, td) {
+  border-bottom: 1px solid var(--line);
+  padding: 10px;
+  white-space: nowrap;
+}
+.tableWrap th {
+  position: sticky;
+  top: 0;
+  background: var(--subtle);
+  color: var(--sidebar);
+}
+.heading > .row {
+  flex-wrap: wrap;
+}
+.heading select {
+  max-width: 100%;
+}
+.planForm .actions,
+.mediaEditor .row {
+  flex-wrap: wrap;
+}
+@media (max-width: 860px) {
+  .heading {
+    flex-wrap: wrap;
+  }
+  .heading > .row {
+    max-width: 100%;
+  }
+  .knowledge > .mediaEditor,
+  .knowledge > div {
+    min-width: 0;
+  }
+  .mediaEditor .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mediaCard {
+    padding: 10px;
+  }
+  .planForm select,
+  .planForm input {
+    max-width: 100%;
+  }
+  .mediaEditor pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+}

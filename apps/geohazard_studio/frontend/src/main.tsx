@@ -55,9 +55,14 @@ function App() {
   const notify = (text: string, error = false) => setToast({ text, error });
   const init = () => refresh((k) => k + 1);
   useEffect(() => {
-    Promise.all([api<Settings>("/settings"), api("/sources"), api("/hazards")])
-      .then(([settings, sources, hazards]) =>
-        configure({ ...settings, sources, hazards }),
+    Promise.all([
+      api<Settings>("/settings"),
+      api("/sources"),
+      api("/hazards"),
+      api("/cohorts"),
+    ])
+      .then(([settings, sources, hazards, cohorts]) =>
+        configure({ ...settings, sources, hazards, cohorts }),
       )
       .catch((e) => notify(String(e), true));
   }, [tick]);
@@ -209,7 +214,7 @@ function App() {
             : config?.offline
               ? "离线工作区"
               : "本地工作区"}{" "}
-          <small>V3.0</small>
+          <small>V4.0</small>
         </div>
       </header>
       {(page === 0 || page >= 3) && <ToolNav page={page} go={go} />}
@@ -219,12 +224,18 @@ function App() {
             page={page}
             config={config}
             reload={init}
+            reviewCohort={(id) => {
+              filter({ ...emptyFilters, cohort_id: id });
+              turn(1);
+              go(0);
+            }}
             go={go}
             notify={notify}
           />
         )
       ) : page === 0 ? (
         <SampleListPane
+          cohorts={config?.cohorts || []}
           hazards={config?.hazards || {}}
           result={result}
           filters={filters}
@@ -236,7 +247,7 @@ function App() {
           start={startReview}
         />
       ) : page === 3 ? (
-        <Knowledge notify={notify} />
+        config && <Knowledge config={config} notify={notify} />
       ) : (
         sample && (
           <>

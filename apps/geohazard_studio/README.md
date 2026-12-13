@@ -1,4 +1,4 @@
-# GeoHazard Studio V3.0
+# GeoHazard Studio V4.0
 
 多源遥感地灾多任务智能标注与地学知识库构建系统。从本机任意目录导入影像，复核异常、分灾种标注，再合并到已有基准。原始数据保持只读。
 
@@ -14,7 +14,10 @@ bash scripts/start_studio.sh
 
 首次打开旧版库时会在 workspace/backups 自动留档后升级。正式工作区与模拟验收区隔离。默认关闭外部联网和付费调用。
 
-## V3 新功能
+## V4 工作流程
+
+- [多模态知识工坊](docs/knowledge-v4.md)支持教材图谱、判别表和章节草案。已核验内容与预览内容分包交付。
+- [按配额建小集，再扩全量](docs/cohorts.md)按原图计数，支持续标、按范围发布和追溯多批次银标。[V4 验收结果](docs/acceptance-report-v4.md)
 
 - [目录接入、隔离审核和增量合并](docs/incremental.md) · [灾种与提示词](docs/templates.md) · [V3 验收结果](docs/acceptance-report-v3.md)
 - 同图多灾种共用原图和数据划分，分别核对掩码、观测事实、文字和审核。原图没有掩码时可以先生成候选，已有空掩码先进入隔离区。
@@ -23,7 +26,7 @@ bash scripts/start_studio.sh
 ## 标注与导出
 
 - 单例可从“样本库 → 开始核验”进入。框选或手绘后选择“追加为新实例”或“一键替换原始掩码”。修改后用“一键刷新”重新生成统计、编号图和文字，再由审核人保存。
-- 批量可从“批量任务”选择各目录、划分、掩码策略和文字方式。先导出 v1，逐例核验后选择对应快照导出 v2。没有坐标的样本可跳过地图分析。
+- 批量可从“批量任务”选择各目录、划分、掩码策略和文字方式。先导出 v1，逐例核验后按工作集或全量导出 v2。没有坐标的样本可跳过地图分析。
 - [操作手册](docs/guide.md) · [批处理与版本](docs/batch-pipeline.md) · [本地模型及费用控制](docs/local-models.md) · [数据与接口](docs/design.md)
 - [V2 验收与证据](docs/acceptance-report-v2.md) · [V1 历史验收](docs/acceptance-report.md)
 
@@ -50,7 +53,7 @@ SAM2_BUILD_CUDA=0 python -m pip install --no-build-isolation '.[sam]'
 
 ## 使用与维护
 
-- 完成安装后运行 python -m scripts.check_isolation 和 python -m pytest。浏览器验收额外需要 Playwright 的 Chromium，使用 python tests/browser_v3.py。
+- 完成安装后运行 python -m scripts.check_isolation 和 python -m pytest。浏览器验收额外需要 Playwright 的 Chromium，使用 python tests/browser_v4.py。
 - 仅通过标准文件或配置的 HTTP 服务与外部系统交换结果，无训练工程导入依赖。
 - 本地配置保存在 .env，工作数据保存在 workspace/。备份时请同时保留原始文件、标注版本和数据库。
 - 预览包包含未审核信息，不可直接用作独立黄金集。核验包要求人工审核、知识适用条件复核及隔离检查通过。

@@ -15,6 +15,10 @@ STUDIO_PORT=8766 bash scripts/start_studio.sh
 
 打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
 
+## V4 工作集
+
+若要限制算力使用，先对目录运行只入库质检，再选择指定工作集处理。全量补标跳过已完成任务。正式使用前核对原图数、灾种任务数与付费上限。见[工作集与全量发布](cohorts.md)。
+
 ## V3 扩展
 
 - [通用目录](incremental.md)可在配方中通过 source_id 引用。启动时记录配方副本，移除登记不影响已创建任务。
@@ -51,7 +55,7 @@ python -m scripts.run_batch_pipeline retry JOB --items 2 7
 
 同一批次可用 POST /api/jobs、GET /api/jobs/{job} 与 POST /api/jobs/{job}/pause、resume、retry 操作。开始时提交 recipe 字符串。失败项可通过 seq 指定。记录保存在 batch_jobs 和 batch_job_items，统计与响应保存在 cache。jobs 下保留批次排查清单。
 
-## 从银标到金标
+## 从银标到金标（原有单批入口）
 
 1. 完成批次后，在“知识库与导出”选定批次并导出 v1。manifest.json 记为 auto_generated_v1，样本标记 silver 或 bronze。疑似重复进入 leakage_audit.json 的 quarantined。无坐标且无来源证明的低置信样本保留待查。
 2. 回到样本库点击“开始核验”。对照原标注，修订后刷新，逐项核验并保存“通过”或“拒答”。无坐标时填写来源区域声明。仅训练集可同步案例，引用的规则和案例须已经复核。

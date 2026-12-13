@@ -100,7 +100,10 @@ def keys(row: dict):
     if row.get("path"):
         yield "path", (row["path"], tuple(row.get("window") or ()))
     if row.get("declaration"):
-        yield "region", row["declaration"]["region"].strip().casefold()
+        yield (
+            "region",
+            (row["declaration"]["region"].strip().casefold(), row.get("split")),
+        )
     for field, bits in (("phash", 13), ("dhash", 22)):
         if row.get(field) is not None and row.get(field) != "":
             value = int(row[field], 16) if field == "phash" else int(row[field])
@@ -128,7 +131,15 @@ class ReferenceIndex:
                 self.tree.query(box(w - dx, s - 0.002, e + dx, n + 0.002))
             )
         for key in keys(row):
-            candidates.update(self.groups.get(key, ()))
+            if key[0] == "region":
+                # 同划分声明不是冲突，避免万级同一区域两两比较。
+                for split in ("train", "val", "test", "development", "unknown", None):
+                    if split != row.get("split"):
+                        candidates.update(
+                            self.groups.get(("region", (key[1][0], split)), ())
+                        )
+            else:
+                candidates.update(self.groups.get(key, ()))
         for index in sorted(candidates):
             other = self.rows[index]
             if other is row:

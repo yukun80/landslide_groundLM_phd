@@ -69,6 +69,8 @@ STATE_FIELDS = {
     "derived",
     "reviewed_hash",
     "provider",
+    "model_recipe",
+    "generation_job",
     "text_pipeline_mode",
     "text_warning",
     "cited_rules",

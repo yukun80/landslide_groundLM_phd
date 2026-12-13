@@ -482,6 +482,21 @@ def combine(request: Merge, temporary: Path | None = None) -> dict:
         "id": stamp,
         "base": str(base),
         "incoming": str(other),
+        "source_scopes": {
+            label: {
+                k: m[k]
+                for k in (
+                    "id",
+                    "export_scope",
+                    "cohort_id",
+                    "sampling_seed",
+                    "cohort_overlap",
+                    "silver_parents",
+                )
+                if k in m
+            }
+            for label, m in (("base", meta), ("incoming", other_meta))
+        },
         "base_sha256": file_hash(base),
         "incoming_sha256": file_hash(other),
         "strategy": request.strategy,

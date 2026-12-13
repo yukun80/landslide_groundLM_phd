@@ -1,17 +1,22 @@
 import json
 import shutil
 import uuid
-from datetime import datetime
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
+from pydantic import BaseModel, ConfigDict
 
 from backend import db
+from backend.core import cohort_planner as cohorts
 from backend.core import lineage
 from backend.core import quality_triage as qc
 from backend.core.hazard_taxonomy import require
-from backend.core.instance_engine import variants
+from backend.core.instance_engine import targets, variants
+from backend.core.knowledge_pack import bundle_rules
 from backend.core.llm_providers import questions, template, validate_answers
 from backend.core.osm_gis_engine import facts
 from backend.core.rag_workshop import audit, check_card, load
@@ -190,13 +195,23 @@ def export_package(
     parent: str = "",
     *,
     temporary: Path | None = None,
+    scope: dict | None = None,
+    unit_ids: set[str] | None = None,
 ) -> dict:
     if not samples:
         raise ValueError("无样本可供导出")
-    for s in samples:
-        db.check_quality(s)
+    if scope is None:
+        for s in samples:
+            db.check_quality(s)
     exclusions = qc.report(samples)
-    samples = [view for s in samples if qc.eligible(s) for view in variants(s)]
+    requested = {s.id for s in samples}
+    samples = [
+        view
+        for s in samples
+        if qc.eligible(s) and (scope is None or s.quality_checked)
+        for view in variants(s)
+        if unit_ids is None or view.unit_id in unit_ids
+    ]
     if not samples:
         raise ValueError("没有可导出的样本，请先处理隔离记录或缺失掩码")
     rules, cases = load("rules"), load("cases")
@@ -206,7 +221,13 @@ def export_package(
             raise ValueError("未找到人工核验记录，正式导出已拦截")
     versioned = mode in ("benchmark_v1", "benchmark_v2")
     gold = mode == "benchmark_v2"
-    baseline = lineage.checked_snapshot(job, parent) if gold else {}
+    baseline = {}
+    if gold:
+        baseline = (
+            lineage.first_silver({s.unit_id for s in samples}, requested)
+            if scope or not parent
+            else lineage.checked_snapshot(job, parent)
+        )
     versions = {}
     if versioned:
         samples, report, rules, cases = lineage.selection(
@@ -227,138 +248,161 @@ def export_package(
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     target = (temporary or WORK / "exports") / stamp
     target.mkdir()
-    rows = []
-    for sample in samples:
-        approved = sample.review.status in ("Approved", "Abstain")
+    views = reviewed_views = 0
+    with (
+        (target / "benchmark.jsonl").open("w") as stream,
+        (target / "benchmark.json").open("w") as collection,
+    ):
+        collection.write('{"samples":[')
+        for sample in samples:
+            approved = sample.review.status in ("Approved", "Abstain")
 
-        sub = target / sample.unit_id
-        sub.mkdir()
-        full_facts = facts(sample)
-        if versioned:
-            lineage.verify_derived(sample, full_facts)
-            write_json(
-                sub / "instances.json",
-                [o.model_dump() for o in sample.target_instances],
-            )
-            (sub / "som.png").write_bytes(lineage.panel(sample))
-        (sub / "mask.png").write_bytes(png(mask(sample).astype(np.uint8) * 255))
-        (sub / "valid.png").write_bytes(png(observed(sample).astype(np.uint8) * 255))
-        for m in sample.available_modalities:
-            shutil.copyfile(render(sample, m), sub / f"{m}.png")
-            valid = read(sample, m)[1] & observed(sample)
-            (sub / f"{m}-valid.png").write_bytes(png(valid.astype(np.uint8) * 255))
-        history = db.audit(sample.id)
-        write_json(sub / "audit.json", history)
-        versions[sample.unit_id] = lineage.capture(sample, history)
-        for mods in [sample.available_modalities] if gold else subsets(sample):
-            full = set(mods) == set(sample.available_modalities)
-            view = filtered(full_facts, mods)
-            mask_name = sample.unit_id + "/mask.png"
-            row = BenchmarkExport(
-                id=sample.unit_id + "-" + "-".join(mods),
-                source_sample_id=sample.key,
-                split=sample.split,
-                available_modalities=mods,
-                raw={k: sample.paths[k] for k in mods},
-                valid_mask=sample.unit_id + "/valid.png",
-                mask=mask_name,
-                atomic_facts=view,
-                tasks=make_tasks(view, sample, mask_name, target, full),
-                human_reviewed=full and approved and not (versioned and profile),
-                audit_trail=history
-                if full
-                else [{"action": "derived", "revision": sample.basis_revision}],
-            ).model_dump(mode="json")
-            row.update(
-                layers={
-                    m: dict(
-                        sample.layers[m],
-                        valid_mask=f"{sample.unit_id}/{m}-valid.png",
-                        view=f"{sample.unit_id}/{m}.png",
-                    )
-                    for m in mods
-                },
-                crs=sample.crs,
-                transform=sample.affine,
-                source_flip_y=sample.flip_y,
-                revision=sample.basis_revision,
-                render={
-                    "insar": "symmetric_p98",
-                    "dem": "hillshade_relative_31",
-                    "zero": "white",
-                },
-                status=sample.review.status if full else "Pending",
-                mode=mode,
-            )
-            row.update(
-                hazard_type=sample.hazard_type, triage_status=sample.triage_status
-            )
+            sub = target / sample.unit_id
+            sub.mkdir()
+            full_facts = facts(sample)
             if versioned:
-                row.update(lineage.metadata(sample, gold))
-                if not full:
-                    row.update(
-                        prompt_template_id="facts",
-                        prompt_template_version=1,
-                        prompt_components={"facts": 1},
-                        prompt_hash=digest(json.dumps(row["tasks"], sort_keys=True)),
-                    )
-                    row["text_pipeline_mode"] = "template"
-                    row["provider"] = "local"
-                    row["derived"] = {
-                        "atomic_facts": dict(
-                            sample.derived["atomic_facts"].model_dump(),
-                            key=digest(view.model_dump_json()),
-                        ),
-                        "annotations": dict(
-                            sample.derived["annotations"].model_dump(),
-                            key=digest(json.dumps(row["tasks"], sort_keys=True)),
-                        ),
-                    }
-                row["instances"] = sample.unit_id + "/instances.json"
-                row["som"] = sample.unit_id + "/som.png" if full else None
-            row["eligible_knowledge"] = {
-                kind: [
-                    item[key]
-                    for item in collection
-                    if (
-                        not versioned
-                        or item[key] in sample.cited_rules
-                        or (
-                            "rag_case_sync" in sample.derived
-                            and item[key] == sample.derived["rag_case_sync"].key
-                        )
-                    )
-                    and item.get("route_reviewed")
-                    and set(item["required_modalities"]) <= set(mods)
-                ]
-                for kind, collection, key in (
-                    ("rules", rules, "rule_id"),
-                    ("cases", cases, "case_id"),
+                lineage.verify_derived(sample, full_facts)
+                write_json(
+                    sub / "instances.json",
+                    [o.model_dump() for o in sample.target_instances],
                 )
-            }
-            rows.append(row)
-    if not rows:
-        raise ValueError("尚无已审核样本")
-    with (target / "benchmark.jsonl").open("w") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-    write_json(target / "benchmark.json", {"samples": rows})
+                (sub / "som.png").write_bytes(lineage.panel(sample))
+            (sub / "mask.png").write_bytes(png(mask(sample).astype(np.uint8) * 255))
+            (sub / "valid.png").write_bytes(
+                png(observed(sample).astype(np.uint8) * 255)
+            )
+            for m in sample.available_modalities:
+                shutil.copyfile(render(sample, m), sub / f"{m}.png")
+                valid = read(sample, m)[1] & observed(sample)
+                (sub / f"{m}-valid.png").write_bytes(png(valid.astype(np.uint8) * 255))
+            history = db.audit(sample.id)
+            write_json(sub / "audit.json", history)
+            versions[sample.unit_id] = lineage.capture(sample, history)
+            for mods in [sample.available_modalities] if gold else subsets(sample):
+                full = set(mods) == set(sample.available_modalities)
+                view = filtered(full_facts, mods)
+                mask_name = sample.unit_id + "/mask.png"
+                row = BenchmarkExport(
+                    id=sample.unit_id + "-" + "-".join(mods),
+                    source_sample_id=sample.key,
+                    split=sample.split,
+                    available_modalities=mods,
+                    raw={k: sample.paths[k] for k in mods},
+                    valid_mask=sample.unit_id + "/valid.png",
+                    mask=mask_name,
+                    atomic_facts=view,
+                    tasks=make_tasks(view, sample, mask_name, target, full),
+                    human_reviewed=full and approved and not (versioned and profile),
+                    audit_trail=history
+                    if full
+                    else [{"action": "derived", "revision": sample.basis_revision}],
+                ).model_dump(mode="json")
+                row.update(
+                    layers={
+                        m: dict(
+                            sample.layers[m],
+                            valid_mask=f"{sample.unit_id}/{m}-valid.png",
+                            view=f"{sample.unit_id}/{m}.png",
+                        )
+                        for m in mods
+                    },
+                    crs=sample.crs,
+                    transform=sample.affine,
+                    source_flip_y=sample.flip_y,
+                    revision=sample.basis_revision,
+                    render={
+                        "insar": "symmetric_p98",
+                        "dem": "hillshade_relative_31",
+                        "zero": "white",
+                    },
+                    status=sample.review.status if full else "Pending",
+                    mode=mode,
+                )
+                row.update(
+                    hazard_type=sample.hazard_type, triage_status=sample.triage_status
+                )
+                if versioned:
+                    row.update(lineage.metadata(sample, gold))
+                    if not full:
+                        row.update(
+                            prompt_template_id="facts",
+                            prompt_template_version=1,
+                            prompt_components={"facts": 1},
+                            prompt_hash=digest(
+                                json.dumps(row["tasks"], sort_keys=True)
+                            ),
+                        )
+                        row["text_pipeline_mode"] = "template"
+                        row["provider"] = "local"
+                        row["derived"] = {
+                            "atomic_facts": dict(
+                                sample.derived["atomic_facts"].model_dump(),
+                                key=digest(view.model_dump_json()),
+                            ),
+                            "annotations": dict(
+                                sample.derived["annotations"].model_dump(),
+                                key=digest(json.dumps(row["tasks"], sort_keys=True)),
+                            ),
+                        }
+                    row["instances"] = sample.unit_id + "/instances.json"
+                    row["som"] = sample.unit_id + "/som.png" if full else None
+                row["eligible_knowledge"] = {
+                    kind: [
+                        item[key]
+                        for item in collection
+                        if (
+                            not versioned
+                            or item[key] in sample.cited_rules
+                            or (
+                                "rag_case_sync" in sample.derived
+                                and item[key] == sample.derived["rag_case_sync"].key
+                            )
+                        )
+                        and item.get("route_reviewed")
+                        and set(item["required_modalities"]) <= set(mods)
+                    ]
+                    for kind, collection, key in (
+                        ("rules", rules, "rule_id"),
+                        ("cases", cases, "case_id"),
+                    )
+                }
+                encoded = json.dumps(row, ensure_ascii=False, allow_nan=False)
+                stream.write(encoded + "\n")
+                collection.write(("," if views else "") + encoded)
+                views += 1
+                reviewed_views += int(row["human_reviewed"])
+        collection.write("]}\n")
     write_json(target / "exclusion_audit_report.json", exclusions)
     write_json(target / "leakage_audit.json", report)
+    rules = bundle_rules(rules, target, versioned)
     for kind, items in (("rules", rules), ("cases", cases)):
         write_json(target / f"{kind}.json", {kind: items})
     summary = {
         "id": stamp,
         "mode": mode,
         "samples": len(samples),
-        "views": len(rows),
-        "reviewed_views": sum(r["human_reviewed"] for r in rows),
+        "views": views,
+        "reviewed_views": reviewed_views,
         "leaks": report["leaks_found"],
         "unverified": len(report["incomplete"]),
         "schema": "studio_v1",
         "raw_files": "local read-only references",
         "download": f"/api/export/{stamp}",
     }
+    summary.update(
+        issued=datetime.now(UTC).isoformat(),
+        export_scope="job" if job else "all_active",
+        cohort_id="",
+        sampling_seed=None,
+    )
+    summary.update(scope or {})
+    summary.update(distributions(samples))
+    if (
+        scope
+        and scope["export_scope"] == "quota_subset"
+        and summary["images"] != scope["sampling_plan"]["target_total"]
+    ):
+        raise ValueError("导出过程中有效数量已改变，请重新预演")
     if versioned:
         write_json(target / "lineage.json", versions)
         summary.update(
@@ -370,6 +414,9 @@ def export_package(
             quarantined=len(report.get("quarantined", {})),
         )
         if gold:
+            summary["silver_parents"] = dict(
+                Counter(baseline[k].get("release_id", parent) for k in versions)
+            )
             write_json(
                 target / "v1_to_v2_diff_report.json",
                 lineage.diff(baseline, versions, parent),
@@ -385,7 +432,7 @@ def export_package(
                 ):
                     raise ValueError("导出期间样本已更新，请重新导出")
     summary["sha256"] = {
-        str(p.relative_to(target)): digest(p.read_bytes())
+        str(p.relative_to(target)): file_hash(p)
         for p in target.rglob("*")
         if p.is_file()
     }
@@ -399,4 +446,141 @@ def export_package(
                 "insert into releases values(?,?,?)",
                 (stamp, job, file_hash(target / "manifest.json")),
             )
+            lineage.register_silver(
+                con, summary, versions, file_hash(target / "manifest.json")
+            )
     return summary
+
+
+class ScopedExport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["benchmark_v1", "benchmark_v2"] = "benchmark_v1"
+    export_scope: Literal["cohort", "all_active", "quota_subset"] = "all_active"
+    cohort_id: str = ""
+    plan: cohorts.Plan | None = None
+    missing_only: bool = False
+    preview: bool = False
+
+
+def distributions(samples: list[SampleRecord]) -> dict:
+    unique = {s.id: s for s in samples}
+    source_counts = Counter(s.source_id or s.source for s in unique.values())
+    overlap = Counter()
+    with db.connect() as con:
+        for cid, sid in con.execute("select cohort_id,sid from cohort_members"):
+            if sid in unique:
+                overlap[cid] += 1
+    return {
+        "images": len(unique),
+        "source_distribution": {
+            k: {"count": v, "percent": round(100 * v / len(unique), 6)}
+            for k, v in source_counts.items()
+        },
+        "hazard_distribution": dict(Counter(s.hazard_type for s in samples)),
+        "modality_distribution": dict(
+            Counter("+".join(sorted(s.available_modalities)) for s in unique.values())
+        ),
+        "split_distribution": dict(Counter(s.split for s in unique.values())),
+        "cohort_overlap": dict(overlap),
+        "generation_jobs": dict(
+            Counter(s.generation_job for s in samples if s.generation_job)
+        ),
+    }
+
+
+def scoped(request: ScopedExport) -> dict:
+    if (request.export_scope == "cohort") != bool(request.cohort_id) or (
+        request.export_scope == "quota_subset"
+    ) != bool(request.plan):
+        raise ValueError("导出范围与参数不符")
+    gold = request.mode == "benchmark_v2"
+    if gold and request.missing_only:
+        raise ValueError("只补首次银标不能用于金标发布")
+    seed = None
+    plan = None
+    if request.cohort_id:
+        plans = cohorts.plans(request.cohort_id)
+        if not plans:
+            raise ValueError("工作集不存在")
+        plan = plans[0]["recipe"]
+        seed = plan["seed"]
+    with db.connect() as con:
+        query = "SELECT record FROM samples"
+        args = ()
+        if request.cohort_id:
+            query += " WHERE id IN (SELECT sid FROM cohort_members WHERE cohort_id=?)"
+            args = (request.cohort_id,)
+        records = [
+            SampleRecord.model_validate_json(r[0])
+            for r in con.execute(query + " ORDER BY id", args)
+        ]
+    requested_count = len(records)
+    units = {}
+    for s in records:
+        if not s.quality_checked or not qc.eligible(s):
+            continue
+        for code in targets(s):
+            if not db.is_complete(s, code, gold):
+                continue
+            # 预演只读任务摘要，避免重建实例多边形或读取未处理的源图。
+            if code == s.hazard_type:
+                if any(x.stale for x in s.derived.values()):
+                    continue
+                view = s
+            else:
+                state = s.hazard_states[code]
+                if any(x["stale"] for x in state["derived"].values()):
+                    continue
+                view = s.model_copy(
+                    update={
+                        "hazard_type": code,
+                        "generation_job": state.get("generation_job", ""),
+                    }
+                )
+            units[view.unit_id] = view
+    first = lineage.first_silver(set(units))
+    if request.missing_only:
+        units = {k: v for k, v in units.items() if k not in first}
+    report = {}
+    if request.plan:
+        if request.plan.mode != "quota_subset":
+            raise ValueError("实时切片须填写配额")
+        allowed = {s.id for s in units.values()}
+        if gold:
+            allowed -= {v.id for k, v in units.items() if k not in first}
+            audit = lineage.audit_scope(allowed)
+            allowed -= set(audit["incomplete"])
+        report, picked = cohorts.select(request.plan, allowed)
+        if not report["can_lock"]:
+            if request.preview:
+                return report
+            raise ValueError("可发布样本不足，请检查配额、核验状态或银标缺口")
+        chosen = {s["id"] for s in picked}
+        units = {k: v for k, v in units.items() if v.id in chosen}
+        records = [s for s in records if s.id in chosen]
+        seed = request.plan.seed
+        plan = request.plan.model_dump(mode="json")
+    meta = {
+        "export_scope": request.export_scope,
+        "cohort_id": request.cohort_id,
+        "sampling_seed": seed,
+        "sampling_plan": plan,
+        "requested_images": requested_count,
+        "missing_only": request.missing_only,
+        "unchecked": sum(not s.quality_checked for s in records),
+    }
+    if request.preview:
+        return {
+            **meta,
+            **report,
+            **distributions(list(units.values())),
+            "missing_silver": len(set(units) - set(first)),
+            "tasks": len(units),
+        }
+    if not units:
+        raise ValueError("没有可发布的记录，请检查质检、核验、银标和标注状态")
+    if gold and (missing := set(units) - set(first)):
+        raise ValueError(f"{len(missing)} 条任务缺首次可信银标，请先选择仅补缺口")
+    selected = set(units)
+    del units, first
+    return export_package(records, request.mode, scope=meta, unit_ids=selected)

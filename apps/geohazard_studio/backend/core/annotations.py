@@ -1,7 +1,7 @@
 from backend import db
 from backend.core import osm_gis_engine as gis
 from backend.core.instance_engine import invalidate_all, source_signature
-from backend.core.llm_providers import TASKS, check_grounding, draft
+from backend.core.llm_providers import TASKS, check_grounding, draft, model_recipe
 from backend.core.quality_triage import eligible
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, Derived, Review, SampleRecord
@@ -73,7 +73,10 @@ def refresh(
         "prompt_components",
     ):
         setattr(s, field, response[field])
+    s.generation_job = job
     s.provider = response["provider"]
+    s.model_recipe = model_recipe(s.provider)
+    s.model_recipe["mode"] = s.text_pipeline_mode
     s.cited_rules = response.get("rules", {})
     s.text_warning = ""
     db.save(

@@ -130,6 +130,7 @@ def samples(
     triage: str = "",
     hazard: str = "",
     old_template: bool = False,
+    cohort_id: str = "",
 ) -> dict:
     return db.page(
         page,
@@ -146,6 +147,7 @@ def samples(
         triage,
         hazard,
         old_template,
+        cohort_id,
     )
 
 

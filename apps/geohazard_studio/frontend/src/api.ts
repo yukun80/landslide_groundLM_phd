@@ -75,6 +75,7 @@ export type Sample = {
   window?: number[];
 };
 export type Settings = {
+  cohorts: import("./Cohorts").Cohort[];
   hazards: Record<string, Hazard>;
   sources: {
     id: string;

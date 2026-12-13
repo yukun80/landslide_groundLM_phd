@@ -2,10 +2,11 @@
 
 [返回共享上下文](README.md) · [上一节：多窗口协作工作流](04-agent-workflow.md)
 
-|**2026-12-12 的阶段记录**|本机验证范围|
+|**阶段记录**|本机验证范围|
 |---|---|
-|[GeoHazard Studio V3.0](../../apps/geohazard_studio/README.md)|支持目录预检、异常分流、同图多灾种审核与增量合并。原 200 条开发记录用途不变。新测试包不计入人工金标。[V3 验收](../../apps/geohazard_studio/docs/acceptance-report-v3.md)|
-|[GeoHazard Studio V2.0](../../apps/geohazard_studio/README.md)|24 例离线流程，5 例疑似重叠隔离。v1 收入 19 例，v2 仅为 3 例自动化流程测试。外部模型、专家审核和独立区域核验待完成。[V2 验收](../../apps/geohazard_studio/docs/acceptance-report-v2.md)|
+|[GeoHazard Studio V4.0](../../apps/geohazard_studio/README.md) · 2026-12-13|[图表知识包](../../apps/geohazard_studio/docs/knowledge-v4.md)与[原图配额工作集](../../apps/geohazard_studio/docs/cohorts.md)已离线验证。扩量时复用 100/100 张，外部向量化和专家核验仍待验证。[V4 验收](../../apps/geohazard_studio/docs/acceptance-report-v4.md)|
+|[GeoHazard Studio V3.0](../../apps/geohazard_studio/README.md) · 2026-12-12|支持目录预检、异常分流、同图多灾种审核与增量合并。原 200 条开发记录用途不变。新测试包不计入人工金标。[V3 验收](../../apps/geohazard_studio/docs/acceptance-report-v3.md)|
+|[GeoHazard Studio V2.0](../../apps/geohazard_studio/README.md) · 2026-12-12|24 例离线流程，5 例疑似重叠隔离。v1 收入 19 例，v2 仅为 3 例自动化流程测试。外部模型、专家审核和独立区域核验待完成。[V2 验收](../../apps/geohazard_studio/docs/acceptance-report-v2.md)|
 |[V1 历史验收](../../apps/geohazard_studio/docs/acceptance-report.md)|12 例、24 个预览视图。历史数据保留。|
 
 当前工作台支持逐实例修订、撤销、原始对比和替换。每次变更都要重新核对统计、编号图、文字及已收录案例。OSM 默认关闭，纯光学与无坐标样本可继续生产。来源级声明只作为人工复核依据。详见[批处理与版本](../../apps/geohazard_studio/docs/batch-pipeline.md)。

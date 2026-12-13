@@ -21,7 +21,9 @@ import {
   fraction,
   priorities,
 } from "./api";
+import { CohortOptions, Cohort } from "./Cohorts";
 export const emptyFilters = {
+  cohort_id: "",
   q: "",
   hazard: "",
   triage: "",
@@ -44,6 +46,7 @@ export type Page = {
 };
 export function SampleListPane({
   filters,
+  cohorts,
   hazards,
   change,
   result,
@@ -54,6 +57,7 @@ export function SampleListPane({
   start,
 }: {
   filters: Filters;
+  cohorts: Cohort[];
   hazards: Record<string, Hazard>;
   change: (k: keyof Filters, v: string) => void;
   result: Page;
@@ -84,6 +88,14 @@ export function SampleListPane({
           </h1>
         </div>
         <div className="row">
+          <select
+            aria-label="筛选工作集"
+            value={filters.cohort_id}
+            onChange={(e) => change("cohort_id", e.target.value)}
+          >
+            <option value="">全部工作集</option>
+            <CohortOptions plans={cohorts} />
+          </select>
           <button className="auditStart" onClick={start}>
             <ListChecks />
             开始核验
@@ -314,6 +326,10 @@ export function SampleListPane({
             onClick={() => {
               if (!total) show();
               else {
+                change("cohort_id", "");
+                change("hazard", "");
+                change("triage", "");
+                change("old_template", "false");
                 query("");
                 change("split", "");
                 filter("");

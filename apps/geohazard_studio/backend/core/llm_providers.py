@@ -9,7 +9,7 @@ from backend.core.hazard_taxonomy import require
 from backend.core.model_requests import request_json
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, SampleRecord
-from backend.settings import WORK, digest, write_json
+from backend.settings import WORK, write_json
 
 TASKS = ["T1", "T2", "T3", "T4", "T5"]
 
@@ -227,6 +227,19 @@ def call_model(
         raise ValueError(f"{kind} 响应无法解析，已保留原始记录") from exc
 
 
+def model_recipe(provider: str) -> dict:
+    result = {"provider": provider}
+    if provider.startswith("qwen"):
+        result["vision"] = os.getenv("QWEN_MODEL") or "Qwen3.5-4B"
+    elif provider.startswith("xiaomi"):
+        result["vision"] = os.getenv("XIAOMI_MODEL") or "Xiaomi-Lens-0"
+    elif provider in ("openai", "gemini"):
+        result["vision"] = os.getenv(provider.upper() + "_MODEL") or "unknown"
+    if provider.endswith("deepseek"):
+        result["synthesis"], result["thinking"] = deepseek_model()
+    return result
+
+
 def draft(
     sample: SampleRecord,
     f: AtomicFacts,
@@ -263,6 +276,7 @@ def draft(
         r
         for r in rag.load("rules")
         if r.get("route_reviewed")
+        and (not r.get("hazard_types") or sample.hazard_type in r["hazard_types"])
         and set(r["required_modalities"]) <= set(f.available_modalities)
         and (rule_ids is None or r["rule_id"] in rule_ids)
     ]
@@ -279,15 +293,7 @@ def draft(
             row["answer"] for row in questions(f.available_modalities, f.physical)
         ],
         "rules": [
-            {
-                k: r[k]
-                for k in (
-                    "rule_id",
-                    "rule_text",
-                    "source_pdf",
-                    "source_section_or_page",
-                )
-            }
+            rag.usable_rule(r, sample.hazard_type, f.available_modalities)
             for r in selected
         ],
     }
@@ -359,7 +365,5 @@ def draft(
         "key": key,
         "mode": mode,
         "simulated": simulated,
-        "rules": {
-            r["rule_id"]: digest(json.dumps(r, sort_keys=True)) for r in selected
-        },
+        "rules": {r["rule_id"]: rag.rule_digest(r) for r in selected},
     }

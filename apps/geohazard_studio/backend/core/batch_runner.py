@@ -14,10 +14,17 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend import db
+from backend.core import cohort_planner as cohorts
 from backend.core.adapters import SCENES, from_line, generic, ingest, scene
 from backend.core.annotations import observe, refresh, set_osm
 from backend.core.hazard_taxonomy import require
-from backend.core.instance_engine import activate, from_png, store_candidate, targets
+from backend.core.instance_engine import (
+    activate,
+    from_png,
+    source_signature,
+    store_candidate,
+    targets,
+)
 from backend.core.leakage_audit import audit_scope
 from backend.core.mask_quality import assess
 from backend.core.model_requests import BudgetStop, segment
@@ -90,7 +97,47 @@ class Dataset(BaseModel):
 
 class Recipe(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    datasets: list[Dataset] = Field(min_length=1, max_length=500)
+    datasets: list[Dataset] = Field(default_factory=list, max_length=500)
+    scope_mode: Literal["datasets", "cohort", "all_active"] = "datasets"
+    cohort_id: str = ""
+    catalog_only: bool = False
+    options: dict = {}
+    source_options: dict[str, dict] = {}
+
+    @model_validator(mode="after")
+    def scope(self):
+        if (
+            self.scope_mode == "datasets"
+            and not self.datasets
+            and not self.catalog_only
+        ):
+            raise ValueError("请指定目录或工作集")
+        if self.scope_mode != "datasets" and self.datasets:
+            raise ValueError("按已入库范围运行时不能同时扫描目录")
+        if (self.scope_mode == "cohort") != bool(self.cohort_id):
+            raise ValueError("工作集与执行范围不一致")
+        if (
+            self.scope_mode != "datasets" or not self.datasets
+        ) and "max_samples" not in self.model_fields_set:
+            self.max_samples = 1000000
+        for opts in [self.options, *self.source_options.values()]:
+            self.policy(opts)
+        return self
+
+    @staticmethod
+    def policy(opts):
+        if set(opts) - {
+            "enable_osm",
+            "mask_policy",
+            "auto_replace_low_quality",
+            "threshold",
+            "max_fragments",
+            "consistency",
+            "provider",
+        }:
+            raise ValueError("已有工作集仅接受处理选项")
+        return Dataset(source="GeoTIFF", **opts)
+
     max_samples: int = Field(default=24, ge=1, le=1000000)
     max_paid_calls: int = Field(default=0, ge=0, le=1000000)
     provider: Literal[
@@ -160,6 +207,24 @@ def create_job(recipe: Recipe) -> str:
         d.root = str(d.base())
         for row in inputs(d, recipe.max_samples - len(items)):
             items.append((job, len(items), json.dumps({"dataset": i, **row})))
+    if recipe.scope_mode != "datasets" or not recipe.datasets:
+        if recipe.scope_mode == "cohort":
+            ids = cohorts.member_ids(recipe.cohort_id)
+        elif recipe.catalog_only:
+            ids = [r["id"] for r in cohorts.candidates() if not r["quality_checked"]]
+        else:
+            rows = cohorts.candidates()
+            if any(not r.get("quality_checked") for r in rows):
+                raise ValueError("请先运行只入库质检，补查旧样本")
+            ids = [
+                r["id"]
+                for r in rows
+                if r["triage_status"] not in BLOCKED
+                and r["review"]["status"] != "Rejected"
+            ]
+        if len(ids) > recipe.max_samples:
+            raise ValueError("范围超过样本上限，请提高上限或另建小集，未截断成员")
+        items = [(job, i, json.dumps({"sid": sid})) for i, sid in enumerate(ids)]
     if not items:
         raise ValueError("没有可用样本")
     with db.connect() as con:
@@ -168,7 +233,8 @@ def create_job(recipe: Recipe) -> str:
             (job, recipe.model_dump_json(), "queued", datetime.now(UTC).isoformat()),
         )
         con.executemany(
-            "insert into batch_job_items(job,seq,input) values(?,?,?)", items
+            "insert into batch_job_items(job,seq,input,sid) values(?,?,?,?)",
+            [(*v, json.loads(v[2]).get("sid")) for v in items],
         )
     return job
 
@@ -247,16 +313,37 @@ def propose(s: SampleRecord, d: Dataset, recipe: Recipe) -> None:
 
 def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
     row = json.loads(item["input"])
-    d = recipe.datasets[row["dataset"]]
     stage = item["stage"]
+    if "sid" in row:
+        s = db.get(row["sid"])
+        d = recipe.policy(
+            {**recipe.options, **recipe.source_options.get(s.source_id or s.source, {})}
+        )
+    else:
+        d = recipe.datasets[row["dataset"]]
+        if stage == 0:
+            s = import_item(d, row)
+            if not db.save(s, "import", {"source": s.source, "job": job}):
+                s = db.get(s.id)
+                if s.split != d.split:
+                    raise ValueError("同一原图被分配至不同划分，已拦截")
+        else:
+            s = db.get(item["sid"])
     if stage == 0:
-        s = import_item(d, row)
-        if not db.save(s, "import", {"source": s.source, "job": job}):
-            s = db.get(s.id)
-            if s.split != d.split:
-                raise ValueError("同一原图被分配至不同划分，已拦截")
         db.check_quality(s)
-        if s.triage_status in BLOCKED or s.reviewed_hash:
+        if (
+            recipe.catalog_only
+            or s.triage_status in BLOCKED
+            or s.review.status == "Rejected"
+        ):
+            return s.id
+        if source_signature(s) != s.source_signature:
+            raise ValueError("源文件发生改变，请重新核对")
+        if (
+            any(db.is_complete(s, c) for c in targets(s))
+            or s.reviewed_hash
+            or "sid" in row
+        ):
             return s.id
         key = f"{s.mask_revision_hash}-{d.max_fragments}-{d.consistency}-{recipe.simulate}"
         cache = WORK / "cache" / f"quality-{key}.json"
@@ -274,24 +361,49 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
             write_json(cache, {"score": s.mask_quality_score, "flags": s.quality_flags})
         db.save(s, "quality", {"score": s.mask_quality_score, "flags": s.quality_flags})
     else:
-        s = db.get(item["sid"])
-        if s.triage_status in BLOCKED or (stage > 1 and pending_mask(s)):
+        if (
+            s.triage_status in BLOCKED
+            or s.review.status == "Rejected"
+            or (stage > 1 and pending_mask(s))
+        ):
+            return s.id
+        done = {code for code in targets(s) if db.is_complete(s, code)}
+        if len(done) == len(targets(s)):
             return s.id
         if s.reviewed_hash and len(targets(s)) == 1:
             return s.id
         if stage == 1:
-            propose(s, d, recipe)
+            if not done and not s.candidate:
+                if (
+                    "sid" in row
+                    and d.consistency
+                    and not s.reviewed_hash
+                    and s.triage_status == "active"
+                    and len(targets(s)) == 1
+                ):
+                    assess(
+                        s,
+                        mask(s),
+                        observed(s),
+                        from_png(s, segment(s, recipe.simulate)["mask"]),
+                        d.max_fragments,
+                    )
+                    db.save(s, "quality", {"flags": s.quality_flags})
+                propose(s, d, recipe)
         elif stage == 2:
             status = (
                 set_osm(s, d.enable_osm)
                 if not (
-                    s.reviewed_hash
+                    done
+                    or s.reviewed_hash
                     or any(h["reviewed_hash"] for h in s.hazard_states.values())
                 )
                 else {"status": s.osm_status}
             )
             current = s.hazard_type
             for code in targets(s):
+                if code in done:
+                    continue
                 activate(s, code)
                 if not s.reviewed_hash:
                     observe(s)
@@ -314,12 +426,10 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
                 return s.id
             current = s.hazard_type
             for code in targets(s):
+                if code in done:
+                    continue
                 activate(s, code)
-                if not s.reviewed_hash and (
-                    not s.review.answers
-                    or s.derived.get("annotations")
-                    and s.derived["annotations"].stale
-                ):
+                if not s.reviewed_hash and s.review.status != "Rejected":
                     refresh(
                         s,
                         d.provider or recipe.provider,
@@ -352,6 +462,16 @@ def status(job: str) -> dict:
         )
         info["total"] = sum(info["progress"].values())
         info["done"] = info["progress"].get(4, 0)
+        info["outcomes"] = dict(
+            con.execute(
+                "select outcome,count(*) from batch_job_items where job=? and outcome!='' group by outcome",
+                (job,),
+            )
+        )
+        info["skipped_already_completed"] = info["outcomes"].get(
+            "skipped_already_completed", 0
+        )
+        info["processed"] = info["outcomes"].get("processed", 0)
         info["failed"] = [
             dict(r)
             for r in con.execute(
@@ -401,10 +521,20 @@ def process(job: str, recipe: Recipe) -> None:
             report = audit_scope(ids)
             write_json(WORK / "jobs" / f"{job}-audit.json", report)
             for sid in report["leaks"]:
+                if recipe.scope_mode != "datasets":
+                    with db.connect() as con:
+                        con.execute(
+                            "update batch_job_items set outcome='conflict',stage=4 where job=? and sid=? and stage<4",
+                            (job, sid),
+                        )
+                    continue
                 s = db.get(sid)
                 if "疑似重复" not in s.quality_flags:
                     s.quality_flags.append("疑似重复")
                     db.save(s, "duplicate", {"matches": report["leaks"][sid]})
+            if recipe.scope_mode != "datasets" and report["leaks"]:
+                last_stage = stage
+                continue
         if stage == 3 and last_stage == 2 and recipe.pause_before_text:
             change_state(
                 job, "paused", "分割与统计已结束。请切换到所选文字服务后继续。"
@@ -414,8 +544,28 @@ def process(job: str, recipe: Recipe) -> None:
             sam.release()
         last_stage = stage
         started = time.monotonic()
+        outcome = ""
         try:
             sid = step(job, recipe, item)
+            if stage == 0:
+                entry = db.get(sid)
+                if recipe.catalog_only:
+                    outcome = "cataloged"
+                elif (
+                    entry.triage_status in BLOCKED or entry.review.status == "Rejected"
+                ):
+                    outcome = "blocked"
+                elif all(db.is_complete(entry, code) for code in targets(entry)):
+                    outcome = "skipped_already_completed"
+            elif stage == 3:
+                entry = db.get(sid)
+                outcome = (
+                    "blocked"
+                    if entry.triage_status in BLOCKED
+                    else "processed"
+                    if all(db.is_complete(entry, c) for c in targets(entry))
+                    else "pending_review"
+                )
             error = ""
         except BudgetStop as exc:
             change_state(job, "budget_stop", str(exc))
@@ -438,8 +588,16 @@ def process(job: str, recipe: Recipe) -> None:
                 (job, stage, elapsed),
             )
             con.execute(
-                "update batch_job_items set sid=?,stage=?,error=?,seconds=seconds+? where job=? and seq=?",
-                (sid, stage if error else stage + 1, error, elapsed, job, item["seq"]),
+                "update batch_job_items set sid=?,stage=?,outcome=?,error=?,seconds=seconds+? where job=? and seq=?",
+                (
+                    sid,
+                    stage if error else 4 if outcome else stage + 1,
+                    outcome,
+                    error,
+                    elapsed,
+                    job,
+                    item["seq"],
+                ),
             )
 
 
@@ -475,7 +633,10 @@ def run(
 
     def worker() -> None:
         try:
-            process(job, Recipe.model_validate(info["recipe"]))
+            # 保持一个空闲连接，避免每次提交后关闭 WAL 并重复写回整个文件。
+            with db.connect() as anchor:
+                anchor.execute("select 1 from batch_jobs limit 1").fetchall()
+                process(job, Recipe.model_validate(info["recipe"]))
         except Exception as exc:
             change_state(job, "interrupted", str(exc)[:400])
             raise

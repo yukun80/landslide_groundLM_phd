@@ -57,3 +57,11 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - backend/api/v3.py 提供 /api/sources 登记、预检和导入，/api/triage 批量处置，/api/hazards 与 /api/templates 维护字典和模板，/api/merge 执行预检或合并。
 - core/adapters/generic.py 和 quality_triage.py 负责配对和复核。core/benchmark_merger.py 复用泄漏检查，维护版本索引。详见[动态接入](incremental.md)。
 - core/hazard_taxonomy.py 与 prompt_templates.py 维护[灾种和提示词](templates.md)。样本表保留图像主键，hazard_states 保存非当前目标的派生内容。版本 3 迁移不重建旧实例。StudioTools 和 TemplateStudio 提供管理界面。
+
+## V4 增量入口
+
+- backend/api/v4.py 扩展原有路由。原有单批次导出与纯文字卡片仍可使用，旧引用计算时忽略缺省空数组。
+- [知识工坊](knowledge-v4.md)由 knowledge_importer 负责目录与表格解析，rag_workshop 管理复核和引用，knowledge_pack 发布可迁移的知识包。前端组件为 KnowledgeMedia。
+- [工作集](cohorts.md)由 cohort_planner 生成固定名单，batch_runner 只补缺项，benchmark_exporter 发布，lineage 记录首次银标。前端组件为 Cohorts。
+- 首次由 V3 打开时自动将旧库、annotations 和 knowledge 备份到 workspace/backups。数据库保留原样本、操作历史和原始实例快照，刷新列表索引，新增 cohort_plans、cohort_members、silver_lineage 及任务处理结果。已有发布通过本地清单和文件校验后才补入历史。
+- 恢复时先停服务，另外保存完整工作区，再将备份中的旧库放进空工作区的 database 并还原对应资料目录。不要将新旧库的日志文件混用。保留外部原始文件和本地配置。
