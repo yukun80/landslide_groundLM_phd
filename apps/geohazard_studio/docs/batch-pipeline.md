@@ -26,6 +26,14 @@ STUDIO_PORT=8766 bash scripts/start_studio.sh
 
 打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
 
+首轮 12 张示例只在独立测试区的导入向导中提供。配置好三个原始目录后也可以单独运行下方命令。程序只处理清单中的原图，跳过待分流和排除项。
+
+```bash
+STUDIO_TEST_PROFILE=demo12 STUDIO_OFFLINE=1 python -m scripts.check_demo
+```
+
+可选的 scripts.check_live 需要同时指定同一测试区和对应服务端口，并配置 SAM-2。示例未全部完成分流时会停止，避免把别的样本当作示例。正式库不能运行这两个示例检查。
+
 ## V4.1 登记目录
 
 - 见[导入向导与数据划分](imports.md)。登记目录在数据源管理、导入向导和任务中心使用同一套配对和划分规则。只入库任务不生成文字，不进入标注批次的合并和导出下拉列表。
@@ -53,7 +61,7 @@ STUDIO_PORT=8766 bash scripts/start_studio.sh
 |B 候选|mask_policy 可取 keep、required 或 candidate。candidate 在缺掩码或得分低于 threshold（默认 0.6）时调用分割服务。refine_sam2 可追加框选精修。|
 |B 替换|默认只存候选。auto_replace_low_quality 需主动开启，候选占比在 0.05%～85% 且置信度不低于 0.7 才可替换。已编辑或已核验的工作层跳过自动替换。|
 |C 统计|浮点高程、形变按各自有效区处理。无坐标记录 skipped_no_crs，有坐标且 enable_osm 关闭记录 disabled_by_config。默认不开启 OSM。|
-|D 文字|全局 provider 可按目录覆盖。只使用已复核且适用的规则，用 rule_ids 指定时最多 12 条。自动起草不替代人工审核。|
+|D 文字|目录可选 local、qwen 或 xiaomi。双模型和 DeepSeek 读图需先入库，再按工作集或全量做文字研判。只使用已复核且适用的规则，用 rule_ids 指定时最多 12 条。自动起草不替代人工审核。|
 
 所有来源先完成同一阶段，再进入下一阶段。每个工作区一次只运行一个批次，单项串行。使用不同模型时选“文字生成前自动暂停”或设 pause_before_text 为 true，停止分割服务、启动视觉服务后继续。独立进程和多个测试区不共享显存调度器。
 
@@ -72,9 +80,11 @@ python -m scripts.run_batch_pipeline retry JOB --items 2 7
 
 同一批次可用 POST /api/jobs、GET /api/jobs/{job} 与 POST /api/jobs/{job}/pause、resume、retry 操作。开始时提交 recipe 字符串。失败项可通过 seq 指定。记录保存在 batch_jobs 和 batch_job_items，统计与响应保存在 cache。jobs 下保留批次排查清单。
 
-## 从银标到金标（原有单批入口）
+历史配方中的 Gemini、OpenAI 和两条本地看图再交给 DeepSeek 写作的流程已停用。含这些选项的任务只能查看，不能继续或重试。请按[当前选项](local-models.md)新建任务，软件不会自动换用其他服务。
 
-1. 完成批次后，在“知识库与导出”选定批次并导出 v1。manifest.json 记为 auto_generated_v1，样本标记 silver 或 bronze。疑似重复进入 leakage_audit.json 的 quarantined。无坐标且无来源证明的低置信样本保留待查。
+## 从银标到金标（按批次）
+
+1. 完成批次后，在“导出与合并 → 批次导出与预览”选定批次并导出 v1。manifest.json 记为 auto_generated_v1，样本标记 silver 或 bronze。疑似重复进入 leakage_audit.json 的 quarantined。无坐标且无来源证明的低置信样本保留待查。
 2. 回到样本库点击“开始核验”。对照原标注，修订后刷新，逐项核验并保存“通过”或“拒答”。无坐标时填写来源区域声明。仅训练集可同步案例，引用的规则和案例须已经复核。
 3. 选择同一批次和对应 v1 快照，导出 v2。只保留核验时实际看到的完整视图。原始数据只读引用，附实例、统计、编号图、审核记录与 sample_id。未核验记录不会升级，过期或缺少依据的入选记录会阻断导出。
 4. 差异报告 v1_to_v2_diff_report.json 以配对样本为分母。删除和替换统计两版间是否发生操作，含随后撤销的操作。文字和拒答按最终内容比较。not_promoted 列出未升级项。

@@ -42,12 +42,13 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 ## 接口及存储
 
-- POST /api/datasets/import 继续处理内置格式与示例。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
+- POST /api/datasets/import 必须指定 source，首轮 demo 仅限独立测试区。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
 - 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
 - [本地联合研判](local-models.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。批量研判按基础草稿、独立观察两阶段及综合四步保存。原图与灾种分别检查当前依据，跳过中途变化的记录。
-- POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
-- GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、benchmark_v1 和 benchmark_v2。旧 reviewed 请求走 v2 校验。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。
+- POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。POST /api/samples/{sid}/recheck 需指定 version，只允许将过期的人工文字校对为当前修订稿。两者均不授予通过状态。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
+- 单张和两种批量流程在请求前与落库前核对人工状态，写入时再比对版本。遇到人工保存、证据或来源变化，旧结果不能覆盖新内容。旧模型配方仍可查询，禁止新建、续跑和重试。
+- GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、benchmark_v1 和 benchmark_v2。旧 reviewed 请求走 v2 校验。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。validity_sources 记录额外有效区引用。用 python -m scripts.verify_export 加压缩包路径可在原图可读时核对来源窗口、有效区与可用的物理统计。
 - 工作区分为 database、cache、knowledge、annotations、exports、logs。测试用 checks 子目录与主库分开。空间校验比较来源编号、整图指纹、光学指纹、近似图像及地理范围。dHash 至多 2 位、pHash 至多 4 位、范围缓冲 0.002 度或中心距不超过 200 米会告警。只覆盖本次输入和配置的参考清单，不能代替独立区域的时间与地理核验。
 
 ## 编辑与一致性

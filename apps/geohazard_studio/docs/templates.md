@@ -16,11 +16,11 @@
 |环节|何时生效|
 |---|---|
 |local_visual_obs|本地视觉直出或双模型中的形态观察|
-|deepseek_synthesis|旧配方的 DeepSeek 文字合成，仅接收文字观察和证据|
-|cloud_vlm_direct|DeepSeek 读取原图和编号图直出，旧配方也可读取编号图|
+|cloud_vlm_direct|经手动确认后由 DeepSeek 读取原图和编号图直出|
 |t1_t4_qa|各模型最终输出的前四项任务|
 |t5_report|各模型最终报告|
 
+- 旧模板中的 deepseek_synthesis 保留在历史配置中供追溯，当前任务不使用此环节。
 - 本地事实模板、已确认的负例与质量拒答使用确定性文字，不产生模型请求。其他模式按样本灾种选择模板。优先使用本灾种的修改，其次使用绑定组，最后使用通用引导。
 - 变量 hazard_name、modalities、atomic_facts、instance_summary、rag_rules 分别表示灾种名称、可用观测、客观事实、实例编号与已核实的适用规则。
 - 出厂模板在 backend/core/default_prompts.json。工作区仅保存 hazard_taxonomy.json 和 prompt_templates.json 中的字典与覆盖项。恢复默认会删除本环节的覆盖正文，回到默认组。旧审核保持原状。

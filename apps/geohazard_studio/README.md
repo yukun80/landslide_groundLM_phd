@@ -20,11 +20,11 @@ bash scripts/start_studio.sh
 - [按配额建小集，再扩全量](docs/cohorts.md)按原图计数，支持续标、按范围发布和追溯多批次银标。
 - [目录接入、隔离审核和增量合并](docs/incremental.md) · [灾种与提示词](docs/templates.md)
 - 同图多灾种共用原图和数据划分，分别核对掩码、观测事实、文字和审核。原图没有掩码时可以先生成候选，已有空掩码先进入隔离区。
-- 在“导出与合并”选择已有目录或清单，预检后生成独立新目录。已有基准保留不动。
+- 在“导出与合并”按工作集、配额、批次或全库打包。也可选择已有目录或清单，预检后生成独立新版本。
 
 ## 标注与导出
 
-- 单例可从“样本库 → 开始核验”进入。框选或手绘后选择“追加为新实例”或“一键替换原始掩码”。修改后用“一键刷新”重新生成统计、编号图和文字，再由审核人保存。
+- 单例可从“样本库 → 开始核验”进入。框选或手绘后选择“追加为新实例”或“一键替换原始掩码”。修改后用“一键刷新”更新统计和编号图。人工文字会保留，逐项校对后可沿用原文或采用建议，再提交核验。
 - 批量起草选“批量任务 → 指定工作集 → 批量研判 · 只处理文字 → 本地双模型联合研判”，预检后启动。按研判进度核对分歧和建议。先导出 v1，人工核验后发布 v2。
 - [操作手册](docs/guide.md) · [工作集与回收站](docs/cohorts.md) · [批处理与版本](docs/batch-pipeline.md) · [本地模型及费用控制](docs/local-models.md) · [数据与接口](docs/design.md)
 - **历史研发验收（沿用内部编号）**  [联合研判](docs/acceptance-report-v42.md) · [登记导入](docs/acceptance-report-v41.md) · [工作集与知识工坊](docs/acceptance-report-v4.md) · [增量合并](docs/acceptance-report-v3.md) · [批量生产](docs/acceptance-report-v2.md) · [原型](docs/acceptance-report.md)
@@ -52,7 +52,7 @@ SAM2_BUILD_CUDA=0 python -m pip install --no-build-isolation '.[sam]'
 
 ## 使用与维护
 
-- [架构回顾与清理清单](docs/architecture-review.md)记录历史设计、已复现的风险及保留范围。已有人工文字时，批量起草请勾选“批量研判 · 只处理文字”。
+- [正式版修复与验证](docs/repair-report-v1.md) · [修复前的架构回顾](docs/architecture-review.md)。单张和两种批量流程都保护人工文字，固定示例只在测试区可用。
 - 完成安装后运行 python -m scripts.check_isolation 和 python -m pytest。浏览器验收额外需要 Playwright 的 Chromium，使用 python tests/browser_v41.py 验证导入，使用 python tests/browser_v4.py 验证工作集。
 - 仅通过标准文件或配置的 HTTP 服务与外部系统交换结果，无训练工程导入依赖。
 - 本地配置保存在 .env，工作数据保存在 workspace/。备份时请同时保留原始文件、标注版本和数据库。
