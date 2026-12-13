@@ -8,6 +8,7 @@ import {
   EditAction,
   Notify,
   pathOf,
+  preferred,
   Sample,
   Settings,
   stale,
@@ -45,7 +46,7 @@ export function Desk(props: DeskProps) {
     [edited, mark] = useState(false);
   const [geo, locate] = useState<any>(),
     [busy, wait] = useState(""),
-    [provider, choose] = useState(s.provider);
+    [provider, choose] = useState(preferred(config));
   const [simulate, mock] = useState(s.simulated || config.test_profile);
   const p = pathOf(s),
     expired = stale(s);
@@ -108,27 +109,25 @@ export function Desk(props: DeskProps) {
     });
   }
   function refresh() {
-    if (edited && !confirm("将替换表单中的未保存文字，继续？")) return;
-    if (
-      ["Approved", "Abstain"].includes(s.review.status) &&
-      !confirm("重新生成将保留历史文字，并要求重新审核。继续？")
-    )
+    if (edited) {
+      notify("请先保存人工修订，再生成对照建议", true);
       return;
+    }
+    if (["Approved", "Abstain"].includes(s.review.status)) {
+      notify("已核验，请先保存为修订中", true);
+      return;
+    }
     if (
       !simulate &&
-      ["gemini", "openai", "qwen_deepseek", "xiaomi_deepseek"].includes(
-        provider,
-      ) &&
+      provider === "deepseek_vision" &&
       !confirm(
-        provider.endsWith("deepseek")
-          ? "仅发送文字观察与事实给 DeepSeek，按额度计费。"
-          : "将编号图和事实发往云端视觉服务，按额度计费。",
+        "将向 DeepSeek 发送本张光学图、编号及辅助图层、提示词和观测事实，按量计费。确认发送？",
       )
     )
       return;
     run("刷新统计与文字", async () => {
       try {
-        await api(
+        const result = await api<{ outcome: string }>(
           p +
             "/refresh?revision=" +
             s.revision +
@@ -137,11 +136,17 @@ export function Desk(props: DeskProps) {
             "&provider=" +
             provider +
             "&simulate=" +
-            simulate,
+            simulate +
+            "&confirm_upload=" +
+            (provider === "deepseek_vision"),
           "POST",
         );
         mark(false);
-        notify("统计、编号图与文字已刷新，请重新核验");
+        notify(
+          result.outcome === "suggested"
+            ? "已保留人工文字，请对照新建议"
+            : "草稿已生成，请逐项核验",
+        );
       } finally {
         await reload();
       }

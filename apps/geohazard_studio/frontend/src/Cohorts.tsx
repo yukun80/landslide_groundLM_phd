@@ -1,12 +1,23 @@
 import { useState, useEffect } from "react";
 import { Layers, LockKeyhole, Download, ScanSearch } from "lucide-react";
-import { api, Notify, labels } from "./api";
+import {
+  api,
+  checkCohortVersion,
+  cohortCompatible,
+  cohortUpdate,
+  Notify,
+  labels,
+} from "./api";
+import { CohortLibrary } from "./CohortLibrary";
 import type { ToolProps } from "./StudioTools";
 
 export type Cohort = {
   cohort_id: string;
   name: string;
   total: number;
+  revision: number;
+  created: string;
+  drafted: number;
   reviewed: number;
   blocked: number;
   recipe: { seed: number };
@@ -24,6 +35,12 @@ type Quota = {
   splits: string[];
   shortfall_policy: string;
   prefer_quality: boolean;
+  positive_only?: boolean;
+  aim_80_10_10?: boolean;
+  guard_training?: boolean;
+  balance_prefix?: boolean;
+  within_cohort?: string;
+  exclude_cohort?: string;
 };
 const initial: Quota = {
   name: "dev_500",
@@ -54,10 +71,12 @@ function PlanForm({
   notify,
   onCreate,
   plans,
+  compatible,
 }: {
   notify: Notify;
   onCreate?: () => void;
   plans: Cohort[];
+  compatible: boolean;
 }) {
   const [sources, setSources] = useState<Source[]>([]),
     [p, setPlan] = useState(initial),
@@ -72,6 +91,25 @@ function PlanForm({
     quota = editing ? p.mode === "quota_subset" : scope === "quota_subset";
   const sum = Object.values(p.quotas).reduce((a, b) => a + b, 0),
     percent = p.quota_type === "percent";
+  const unavailable = (id?: string) =>
+    !!id && !plans.some((c) => c.cohort_id === id);
+  const missingReference =
+    quota && (unavailable(p.within_cohort) || unavailable(p.exclude_cohort));
+  const needsCohort =
+    editing ||
+    scope === "cohort" ||
+    (quota && !!(p.within_cohort || p.exclude_cohort));
+  const blocked = needsCohort && !compatible;
+  const planVersions = plans
+    .map((c) => c.cohort_id + "-" + c.revision)
+    .join(",");
+  useEffect(() => {
+    show(undefined);
+    if (unavailable(cohort)) {
+      pick("");
+      notify("导出工作集已移除，请重新选择并预演", true);
+    }
+  }, [planVersions, compatible]);
   const valid =
     !quota ||
     (p.target_total > 0 &&
@@ -88,12 +126,28 @@ function PlanForm({
   }
   const names = Object.fromEntries(sources.map((s) => [s.key, s.name]));
   const unchecked = sources.reduce((n, r) => n + r.unchecked, 0);
+  // 异步预演返回前可能切换了范围，旧结果不可用于确认新范围。
+  const previewKey = JSON.stringify([
+    scope,
+    cohort,
+    mode,
+    missing,
+    p,
+    planVersions,
+  ]);
   async function submit(commit: boolean) {
     wait(true);
     try {
+      if (needsCohort) await checkCohortVersion();
       if (editing) {
-        const spec = quota ? p : { ...p, target_total: 0, quotas: {} };
-        if (!commit) show(await api("/cohorts/preview", "POST", spec));
+        const spec = quota
+          ? p
+          : { name: p.name, mode: p.mode, seed: p.seed, splits: p.splits };
+        if (!commit)
+          show({
+            ...(await api("/cohorts/preview", "POST", spec)),
+            previewKey,
+          });
         else {
           await api(
             "/cohorts?fingerprint=" + preview.fingerprint,
@@ -115,7 +169,7 @@ function PlanForm({
         });
         if (commit) output(r);
         else {
-          show(r);
+          show({ ...r, previewKey });
           output(undefined);
         }
       }
@@ -343,96 +397,198 @@ function PlanForm({
             />
             优先抽取非空、高质量的原始掩码
           </label>
+          <details>
+            <summary>划分与备用样本</summary>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={!!p.positive_only}
+                onChange={(e) => change({ positive_only: e.target.checked })}
+              />
+              仅选原始和当前掩码均非空的正常图像
+            </label>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={!!p.guard_training}
+                onChange={(e) => change({ guard_training: e.target.checked })}
+              />
+              验证和测试排除历史训练图（含已重新划分的来源）
+            </label>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={!!p.aim_80_10_10}
+                onChange={(e) => change({ aim_80_10_10: e.target.checked })}
+              />
+              各来源尽量接近训练 80% / 验证 10% / 测试 10%
+            </label>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={!!p.balance_prefix}
+                onChange={(e) => change({ balance_prefix: e.target.checked })}
+              />
+              按首个下划线前的区域名均衡抽取
+            </label>
+            <label>
+              从工作集内抽样
+              <select
+                value={p.within_cohort || ""}
+                onChange={(e) => change({ within_cohort: e.target.value })}
+              >
+                {unavailable(p.within_cohort) && (
+                  <option disabled value={p.within_cohort}>
+                    已移除，请重新选择
+                  </option>
+                )}
+                <option value="">全库</option>
+                <CohortOptions plans={plans} />
+              </select>
+            </label>
+            <label>
+              排除工作集
+              <select
+                value={p.exclude_cohort || ""}
+                onChange={(e) => change({ exclude_cohort: e.target.value })}
+              >
+                {unavailable(p.exclude_cohort) && (
+                  <option disabled value={p.exclude_cohort}>
+                    已移除，请重新选择
+                  </option>
+                )}
+                <option value="">不排除</option>
+                <CohortOptions plans={plans} />
+              </select>
+            </label>
+          </details>
         </>
       )}
+      {missingReference && (
+        <p role="alert" className="danger">
+          抽样条件中的工作集已移除，请展开“划分与备用样本”重新选择。
+        </p>
+      )}
+      {blocked && !editing && (
+        <p role="alert" className="danger">
+          {cohortUpdate}
+        </p>
+      )}
       <button
-        disabled={busy || !valid || (!editing && scope === "cohort" && !cohort)}
+        disabled={
+          busy ||
+          blocked ||
+          !valid ||
+          missingReference ||
+          (!editing && scope === "cohort" && (!cohort || unavailable(cohort)))
+        }
         onClick={() => submit(false)}
       >
         <ScanSearch />
         {busy ? "正在核对…" : editing ? "预演抽样" : "预演导出"}
       </button>
-      {preview && (
-        <div className="preview">
-          {preview.sources && (
-            <div className="tableWrap">
-              <table>
-                <thead>
-                  <tr>
-                    {["来源", "可用", "目标", "预计", "缺口", "补入"].map(
-                      (h) => (
-                        <th key={h}>{h}</th>
+      {preview?.previewKey === previewKey &&
+        !blocked &&
+        !missingReference &&
+        !(scope === "cohort" && unavailable(cohort)) && (
+          <div className="preview">
+            {preview.sources && (
+              <div className="tableWrap">
+                <table>
+                  <thead>
+                    <tr>
+                      {["来源", "可用", "目标", "预计", "缺口", "补入"].map(
+                        (h) => (
+                          <th key={h}>{h}</th>
+                        ),
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(preview.sources).map(
+                      ([key, v]: [string, any]) => (
+                        <tr key={key}>
+                          <td>{names[key] || key}</td>
+                          <td>{v.available}</td>
+                          <td>{v.target}</td>
+                          <td>{v.selected}</td>
+                          <td>{v.shortage}</td>
+                          <td>{v.redistributed}</td>
+                        </tr>
                       ),
                     )}
-                  </tr>
-                </thead>
-                <tbody>
-                  {Object.entries(preview.sources).map(
-                    ([key, v]: [string, any]) => (
-                      <tr key={key}>
-                        <td>{names[key] || key}</td>
-                        <td>{v.available}</td>
-                        <td>{v.target}</td>
-                        <td>{v.selected}</td>
-                        <td>{v.shortage}</td>
-                        <td>{v.redistributed}</td>
-                      </tr>
-                    ),
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-          <b>
-            {preview.selected ?? preview.images} 张原图 · {preview.tasks}{" "}
-            个灾种任务
-          </b>
-          {editing && (
-            <p>
-              预计最多生成 {preview.max_text_calls}{" "}
-              份模型文字。双模型每份最多一次本地观察和一次付费合成。分割与精修另计。
-            </p>
-          )}
-          {preview.ignored && (
-            <p>
-              已排除 {preview.ignored.excluded_invalid || 0} · 待分流{" "}
-              {preview.ignored.quarantined || 0} · 疑似重复{" "}
-              {preview.ignored.duplicate || 0}
-            </p>
-          )}
-          {preview.shortage > 0 && (
-            <p className="danger">
-              仍缺 {preview.shortage} 张，请调整目标或比例。
-            </p>
-          )}
-          {!editing && (
-            <p>
-              缺首次银标 {preview.missing_silver || 0}{" "}
-              条。发布时还会核对引用和隔离情况。
-            </p>
-          )}
-          <button
-            className="primary"
-            disabled={
-              busy ||
-              preview.can_lock === false ||
-              (!editing &&
-                (!preview.tasks ||
-                  (mode === "benchmark_v2" && preview.missing_silver > 0)))
-            }
-            onClick={() => submit(true)}
-          >
-            {editing ? (
-              <>
-                <LockKeyhole />
-                锁定工作集
-              </>
-            ) : (
-              "确认导出"
+                  </tbody>
+                </table>
+              </div>
             )}
-          </button>
-        </div>
-      )}
+            <b>
+              {preview.selected ?? preview.images} 张原图 · {preview.tasks}{" "}
+              个灾种任务
+            </b>
+            {editing && (
+              <p>
+                预计最多生成 {preview.max_text_calls}{" "}
+                份模型文字。双模型每份最多一次本地观察和一次付费合成。分割与精修另计。
+              </p>
+            )}
+            {preview.split_percent && (
+              <p>
+                {["train", "val", "test"]
+                  .map(
+                    (k) =>
+                      labels[k] +
+                      " " +
+                      (preview.split_distribution[k] || 0) +
+                      " 张（" +
+                      Number(preview.split_percent[k].toFixed(2)) +
+                      "%）",
+                  )
+                  .join(" · ")}
+              </p>
+            )}
+            {preview.ignored && (
+              <p>
+                已排除 {preview.ignored.excluded_invalid || 0} · 待分流{" "}
+                {preview.ignored.quarantined || 0} · 疑似重复{" "}
+                {preview.ignored.duplicate || 0} · 旧训练图{" "}
+                {preview.ignored.training_key || 0} · 非正例候选{" "}
+                {preview.ignored.nonpositive || 0} · 工作集排除{" "}
+                {preview.ignored.reserved || 0}
+              </p>
+            )}
+            {preview.shortage > 0 && (
+              <p className="danger">
+                仍缺 {preview.shortage} 张，请调整目标或比例。
+              </p>
+            )}
+            {!editing && (
+              <p>
+                缺首次银标 {preview.missing_silver || 0}{" "}
+                条。发布时还会核对引用和隔离情况。
+              </p>
+            )}
+            <button
+              className="primary"
+              disabled={
+                busy ||
+                preview.can_lock === false ||
+                (!editing &&
+                  (!preview.tasks ||
+                    (mode === "benchmark_v2" && preview.missing_silver > 0)))
+              }
+              onClick={() => submit(true)}
+            >
+              {editing ? (
+                <>
+                  <LockKeyhole />
+                  锁定工作集
+                </>
+              ) : (
+                "确认导出"
+              )}
+            </button>
+          </div>
+        )}
       {result && (
         <div className="preview">
           <b>
@@ -450,23 +606,31 @@ function PlanForm({
   );
 }
 export function Cohorts({ config, notify, reload, reviewCohort }: ToolProps) {
+  function changed() {
+    reload();
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel("studio-cohorts");
+      channel.postMessage("reload");
+      channel.close();
+    }
+  }
   return (
     <div className="toolLayout">
-      <section>
-        <h3>已锁定工作集</h3>
-        <p>成员锁定后不会自动更换。新增图像可在全量补标时处理。</p>
-        {config.cohorts.map((c) => (
-          <div className="preview" key={c.cohort_id}>
-            <b>{c.name}</b>
-            <p>
-              已核验 {c.reviewed} / {c.total} 张 · 待分流或排除 {c.blocked} 张
-            </p>
-            <small>{c.cohort_id}</small>
-            <button onClick={() => reviewCohort(c.cohort_id)}>查看成员</button>
-          </div>
-        ))}
-      </section>
-      <PlanForm plans={config.cohorts} notify={notify} onCreate={reload} />
+      <CohortLibrary
+        config={config}
+        reload={reload}
+        changed={(message) => {
+          changed();
+          notify(message);
+        }}
+        reviewCohort={reviewCohort}
+      />
+      <PlanForm
+        plans={config.cohorts}
+        compatible={cohortCompatible(config)}
+        notify={notify}
+        onCreate={changed}
+      />
     </div>
   );
 }
@@ -474,5 +638,11 @@ export function ScopeExport({
   config,
   notify,
 }: Pick<ToolProps, "config" | "notify">) {
-  return <PlanForm notify={notify} plans={config.cohorts} />;
+  return (
+    <PlanForm
+      notify={notify}
+      plans={config.cohorts}
+      compatible={cohortCompatible(config)}
+    />
+  );
 }

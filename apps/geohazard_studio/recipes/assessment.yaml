@@ -1,0 +1,7 @@
+# 在工作集管理中复制工作集编号。预检仅统计，不运行模型。
+scope_mode: cohort
+cohort_id: REPLACE_WITH_COHORT_ID
+assessment_only: true
+provider: dual_local
+max_paid_calls: 0
+regenerate: false

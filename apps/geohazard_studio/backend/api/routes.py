@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend import db
-from backend.core import annotations
+from backend.core import annotations, assessment, local_runtime
 from backend.core import batch_runner as batch
 from backend.core import osm_gis_engine as gis
 from backend.core import rag_workshop as rag
@@ -62,6 +62,7 @@ class RecipeBody(BaseModel):
 @router.get("/settings")
 def settings() -> dict:
     return {
+        "cohort_api_version": 2,
         "offline": offline(),
         "adapters": ImportRequest.model_json_schema()["properties"]["source"]["enum"],
         "adapter_roots": {
@@ -76,14 +77,23 @@ def settings() -> dict:
             for k in ["GDCLD_ROOT", "MULTI_ROOT", "GVLM_ROOT", "IMPORT_ROOT"]
         },
         "deepseek": deepseek_model(),
+        "assessment_version": 1,
+        "managed_models": local_runtime.managed(),
+        "interactive_limit": int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
         "providers": {
             "local": True,
             "gemini": bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL"))
             and not offline(),
             "openai": bool(os.getenv("OPENAI_BASE_URL") and os.getenv("OPENAI_MODEL"))
             and not offline(),
-            "xiaomi": bool(os.getenv("XIAOMI_LENS_URL")),
-            "qwen": bool(os.getenv("QWEN_BASE_URL")),
+            "xiaomi": local_runtime.available("XIAOMI"),
+            "qwen": local_runtime.available("QWEN"),
+            "dual_local": all(
+                local_runtime.available(kind) for kind in ("QWEN", "XIAOMI")
+            ),
+            "deepseek_vision": bool(os.getenv("DEEPSEEK_API_KEY"))
+            and not offline()
+            and deepseek_model()[0] == "deepseek-flash",
             "qwen_deepseek": bool(
                 os.getenv("QWEN_BASE_URL") and os.getenv("DEEPSEEK_API_KEY")
             )
@@ -122,7 +132,9 @@ def samples(
     status: str = "",
     layer: str = "",
     area: Literal["", "0", "1", "2"] = "",
-    quality: Literal["", "hard", "warning", "stale", "risk", "pending"] = "",
+    quality: Literal[
+        "", "hard", "warning", "stale", "risk", "pending", "historical"
+    ] = "",
     q: str = "",
     sort: Literal["risk", "created"] = "risk",
     job: str = "",
@@ -131,6 +143,7 @@ def samples(
     hazard: str = "",
     old_template: bool = False,
     cohort_id: str = "",
+    drafting: str = "",
 ) -> dict:
     return db.page(
         page,
@@ -148,6 +161,7 @@ def samples(
         hazard,
         old_template,
         cohort_id,
+        drafting,
     )
 
 
@@ -218,7 +232,8 @@ def model_sample(sid: str) -> SampleRecord:
 
 @router.post("/sam2/encode")
 def encode(prompt: Prompt) -> dict:
-    return sam.encode(model_sample(prompt.id))
+    with local_runtime.segmentation_slot():
+        return sam.encode(model_sample(prompt.id))
 
 
 @router.post("/sam2/predict")
@@ -228,7 +243,8 @@ def predict(prompt: Prompt, simulate: bool = False) -> dict:
         result = segment(s, True, prompt.points, prompt.box)
         result.update(device="simulation", predict_ms=0, cache="offline")
     else:
-        result = sam.predict(s, prompt)
+        with local_runtime.segmentation_slot():
+            result = sam.predict(s, prompt)
     result["candidate"] = store_candidate(
         s, result["mask"], "sam2", result["score"], simulate
     )
@@ -275,6 +291,8 @@ def generate(
     sid: str,
     provider: Literal[
         "local",
+        "dual_local",
+        "deepseek_vision",
         "qwen",
         "xiaomi",
         "qwen_deepseek",
@@ -283,6 +301,7 @@ def generate(
         "openai",
     ] = "local",
     simulate: bool = False,
+    confirm_upload: bool = False,
     revision: int | None = None,
     version: int | None = None,
 ) -> dict:
@@ -291,7 +310,24 @@ def generate(
         version is not None and version != s.version
     ):
         raise ValueError("标注已更新")
+    if provider == "deepseek_vision" and not simulate and not confirm_upload:
+        raise ValueError("请先确认发送图片和提示词")
+    if provider in assessment.PROVIDERS:
+        if s.review.status in ("Approved", "Abstain"):
+            raise ValueError("已核验，请先显式改为修订中")
+        return assessment.single(s, provider, simulate)
     return annotations.refresh(s, provider, simulate)
+
+
+@router.post("/samples/{sid}/adopt")
+def adopt(sid: str, version: int):
+    return assessment.adopt(db.get(sid), version)
+
+
+@router.post("/jobs/preview")
+def preview_job(body: RecipeBody):
+    recipe = batch.parse(body.recipe, preview=True)
+    return batch.preview_assessment(recipe)
 
 
 @router.get("/knowledge")
@@ -321,18 +357,19 @@ def remove(kind: str, identifier: str) -> dict:
 
 @router.post("/jobs")
 def start_job(body: RecipeBody) -> dict:
-    job = batch.create_job(batch.parse(body.recipe))
-    batch.run(job, background=True)
+    job = batch.run(batch.parse(body.recipe), background=True)
     return batch.status(job)
 
 
 @router.get("/jobs")
-def jobs() -> list[dict]:
+def jobs(annotations_only: bool = False) -> list[dict]:
     with db.connect() as con:
         return [
             dict(row)
             for row in con.execute(
-                "select id,state,created from batch_jobs order by created desc limit 100"
+                """select id,state,created from batch_jobs where (?=0 or coalesce(json_extract(recipe,'$.catalog_only'),0)=0)
+                order by created desc limit 100""",
+                (annotations_only,),
             )
         ]
 
@@ -354,11 +391,7 @@ def update_job(
     else:
         retry = None
         if action == "retry":
-            retry = (
-                [seq]
-                if seq is not None
-                else [r["seq"] for r in batch.status(job)["failed"]]
-            )
+            retry = [seq] if seq is not None else batch.failures(job)
         batch.run(job, retry, True, max_paid_calls)
     return batch.status(job)
 

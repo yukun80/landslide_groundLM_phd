@@ -3,6 +3,7 @@
 import json
 import uuid
 from collections import Counter
+from decimal import Decimal
 from glob import escape
 from pathlib import Path
 from typing import Literal
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rasterio.errors import RasterioError
 
 from backend import db
+from backend.core import source_plan
 from backend.core.adapters import create
 from backend.core.hazard_taxonomy import require
 from backend.core.quality_triage import Thresholds
@@ -34,6 +36,12 @@ class Source(BaseModel):
     hazard_type: str = "landslide"
     class_map: dict[int, str] = {}
     split: Literal["train", "val", "test"] = "train"
+    split_mode: Literal["uniform", "manifest", "ratio"] = "uniform"
+    split_manifest: str = ""
+    review_manifest: str = ""
+    ratios: tuple[float, float, float] = (80, 10, 10)
+    seed: int = 42
+    preserve_train: bool = True
     declaration: SourceDeclaration | None = None
     thresholds: Thresholds = Thresholds()
 
@@ -45,6 +53,13 @@ class Source(BaseModel):
             raise ValueError("类别像元值须为正整数，0 保留为背景")
         for label in {self.hazard_type, *self.class_map.values()}:
             require(label)
+        if self.split_mode == "manifest" and not self.split_manifest:
+            raise ValueError("请提供划分清单或目录")
+        if self.split_mode == "ratio" and (
+            not all(0 <= v <= 100 for v in self.ratios)
+            or sum(Decimal(str(v)) for v in self.ratios) != 100
+        ):
+            raise ValueError("训练、验证、测试比例须为非负数且合计 100%")
         if self.declaration and (
             self.declaration.source != self.name or self.declaration.split != self.split
         ):
@@ -161,10 +176,12 @@ def scan(source: Source):
 
 
 def preview(source: Source) -> dict:
+    rows = list(scan(source))
+    summary = source_plan.prepare(source, rows)
     counts = Counter()
     examples = []
     base = source.base()
-    for item in scan(source):
+    for item in rows:
         paths = item["paths"]
         counts.update(paths.keys())
         try:
@@ -176,6 +193,7 @@ def preview(source: Source) -> dict:
         if len(examples) < 6:
             examples.append(paths)
     return {
+        **summary,
         "images": counts["RGB"],
         "masks": counts["mask"],
         "crs": counts["crs"],
@@ -185,8 +203,18 @@ def preview(source: Source) -> dict:
     }
 
 
-def sample(source: Source, paths: dict, identifier: str = "") -> SampleRecord:
-    s = create(source.name, paths["RGB"], source.split, source.base(), paths)
+def sample(
+    source: Source,
+    paths: dict,
+    identifier: str = "",
+    split: str = "",
+    history: dict | None = None,
+) -> SampleRecord:
+    s = create(source.name, paths["RGB"], split or source.split, source.base(), paths)
+    if history:
+        s.historical_review = history
+        s.image_flags.append("historical_review")
+        s.triage_status = "quarantined"
     s.source_id = identifier
     s.hazard_type = source.hazard_type
     s.hazard_types = [source.hazard_type]
@@ -198,6 +226,7 @@ def sample(source: Source, paths: dict, identifier: str = "") -> SampleRecord:
     if (
         not s.footprint
         and source.declaration
+        and source.declaration.split == s.split
         and s.key.startswith(source.declaration.prefix)
     ):
         s.declaration = source.declaration

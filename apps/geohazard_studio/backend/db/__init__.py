@@ -31,7 +31,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 4:
+        if version > 5:
             raise ValueError("此工作区由更高版本创建")
         legacy = (
             not version
@@ -39,11 +39,11 @@ def init() -> None:
                 "select 1 from sqlite_master where name='samples'"
             ).fetchone()
         )
-        if legacy or version in (1, 2, 3):
+        if legacy or version in (1, 2, 3, 4):
             base = (
                 WORK
                 / "backups"
-                / datetime.now(UTC).strftime("before-v4-%Y%m%d-%H%M%S-%f")
+                / datetime.now(UTC).strftime("before-v5-%Y%m%d-%H%M%S-%f")
             )
             base.mkdir(parents=True)
             backup = sqlite3.connect(base / DB.name)
@@ -73,6 +73,10 @@ def init() -> None:
         CREATE TABLE IF NOT EXISTS calls(key TEXT PRIMARY KEY, job TEXT,state TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS declarations(source TEXT,split TEXT,prefix TEXT,record TEXT,PRIMARY KEY(source,split,prefix));
         CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT UNIQUE, record TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS source_assignments(
+            path TEXT PRIMARY KEY, source_id TEXT NOT NULL, split TEXT NOT NULL,
+            history TEXT NOT NULL, fresh INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS catalog_rgb ON catalog(json_extract(signature,'$.path'));
         CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,job TEXT,manifest_hash TEXT);
         """)
         if version < 4:
@@ -124,7 +128,36 @@ def init() -> None:
             from backend.core.lineage import migrate_releases
 
             migrate_releases(con)
-            con.execute("PRAGMA user_version=4")
+        if version < 5:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            # 旧表的全局名称唯一约束无法直接移除，保留成员引用和原有顺序。
+            if not any(
+                col["name"] == "deleted_at"
+                for col in con.execute("pragma table_info(cohort_plans)")
+            ):
+                con.execute("""CREATE TABLE cohort_plans_new(
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, created TEXT, recipe TEXT,
+                    preview TEXT, deleted_at TEXT, revision INTEGER NOT NULL DEFAULT 0)""")
+                con.execute("""INSERT INTO cohort_plans_new(rowid,id,name,created,recipe,preview)
+                    SELECT rowid,id,name,created,recipe,preview FROM cohort_plans""")
+                con.execute("DROP TABLE cohort_plans")
+                con.execute("ALTER TABLE cohort_plans_new RENAME TO cohort_plans")
+            con.execute("""CREATE UNIQUE INDEX IF NOT EXISTS active_cohort_name
+                ON cohort_plans(name) WHERE deleted_at IS NULL""")
+            con.execute("""CREATE TABLE IF NOT EXISTS cohort_events(
+                cohort_id TEXT,revision INTEGER,changed TEXT,action TEXT,name TEXT,
+                PRIMARY KEY(cohort_id,revision))""")
+            con.execute("PRAGMA user_version=5")
+
+
+def active_cohort(con: sqlite3.Connection, cohort_id: str) -> sqlite3.Row:
+    row = con.execute("SELECT * FROM cohort_plans WHERE id=?", (cohort_id,)).fetchone()
+    if not row:
+        raise ValueError("工作集不存在，请重新选择")
+    if row["deleted_at"]:
+        raise ValueError("工作集已移入回收站，请先恢复或重新选择")
+    return row
 
 
 def history_init(con: sqlite3.Connection, s: SampleRecord, original: str) -> None:
@@ -174,6 +207,55 @@ def is_complete(s: SampleRecord, code: str, reviewed: bool = False) -> bool:
     )
 
 
+def draft_state(data):
+    active = single_state(data)
+    if not data.get("hazard_states"):
+        return active
+    states = {
+        active,
+        *(
+            single_state(data["hazard_states"].get(code, {}))
+            for code in data.get("hazard_types", [])
+            if code != data.get("hazard_type")
+        ),
+    }
+    return next(
+        key
+        for key in (
+            "suggested",
+            "stale",
+            "disputed",
+            "empty",
+            "manual",
+            "template",
+            "ready",
+            "verified",
+        )
+        if key in states
+    )
+
+
+def single_state(data):
+    review = data.get("review", {})
+    result = data.get("assessment", {})
+    if result.get("proposal"):
+        return "suggested"
+    if any(
+        data.get("derived", {}).get(key, {}).get("stale")
+        for key in ("annotations", "atomic_facts", "som_preview")
+    ):
+        return "stale"
+    if review.get("status") in ("Approved", "Abstain"):
+        return "verified"
+    if data.get("manual_text"):
+        return "manual"
+    if result.get("differences"):
+        return "disputed"
+    if not review.get("answers"):
+        return "empty"
+    return "template" if data.get("text_pipeline_mode") == "template" else "ready"
+
+
 def index(con: sqlite3.Connection, s: SampleRecord) -> None:
     summary = s.model_dump(
         include={
@@ -203,11 +285,26 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "quality_metrics",
             "quality_reason",
             "image_flags",
+            "historical_review",
             "source_id",
             "prompt_components",
             "prompt_template_id",
             "prompt_template_version",
         }
+    )
+    summary["drafting"] = draft_state(
+        s.model_dump(
+            include={
+                "hazard_type",
+                "hazard_types",
+                "hazard_states",
+                "review",
+                "assessment",
+                "manual_text",
+                "text_pipeline_mode",
+                "derived",
+            }
+        )
     )
     summary["prompts"] = {
         code: state.get("prompt_components", {})
@@ -254,6 +351,7 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "declaration",
         }
     )
+    sig["source_id"] = s.source_id
     sig["path"] = s.paths.get("RGB")
     con.execute(
         "INSERT OR REPLACE INTO catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -424,6 +522,7 @@ def page(
     hazard: str = "",
     old_template: bool = False,
     cohort_id: str = "",
+    drafting: str = "",
 ) -> dict:
     clauses = []
     params = []
@@ -434,6 +533,16 @@ def page(
     if cohort_id:
         clauses.append("id IN (select sid from cohort_members where cohort_id=?)")
         params.append(cohort_id)
+    in_progress = """id in (select i.sid from batch_job_items i join batch_jobs j on i.job=j.id
+         where j.state='running' and json_extract(j.recipe,'$.assessment_only')=1 and i.stage<4 and i.error='')"""
+    if drafting == "running":
+        clauses.append(in_progress)
+    elif drafting:
+        clauses.append("not " + in_progress)
+        clauses.append(
+            """coalesce(json_extract(summary,'$.drafting'),(select draft_state(record) from samples s where s.id=catalog.id))=?"""
+        )
+        params.append(drafting)
     if triage:
         clauses.append("json_extract(summary,'$.triage_status')=?")
         params.append(triage)
@@ -460,6 +569,7 @@ def page(
     if quality:
         clauses.append(
             {
+                "historical": "json_extract(summary,'$.historical_review.id') is not null",
                 "hard": "hard=1",
                 "warning": "warning=1",
                 "stale": "stale=1",
@@ -474,7 +584,13 @@ def page(
             from backend.core.prompt_templates import outdated_filter
 
             con.create_function("outdated", 1, outdated_filter())
+        if drafting:
+            con.create_function(
+                "draft_state", 1, lambda record: draft_state(json.loads(record))
+            )
         con.execute("begin")
+        if cohort_id:
+            active_cohort(con, cohort_id)
         counts = dict(
             con.execute(
                 """SELECT count(*) total,count(*) FILTER (WHERE status IN ('Approved','Abstain')) passed,
@@ -491,13 +607,26 @@ def page(
             if cohort_id
             else con.execute("select source,count(*) from catalog group by source")
         )
-        items = [
-            json.loads(row[0])
-            for row in con.execute(
-                "SELECT summary" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
-                (*params, page_size, (page - 1) * page_size),
-            )
-        ]
+        items = []
+        for summary, running in con.execute(
+            "select summary,"
+            + in_progress
+            + where
+            + " order by "
+            + order
+            + " limit ? offset ?",
+            (*params, page_size, (page - 1) * page_size),
+        ):
+            entry = json.loads(summary)
+            if running:
+                entry["drafting"] = "running"
+            elif "drafting" not in entry:
+                old = con.execute(
+                    "select record from samples where id=?", (entry["id"],)
+                ).fetchone()
+                if old:
+                    entry["drafting"] = draft_state(json.loads(old[0]))
+            items.append(entry)
     return {
         "page": page,
         "page_size": page_size,

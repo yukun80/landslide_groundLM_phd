@@ -1,5 +1,5 @@
 simulate: false
-provider: qwen_deepseek
+provider: local
 max_samples: 12
 max_paid_calls: 0
 refine_sam2: true

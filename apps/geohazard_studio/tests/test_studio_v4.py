@@ -1,7 +1,9 @@
 """V4 离线验收。隔离测试只使用合成影像、模拟审核人和模拟接口。"""
 
+import fcntl
 import json
 import shutil
+import socket
 from collections import Counter
 from pathlib import Path
 
@@ -26,6 +28,7 @@ from backend.core.quality_triage import Decision
 from backend.main import app
 from backend.schemas import Edit, KnowledgeChunk, Review
 from backend.settings import WORK, digest, file_hash
+from scripts import start_studio
 from scripts.benchmark_cohorts import populate
 
 
@@ -476,3 +479,217 @@ def test_split_protection_and_quality_preference():
     assert chosen[0]["id"] == good.id
     assert report["ignored"]["duplicate"] == 1
     assert "test" not in report["split_distribution"]
+
+
+def lock_plan(name, size, **kwargs):
+    plan = cp.Plan(name=name, target_total=size, quotas={"A": 100}, **kwargs)
+    return cp.create(plan, cp.select(plan)[0]["fingerprint"])["cohort_id"]
+
+
+def test_cohort_version_matches_list_trash_and_preview():
+    populate(12)
+    cid = lock_plan("试做", 3)
+    with TestClient(app) as client:
+        settings = client.get("/api/settings").raise_for_status()
+        assert settings.json()["cohort_api_version"] == 2
+        assert settings.headers["cache-control"] == "no-store"
+        rows = client.get("/api/cohorts").raise_for_status().json()
+        assert rows[0]["created"] and rows[0]["revision"] == rows[0]["drafted"] == 0
+        assert client.get("/api/cohorts/trash").raise_for_status().json() == []
+        preview = client.get(f"/api/cohorts/{cid}/delete-preview").raise_for_status()
+        assert preview.json()["cohort_id"] == cid and preview.json()["fingerprint"]
+        assert preview.headers["cache-control"] == "no-store"
+        missing = client.get("/api/cohorts/unknown/delete-preview")
+        assert missing.status_code == 422 and "不存在" in missing.json()["detail"]
+
+
+def test_startup_checks_port_and_workspace_before_build(monkeypatch, tmp_path):
+    work = tmp_path / "startup"
+    monkeypatch.setattr(start_studio, "WORK", work)
+    before = file_hash(db.DB)
+    monkeypatch.setattr(
+        start_studio, "build_frontend", lambda: pytest.fail("不应更新页面")
+    )
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        monkeypatch.setenv("STUDIO_PORT", str(listener.getsockname()[1]))
+        with pytest.raises(SystemExit, match="已被占用"):
+            start_studio.main()
+        assert not work.exists()
+    monkeypatch.setenv("STUDIO_PORT", "0")
+    (work / "jobs").mkdir(parents=True)
+    with (work / "jobs/studio.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="已有工作台运行"):
+            start_studio.main()
+    assert file_hash(db.DB) == before
+
+
+def test_trash_restores_only_list_and_keeps_references():
+    populate(27)
+    main = lock_plan("开发", 6)
+    pilot = lock_plan("试做", 2, within_cohort=main)
+    reserve = lock_plan("备用", 3, exclude_cohort=main)
+    before = {cid: cp.member_ids(cid) for cid in [main, pilot, reserve]}
+    with TestClient(app) as client:
+        path = "/api/cohorts/" + main
+
+        def preview():
+            return client.get(path + "/delete-preview").raise_for_status().json()
+
+        def remove(info):
+            return client.delete(path, params={"fingerprint": info["fingerprint"]})
+
+        info = preview()
+        assert {r["relation"] for r in info["linked"]} == {"within", "exclude"}
+        assert info["total"] == 6
+        assert remove(info).is_success
+        assert remove(info).status_code == 422
+        assert client.get(path).status_code == 422
+        assert client.get("/api/samples", params={"cohort_id": main}).status_code == 422
+        assert (
+            client.post(
+                "/api/exports",
+                json={"export_scope": "cohort", "cohort_id": main, "preview": True},
+            ).status_code
+            == 422
+        )
+        for field in ["exclude_cohort", "within_cohort"]:
+            assert (
+                client.post(
+                    "/api/cohorts/preview",
+                    json={"target_total": 1, "quotas": {"A": 100}, field: main},
+                ).status_code
+                == 422
+            )
+        assert {r["cohort_id"] for r in client.get("/api/cohorts").json()} == {
+            pilot,
+            reserve,
+        }
+        for cid in [pilot, reserve]:
+            assert cp.member_ids(cid) == before[cid]
+        deleted = client.get("/api/cohorts/trash").json()[0]
+        assert deleted["total"] == 6 and deleted["deleted_at"]
+        other = lock_plan("开发", 1)
+        rev = {"revision": deleted["revision"]}
+        assert client.post(path + "/restore", json=rev).status_code == 422
+        assert client.post(path + "/restore", json={**rev, "name": "原开发"}).is_success
+        assert client.post(path + "/restore", json=rev).status_code == 422
+        assert remove(info).status_code == 422
+        assert (
+            cp.plans(main)[0]["name"] == "原开发"
+            and cp.plans(other)[0]["name"] == "开发"
+        )
+        assert not cp.trash() and cp.member_ids(main) == before[main]
+        assert db.page(1, 40)["total"] == 27
+        assert remove(preview()).is_success
+        assert client.post(path + "/restore", json=rev).status_code == 422
+        assert len(cp.trash()) == 1
+
+
+def test_trash_rechecks_jobs_and_prevents_mutating_retries():
+    populate(12)
+    cid = lock_plan("正在执行", 3)
+    recipe = batch.Recipe(scope_mode="cohort", cohort_id=cid, provider="local")
+    with db.connect() as con:
+        old = cp.deletion_impact(con, cid)
+    job = batch.create_job(recipe)
+    for state in ("queued", "running"):
+        batch.change_state(job, state)
+        with pytest.raises(ValueError, match="暂停"):
+            cp.move_to_trash(cid, old["fingerprint"])
+    batch.change_state(job, "paused")
+    with pytest.raises(ValueError, match="重新确认"):
+        cp.move_to_trash(cid, old["fingerprint"])
+    with db.connect() as con:
+        con.execute(
+            "update batch_job_items set error='failed' where job=? and seq=0", (job,)
+        )
+        fresh = cp.deletion_impact(con, cid)
+    cp.move_to_trash(cid, fresh["fingerprint"])
+    assert batch.status(job)["cohort_unavailable"]
+    for run_job in (
+        lambda: batch.run(job, retry=[0], max_paid_calls=100),
+        lambda: batch.run(recipe),
+    ):
+        with pytest.raises(ValueError, match="回收站"):
+            run_job()
+    assert batch.failures(job) == [0]
+    assert batch.status(job)["state"] == "paused"
+    assert batch.status(job)["recipe"]["max_paid_calls"] == 0
+    cp.restore(cid, cp.Restore(revision=1))
+    assert not batch.status(job)["cohort_unavailable"]
+    assert batch.status(job)["state"] == "paused"
+
+
+def test_archived_pilot_keeps_first_silver_and_current_quality(tmp_path):
+    sample_pool(tmp_path)
+    spec = cp.Plan(name="主集", mode="full_active")
+    main = cp.create(spec, cp.select(spec)[0]["fingerprint"])["cohort_id"]
+    sub = spec.model_copy(update={"name": "试做", "within_cohort": main})
+    pilot = cp.create(sub, cp.select(sub)[0]["fingerprint"])["cohort_id"]
+    run(scope_mode="cohort", cohort_id=pilot)
+    out = scoped(ScopedExport(export_scope="cohort", cohort_id=pilot))
+    archive = WORK / "exports" / (out["id"] + ".zip")
+    signature = file_hash(archive)
+    with db.connect() as con:
+        preview = cp.deletion_impact(con, pilot)
+    assert preview["drafted"] == 3 and preview["jobs"] == {"completed": 1}
+    cp.move_to_trash(pilot, preview["fingerprint"])
+    assert run(scope_mode="cohort", cohort_id=main)["processed"] == 0
+    for sample in db.records():
+        for code in targets(sample):
+            activate(sample, code)
+            ann.review(
+                sample,
+                Review(
+                    status="Approved", reviewer="验收", answers=sample.review.answers
+                ),
+            )
+    gold = scoped(
+        ScopedExport(mode="benchmark_v2", export_scope="cohort", cohort_id=main)
+    )
+    assert gold["silver_parents"] == {out["id"]: 4}
+    assert gold["cohort_overlap"] == {main: 3}
+    assert gold["archived_cohort_overlap"] == {pilot: 3}
+    assert file_hash(archive) == signature
+    s = db.records()[1]
+    s.triage_status = "excluded_invalid"
+    db.save(s, "triage", {})
+    cp.restore(pilot, cp.Restore(revision=1))
+    assert db.get(s.id).triage_status == "excluded_invalid"
+    assert cp.plans(pilot)[0]["blocked"] == 1
+
+
+def test_upgrade_from_v4_keeps_original_members_and_trash():
+    populate(18)
+    key = lock_plan("开发", 5)
+    before = cp.member_ids(key)
+    with db.connect() as con:
+        con.executescript("""
+        CREATE TABLE legacy_cohorts(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,created TEXT,recipe TEXT,preview TEXT);
+        INSERT INTO legacy_cohorts SELECT id,name,created,recipe,preview FROM cohort_plans;
+        DROP TABLE cohort_plans;
+        ALTER TABLE legacy_cohorts RENAME TO cohort_plans;
+        DROP TABLE cohort_events;
+        PRAGMA user_version=4;
+        """)
+    backups = set((WORK / "backups").glob("before-v5-*"))
+    db.init()
+    assert len(set((WORK / "backups").glob("before-v5-*")) - backups) == 1
+    assert cp.member_ids(key) == before and cp.plans(key)[0]["revision"] == 0
+    with db.connect() as con:
+        token = cp.deletion_impact(con, key)["fingerprint"]
+    cp.move_to_trash(key, token)
+    db.init()
+    assert cp.trash()[0]["cohort_id"] == key and not cp.plans()
+    new = lock_plan("开发", 2)
+    assert new != key
+    cp.restore(key, cp.Restore(revision=1, name="历史开发"))
+    assert cp.member_ids(key) == before
+    with db.connect() as con:
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "select action,name from cohort_events order by revision"
+            )
+        ] == [("delete", "开发"), ("restore", "历史开发")]

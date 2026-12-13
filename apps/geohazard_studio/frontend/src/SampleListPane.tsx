@@ -20,14 +20,17 @@ import {
   name,
   fraction,
   priorities,
+  draftLabels,
 } from "./api";
 import { CohortOptions, Cohort } from "./Cohorts";
 export const emptyFilters = {
   cohort_id: "",
+  job: "",
   q: "",
   hazard: "",
   triage: "",
   old_template: "false",
+  drafting: "",
   source: "",
   status: "",
   layer: "",
@@ -109,6 +112,12 @@ export function SampleListPane({
           </button>
         </div>
       </div>
+      {filters.job && (
+        <div className="actions jobFilter">
+          仅查看任务 {filters.job} · {result.total} 张{" "}
+          <button onClick={() => change("job", "")}>清除任务筛选</button>
+        </div>
+      )}
       <div className="summary">
         <div className="progress">
           <div className="row">
@@ -202,6 +211,18 @@ export function SampleListPane({
           <option value="pending">尚未核验</option>
         </select>
         <select
+          aria-label="研判进度"
+          value={filters.drafting}
+          onChange={(e) => change("drafting", e.target.value)}
+        >
+          <option value="">研判进度</option>
+          {Object.entries(draftLabels).map(([key, v]) => (
+            <option value={key} key={key}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
           aria-label="排序"
           value={filters.sort}
           onChange={(e) => change("sort", e.target.value)}
@@ -289,6 +310,11 @@ export function SampleListPane({
                 <small className={"risk r" + s.needs_review_priority}>
                   {priorities[s.needs_review_priority]}
                 </small>
+                {s.drafting &&
+                  (!s.stale ||
+                    ["running", "suggested"].includes(s.drafting)) && (
+                    <small>{draftLabels[s.drafting]}</small>
+                  )}
                 {s.stale && <small className="danger">内容过期</small>}
               </div>
               <div className="row">
@@ -326,6 +352,7 @@ export function SampleListPane({
             onClick={() => {
               if (!total) show();
               else {
+                change("job", "");
                 change("cohort_id", "");
                 change("hazard", "");
                 change("triage", "");

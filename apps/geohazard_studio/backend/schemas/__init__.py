@@ -100,6 +100,7 @@ class SampleRecord(BaseModel):
     quality_metrics: dict = {}
     quality_reason: str = ""
     thresholds: dict = {}
+    historical_review: dict = {}
     image_flags: list[str] = []
     prompt_template_id: str = ""
     prompt_template_version: int = 0
@@ -141,6 +142,8 @@ class SampleRecord(BaseModel):
     minimum_area_px: int = 1
     needs_review_priority: int = 4
     osm_status: str = "disabled_by_config"
+    assessment: dict = {}
+    manual_text: bool | None = None
     text_pipeline_mode: str = "template"
     provider: str = "local"
     model_recipe: dict = {}

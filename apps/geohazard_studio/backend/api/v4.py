@@ -9,9 +9,11 @@ from fastapi import APIRouter, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from backend import db
 from backend.core import cohort_planner as cohorts
 from backend.core import knowledge_importer as importer
-from backend.core import knowledge_pack, rag_workshop
+from backend.core import knowledge_pack, local_runtime, rag_workshop
+from backend.core.adapters import generic
 from backend.core.benchmark_exporter import ScopedExport, scoped
 from backend.core.llm_providers import call_model
 from backend.settings import offline
@@ -43,24 +45,32 @@ def parse_table(body: TableInput):
 
 class Screenshot(BaseModel):
     path: str
-    provider: Literal["qwen", "xiaomi", "openai", "gemini"]
+    provider: Literal["qwen", "xiaomi", "openai", "gemini", "deepseek_vision"]
+    confirm_upload: bool = False
     simulate: bool = False
 
 
 @router.post("/knowledge/tables/draft")
 def table_draft(body: Screenshot):
-    if offline() and not body.simulate:
+    if (
+        body.provider == "deepseek_vision"
+        and not body.simulate
+        and not body.confirm_upload
+    ):
+        raise ValueError("请先确认上传截图")
+    if body.provider not in ("qwen", "xiaomi") and offline() and not body.simulate:
         raise ValueError("离线工作区请直接粘贴 Markdown 或 CSV")
     path = importer.asset(body.path, "tables")
-    result, _, cached = call_model(
-        body.provider,
-        '转录这张表格，仅返回 JSON 对象 {"markdown_table":"..."}。保留数值、单位和空单元格。不确定处用待核对标识。',
-        base64.b64encode(path.read_bytes()).decode(),
-        body.simulate,
-        "",
-        int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
-        path.stem,
-    )
+    with local_runtime.session():
+        result, _, cached = call_model(
+            body.provider,
+            '转录这张表格，仅返回 JSON 对象 {"markdown_table":"..."}。保留数值、单位和空单元格。不确定处用待核对标识。',
+            base64.b64encode(path.read_bytes()).decode(),
+            body.simulate,
+            "",
+            int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
+            path.stem,
+        )
     if not isinstance(result.get("markdown_table"), str):
         raise TypeError("模型未返回表格，请手动录入")
     return dict(
@@ -111,10 +121,17 @@ def all_plans():
 @router.get("/cohorts/sources")
 def sources():
     result = {}
+    names = {s["id"]: s["name"] for s in generic.registered()}
     for row in cohorts.candidates():
         key = cohorts.source_key(row)
         r = result.setdefault(
-            key, {"key": key, "name": row["source"], "total": 0, "unchecked": 0}
+            key,
+            {
+                "key": key,
+                "name": names.get(key, row["source"]),
+                "total": 0,
+                "unchecked": 0,
+            },
         )
         r["total"] += 1
         r["unchecked"] += int(not row["quality_checked"])
@@ -131,10 +148,31 @@ def create(plan: cohorts.Plan, fingerprint: str):
     return cohorts.create(plan, fingerprint)
 
 
+@router.get("/cohorts/trash")
+def trash():
+    return cohorts.trash()
+
+
 @router.get("/cohorts/{cohort_id}")
 def members(cohort_id: str):
-    ids = cohorts.member_ids(cohort_id)
-    return dict(**cohorts.plans(cohort_id)[0], members=ids)
+    return cohorts.plans(cohort_id, include_members=True)[0]
+
+
+@router.get("/cohorts/{cohort_id}/delete-preview")
+def deletion_impact(cohort_id: str):
+    with db.connect() as con:
+        con.execute("BEGIN")
+        return cohorts.deletion_impact(con, cohort_id)
+
+
+@router.delete("/cohorts/{cohort_id}")
+def remove_cohort(cohort_id: str, fingerprint: str):
+    return cohorts.move_to_trash(cohort_id, fingerprint)
+
+
+@router.post("/cohorts/{cohort_id}/restore")
+def restore_cohort(cohort_id: str, request: cohorts.Restore):
+    return cohorts.restore(cohort_id, request)
 
 
 @router.post("/exports")

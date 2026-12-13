@@ -1,16 +1,18 @@
-import { useEffect, useState } from "react";
-import { Layers, Plus, Trash2, X, Play, Pause, RotateCcw } from "lucide-react";
-import { api, providers, Settings, Notify } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { Layers, Plus, Trash2, X, Play } from "lucide-react";
+import {
+  api,
+  checkCohortVersion,
+  cohortCompatible,
+  cohortUpdate,
+  providers,
+  preferred,
+  Settings,
+  Notify,
+} from "./api";
+import { SourceOptions, DirectorySummary } from "./SourceImport";
 import { CohortOptions } from "./Cohorts";
-const states: Record<string, string> = {
-  queued: "等待中",
-  running: "运行中",
-  paused: "已暂停",
-  budget_stop: "额度已用尽",
-  partial: "有失败项",
-  completed: "已完成",
-  interrupted: "已中断",
-};
+import { JobProgress, Job } from "./JobProgress";
 const defaults = {
   source: "",
   source_id: "",
@@ -21,6 +23,7 @@ const defaults = {
   auto_replace_low_quality: false,
   mask_policy: "candidate",
   count: 4,
+  all_items: false,
   offset: 0,
   index: "",
 };
@@ -28,7 +31,11 @@ export function BatchJobDrawer({
   config,
   notify,
   close,
+  initialJob,
+  viewJob,
 }: {
+  initialJob: string;
+  viewJob: (id: string) => void;
   config: Settings;
   notify: Notify;
   close: () => void;
@@ -36,22 +43,34 @@ export function BatchJobDrawer({
   const adapters = config.adapters.filter((k) => k !== "demo");
   const initial = {
     ...defaults,
-    source: adapters[0],
+    source: config.sources.length ? "generic_dir" : adapters[0],
+    source_id: config.sources[0]?.id || "",
+    root: config.sources[0]?.root || "",
+    split: config.sources[0]?.split || "train",
+    count: config.sources.length ? 20 : 4,
     mask_policy: config.test_profile ? "candidate" : "keep",
   };
   const [list, set] = useState([{ ...initial }]);
   const [pauseBeforeText, switchStage] = useState(false);
-  const [mode, choose] = useState(
-    config.test_profile || config.providers.qwen_deepseek
-      ? "qwen_deepseek"
-      : "local",
-  );
+  const [mode, choose] = useState("local");
+  const [assess, setAssess] = useState(true),
+    [regenerate, setRegenerate] = useState(false);
+  const previewBox = useRef<HTMLDivElement>(null);
+  const progressBox = useRef<HTMLElement>(null);
+  const [checking, setChecking] = useState(false);
+  const [estimate, setEstimate] = useState<{
+    recipe: string;
+    total: number;
+    targets: number;
+    conflicts: number;
+    counts: Record<string, number>;
+  }>();
   const [limit, cap] = useState(24),
     [budget, allow] = useState(0),
     [simulate, mock] = useState(config.test_profile);
   const [jobs, show] = useState<{ id: string; state: string }[]>([]),
-    [id, pick] = useState(""),
-    [job, display] = useState<any>(),
+    [id, pick] = useState(initialJob),
+    [job, display] = useState<Job>(),
     [busy, wait] = useState(false);
   const [text, load] = useState(""),
     [custom, toggle] = useState(false);
@@ -60,14 +79,31 @@ export function BatchJobDrawer({
     [only, quality] = useState(false);
   const directories = scope === "datasets",
     check = scope === "check";
+  const catalog = check || (directories && only);
+  const useAssessment = !directories && !check && assess;
+  const upload = mode === "deepseek_vision" && !simulate && !catalog;
   const formatted = JSON.stringify(
     {
-      datasets: directories ? list : [],
+      datasets: directories
+        ? list.map((d) =>
+            catalog
+              ? {
+                  ...d,
+                  mask_policy: "keep",
+                  enable_osm: false,
+                  auto_replace_low_quality: false,
+                }
+              : d,
+          )
+        : [],
       scope_mode: check ? "datasets" : scope,
-      catalog_only: check || (directories && only),
+      catalog_only: catalog,
       cohort_id: scope === "cohort" ? cid : "",
+      assessment_only: useAssessment,
+      regenerate: useAssessment && regenerate,
+      confirm_upload: false,
       options:
-        directories || check
+        directories || check || useAssessment
           ? {}
           : {
               enable_osm: list[0].enable_osm,
@@ -75,14 +111,45 @@ export function BatchJobDrawer({
               auto_replace_low_quality: list[0].auto_replace_low_quality,
             },
       provider: mode,
-      max_samples: directories ? limit : undefined,
-      max_paid_calls: budget,
+      max_samples: directories ? (only ? 1000000 : limit) : undefined,
+      max_paid_calls: upload ? budget : 0,
       pause_before_text: pauseBeforeText,
-      simulate,
+      simulate: catalog ? false : simulate,
     },
     null,
     2,
   );
+  useEffect(() => setEstimate(undefined), [formatted, custom]);
+  useEffect(() => {
+    // 历史任务可能在预检之后才加载，撑高上方内容。
+    if (!estimate) return;
+    const frame = requestAnimationFrame(() =>
+      previewBox.current?.scrollIntoView({ block: "center" }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [estimate, job?.id]);
+  async function preflight() {
+    wait(true);
+    setChecking(true);
+    try {
+      const result = await api("/jobs/preview", "POST", { recipe: formatted });
+      setEstimate({ ...result, recipe: formatted });
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setChecking(false);
+      wait(false);
+    }
+  }
+  const lostCohort = !!cid && !config.cohorts.some((c) => c.cohort_id === cid);
+  const needsCohort = custom || scope === "cohort";
+  const blocked = needsCohort && !cohortCompatible(config);
+  useEffect(() => {
+    if (lostCohort) {
+      chooseCohort("");
+      notify("批处理工作集已移除，请重新选择", true);
+    }
+  }, [lostCohort]);
   function update(i: number, v: Partial<typeof defaults>) {
     set(list.map((d, n) => (n === i ? { ...d, ...v } : d)));
   }
@@ -90,12 +157,12 @@ export function BatchJobDrawer({
     api("/jobs")
       .then((r) => {
         show(r);
-        if (r.length) pick(r[0].id);
+        if (r.length && !initialJob) pick(r[0].id);
       })
       .catch((e) => notify(String(e), true));
   }, []);
   useEffect(() => {
-    if (!id) return;
+    if (!id || busy) return;
     let active = true;
     const poll = () =>
       api("/jobs/" + id)
@@ -109,24 +176,47 @@ export function BatchJobDrawer({
       active = false;
       clearInterval(handle);
     };
-  }, [id]);
+  }, [id, busy]);
   async function send(action: string) {
     wait(true);
     try {
+      if (!action ? needsCohort : action !== "pause" && job?.recipe.cohort_id)
+        await checkCohortVersion();
+      let recipe = custom ? text : formatted;
+      if (!action && !custom && upload) {
+        if (
+          !confirm(
+            "向 DeepSeek 发送所选范围的光学图、编号及辅助图层、提示词和观测事实。上限 " +
+              budget +
+              " 次，确认上传？",
+          )
+        )
+          return;
+        recipe = JSON.stringify({
+          ...JSON.parse(formatted),
+          confirm_upload: true,
+        });
+      }
       if (
         !action &&
+        custom &&
         !config.offline &&
-        !confirm("将按当前配方及预算调用所选服务，确认启动？")
+        !confirm("请核对配方的云端发送范围及付费上限，确认启动？")
       )
         return;
+      if (!action) display(undefined);
       const r = await api(
         action ? "/jobs/" + id + "/" + action : "/jobs",
         "POST",
-        action ? undefined : { recipe: custom ? text : formatted },
+        action ? undefined : { recipe },
       );
       display(r);
       pick(r.id);
       show(await api("/jobs"));
+      if (!action)
+        requestAnimationFrame(() =>
+          progressBox.current?.scrollIntoView({ block: "start" }),
+        );
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -145,8 +235,9 @@ export function BatchJobDrawer({
           </button>
         </div>
         <div className="drawerContent">
+          {initialJob && !jobs.length && <p>正在读取任务进度…</p>}
           {jobs.length > 0 && (
-            <section>
+            <section ref={progressBox}>
               <div className="row">
                 <h3>任务进度</h3>
                 <select
@@ -159,408 +250,497 @@ export function BatchJobDrawer({
                   ))}
                 </select>
               </div>
-              {job && (
-                <>
-                  <div className="row">
-                    <b>{states[job.state]}</b>
-                    <span>
-                      {job.done} / {job.total} 例 · 付费调用 {job.spent} /{" "}
-                      {job.recipe.max_paid_calls}
-                    </span>
-                  </div>
-                  <div className="track">
-                    <div
-                      style={{ width: (job.done * 100) / job.total + "%" }}
-                    />
-                  </div>
-                  <div className="row stages">
-                    {["入库质检", "候选精修", "空间统计", "文字生成"].map(
-                      (label, i) => (
-                        <small key={label}>
-                          {label} ·{" "}
-                          {Object.entries(job.progress).reduce(
-                            (sum, [k, v]) => sum + (+k > i ? Number(v) : 0),
-                            0,
-                          )}
-                        </small>
-                      ),
-                    )}
-                  </div>
-                  {job.outcomes && (
-                    <div className="preview">
-                      已复用 {job.skipped_already_completed} 张 · 新处理{" "}
-                      {job.processed} 张 · 仅质检 {job.outcomes.cataloged || 0}{" "}
-                      张 · 待处理 {job.outcomes.pending_review || 0} 张 · 已拦截{" "}
-                      {(job.outcomes.blocked || 0) +
-                        (job.outcomes.conflict || 0)}{" "}
-                      张
-                    </div>
-                  )}
-                  {job.note && <p className="danger">{job.note}</p>}
-                  {job.state === "budget_stop" && (
-                    <button
-                      disabled={busy || config.offline}
-                      onClick={() => {
-                        const value = prompt(
-                          "请输入新的付费调用总上限，包含已用次数",
-                          String(job.recipe.max_paid_calls),
-                        );
-                        if (
-                          value &&
-                          /^[0-9]+$/.test(value) &&
-                          +value > job.spent &&
-                          confirm("确认使用新上限 " + value + " 次并继续？")
-                        )
-                          send("resume?max_paid_calls=" + value);
-                      }}
-                    >
-                      调整付费上限并继续
-                    </button>
-                  )}
-                  <div className="row">
-                    <button
-                      disabled={busy || job.state !== "running"}
-                      onClick={() => send("pause")}
-                    >
-                      <Pause />
-                      暂停
-                    </button>
-                    <button
-                      disabled={busy || job.state === "completed"}
-                      onClick={() => send("resume")}
-                    >
-                      <Play />
-                      继续
-                    </button>
-                    <button
-                      disabled={busy || !job.failed.length}
-                      onClick={() => send("retry")}
-                    >
-                      <RotateCcw />
-                      重试失败项
-                    </button>
-                  </div>
-                  {job.failed.map((f: any) => (
-                    <div key={f.seq} className="row note">
-                      <span>
-                        序号 {f.seq} · {f.error}
-                      </span>
-                      <button onClick={() => send("retry?seq=" + f.seq)}>
-                        重试此项
-                      </button>
-                    </div>
-                  ))}
-                </>
+              {job && job.id === id && (
+                <JobProgress
+                  job={job}
+                  compatible={cohortCompatible(config)}
+                  busy={busy}
+                  offline={config.offline}
+                  send={send}
+                  viewJob={viewJob}
+                />
               )}
             </section>
           )}
-          <div className="row">
-            <h3>新建任务</h3>
-            <button
-              onClick={() => {
-                if (!custom && !text) load(formatted);
-                toggle(!custom);
-              }}
-            >
-              {custom ? "表单配方" : "YAML / JSON 配方"}
-            </button>
-          </div>
-          {config.offline && (
-            <div className="note">
-              离线工作区 · 禁用云端和在线地图。模拟结果仅供软件测试。
-            </div>
-          )}
-          {custom ? (
+          {!initialJob && (
             <>
-              <input
-                aria-label="读取配方"
-                type="file"
-                accept=".yaml,.yml,.json"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (file) load(await file.text());
-                }}
-              />
-              <textarea
-                aria-label="批量配方"
-                rows={15}
-                value={text}
-                onChange={(e) => load(e.target.value)}
-              />
-            </>
-          ) : (
-            <>
-              <label>
-                批处理范围
-                <select
-                  value={scope}
-                  onChange={(e) => {
-                    setScope(e.target.value);
-                    load("");
+              <div className="row">
+                <h3>新建任务</h3>
+                <button
+                  onClick={() => {
+                    if (!custom && !text) load(formatted);
+                    toggle(!custom);
                   }}
                 >
-                  <option value="datasets">扫描目录</option>
-                  <option value="check">补查旧样本</option>
-                  <option value="cohort">指定工作集</option>
-                  <option value="all_active">全量补标</option>
-                </select>
-              </label>
-              {directories && (
-                <label className="inline">
+                  {custom ? "表单配方" : "YAML / JSON 配方"}
+                </button>
+              </div>
+              {config.offline && (
+                <div className="note">
+                  离线工作区 · 禁用云端和在线地图。模拟结果仅供软件测试。
+                </div>
+              )}
+              {blocked && (
+                <div className="note" role="alert">
+                  {cohortUpdate}
+                </div>
+              )}
+              {custom ? (
+                <>
                   <input
-                    type="checkbox"
-                    checked={only}
-                    onChange={(e) => quality(e.target.checked)}
+                    aria-label="读取配方"
+                    type="file"
+                    accept=".yaml,.yml,.json"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (file) load(await file.text());
+                    }}
                   />
-                  只入库质检，不调用模型
-                </label>
-              )}
-              {scope === "cohort" && (
-                <label>
-                  批处理工作集
-                  <select
-                    value={cid}
-                    onChange={(e) => chooseCohort(e.target.value)}
-                  >
-                    <option value="">请选择工作集</option>
-                    <CohortOptions plans={config.cohorts} />
-                  </select>
-                </label>
-              )}
-              {!directories && !check && (
-                <p>从现有样本库续标。跳过已有有效成果，付费上限单独生效。</p>
-              )}
-              {!check &&
-                (directories ? list : [list[0]]).map((d, i) => (
-                  <section key={i}>
-                    {directories && (
-                      <>
-                        <div className="row">
-                          <strong>数据源 {i + 1}</strong>
-                          <select
-                            aria-label="适配器"
-                            value={d.source_id || d.source}
-                            onChange={(e) => {
-                              const source = config.sources.find(
-                                (v) => v.id === e.target.value,
-                              );
-                              update(i, {
-                                source: source ? "generic_dir" : e.target.value,
-                                source_id: source?.id || "",
-                                split:
-                                  source?.split ||
-                                  (e.target.value === "GVLM"
-                                    ? "test"
-                                    : "train"),
-                                root: source?.root || "",
-                                hazard_type: "",
-                                index: "",
-                              });
-                            }}
-                          >
-                            {config.sources.map((r) => (
-                              <option key={r.id} value={r.id}>
-                                {r.name}
-                              </option>
-                            ))}
-                            {adapters.map((k) => (
-                              <option key={k}>{k}</option>
-                            ))}
-                          </select>
-                          <select
-                            aria-label="划分"
-                            value={d.split}
-                            disabled={!!d.source_id || d.source === "GVLM"}
-                            onChange={(e) =>
-                              update(i, { split: e.target.value })
-                            }
-                          >
-                            <option>train</option>
-                            <option>val</option>
-                            <option>test</option>
-                          </select>
-                          <button
-                            title="移除目录"
-                            disabled={list.length === 1}
-                            onClick={() => set(list.filter((_, n) => n !== i))}
-                          >
-                            <Trash2 />
-                          </button>
-                        </div>
-                        <label>
-                          灾种
-                          <select
-                            value={d.hazard_type}
-                            onChange={(e) =>
-                              update(i, { hazard_type: e.target.value })
-                            }
-                          >
-                            <option value="">沿用数据源</option>
-                            {Object.values(config.hazards).map((h) => (
-                              <option key={h.code} value={h.code}>
-                                {h.name}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
+                  <textarea
+                    aria-label="批量配方"
+                    rows={15}
+                    value={text}
+                    onChange={(e) => load(e.target.value)}
+                  />
+                </>
+              ) : (
+                <>
+                  <label>
+                    批处理范围
+                    <select
+                      value={scope}
+                      onChange={(e) => {
+                        setScope(e.target.value);
+                        choose(
+                          ["cohort", "all_active"].includes(e.target.value) &&
+                            assess
+                            ? preferred(config)
+                            : "local",
+                        );
+                        load("");
+                      }}
+                    >
+                      <option value="datasets">扫描目录</option>
+                      <option value="check">补查旧样本</option>
+                      <option value="cohort">指定工作集</option>
+                      <option value="all_active">全量补标</option>
+                    </select>
+                  </label>
+                  {directories && (
+                    <label className="inline">
+                      <input
+                        type="checkbox"
+                        checked={only}
+                        onChange={(e) => {
+                          quality(e.target.checked);
+                          set(list.map((d) => ({ ...d, all_items: false })));
+                        }}
+                      />
+                      只入库质检，不调用模型
+                    </label>
+                  )}
+                  {scope === "cohort" && (
+                    <label>
+                      批处理工作集
+                      <select
+                        value={cid}
+                        onChange={(e) => chooseCohort(e.target.value)}
+                      >
+                        <option value="">请选择工作集</option>
+                        <CohortOptions plans={config.cohorts} />
+                      </select>
+                    </label>
+                  )}
+                  {!directories && !check && (
+                    <div className="readings">
+                      <label className="inline">
                         <input
-                          readOnly={!!d.source_id}
-                          aria-label={"数据目录 " + (i + 1)}
-                          value={d.root}
-                          onChange={(e) => update(i, { root: e.target.value })}
-                          placeholder={
-                            config.roots[
-                              config.adapter_roots[d.source] || "IMPORT_ROOT"
-                            ] || "输入本地数据目录"
-                          }
+                          type="checkbox"
+                          checked={assess}
+                          onChange={(e) => {
+                            setAssess(e.target.checked);
+                            choose(
+                              e.target.checked ? preferred(config) : "local",
+                            );
+                          }}
                         />
-                        {!d.source_id && d.source !== "GVLM" && (
-                          <input
-                            aria-label="清单文件"
-                            value={d.index}
-                            placeholder="清单相对路径，内置数据源可留空"
-                            onChange={(e) =>
-                              update(i, { index: e.target.value })
-                            }
-                          />
-                        )}
-                      </>
-                    )}
-                    <div className="row">
-                      {directories && (
+                        批量研判 · 只处理文字
+                      </label>
+                      {assess ? (
                         <>
+                          <small>
+                            自动补齐基础草稿，保留已有掩码。人工修订只给建议，已核验的跳过。
+                          </small>
+                          <label className="inline">
+                            <input
+                              type="checkbox"
+                              checked={regenerate}
+                              onChange={(e) => setRegenerate(e.target.checked)}
+                            />
+                            重新处理已有模型草稿（相同请求复用结果）
+                          </label>
+                        </>
+                      ) : (
+                        <small>
+                          按原流程处理掩码、统计和文字。已有有效成果将跳过。
+                        </small>
+                      )}
+                    </div>
+                  )}
+                  {!check &&
+                    !useAssessment &&
+                    (directories ? list : [list[0]]).map((d, i) => (
+                      <section key={i}>
+                        {directories && (
+                          <>
+                            <div className="row">
+                              <strong>数据源 {i + 1}</strong>
+                              <select
+                                aria-label="适配器"
+                                value={d.source_id || d.source}
+                                onChange={(e) => {
+                                  const source = config.sources.find(
+                                    (v) => v.id === e.target.value,
+                                  );
+                                  update(i, {
+                                    source: source
+                                      ? "generic_dir"
+                                      : e.target.value,
+                                    source_id: source?.id || "",
+                                    split:
+                                      source?.split ||
+                                      (e.target.value === "GVLM"
+                                        ? "test"
+                                        : "train"),
+                                    root: source?.root || "",
+                                    hazard_type: "",
+                                    index: "",
+                                    all_items: false,
+                                    count: source ? 20 : 4,
+                                    offset: 0,
+                                  });
+                                }}
+                              >
+                                <SourceOptions
+                                  sources={config.sources}
+                                  adapters={adapters}
+                                />
+                              </select>
+                              {!d.source_id && (
+                                <select
+                                  aria-label="划分"
+                                  value={d.split}
+                                  disabled={d.source === "GVLM"}
+                                  onChange={(e) =>
+                                    update(i, { split: e.target.value })
+                                  }
+                                >
+                                  <option>train</option>
+                                  <option>val</option>
+                                  <option>test</option>
+                                </select>
+                              )}
+                              <button
+                                title="移除目录"
+                                disabled={list.length === 1}
+                                onClick={() =>
+                                  set(list.filter((_, n) => n !== i))
+                                }
+                              >
+                                <Trash2 />
+                              </button>
+                            </div>
+                            {config.sources
+                              .filter((s) => s.id === d.source_id)
+                              .map((s) => (
+                                <DirectorySummary
+                                  key={s.id}
+                                  item={s}
+                                  config={config}
+                                />
+                              ))}
+                            {!d.source_id && (
+                              <>
+                                <label>
+                                  灾种
+                                  <select
+                                    value={d.hazard_type}
+                                    onChange={(e) =>
+                                      update(i, { hazard_type: e.target.value })
+                                    }
+                                  >
+                                    <option value="">沿用数据源</option>
+                                    {Object.values(config.hazards).map((h) => (
+                                      <option key={h.code} value={h.code}>
+                                        {h.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <input
+                                  aria-label={"数据目录 " + (i + 1)}
+                                  value={d.root}
+                                  onChange={(e) =>
+                                    update(i, { root: e.target.value })
+                                  }
+                                  placeholder={
+                                    config.roots[
+                                      config.adapter_roots[d.source] ||
+                                        "IMPORT_ROOT"
+                                    ] || "输入本地数据目录"
+                                  }
+                                />
+                              </>
+                            )}
+                            {!d.source_id && d.source !== "GVLM" && (
+                              <input
+                                aria-label="清单文件"
+                                value={d.index}
+                                placeholder="清单相对路径，内置数据源可留空"
+                                onChange={(e) =>
+                                  update(i, { index: e.target.value })
+                                }
+                              />
+                            )}
+                          </>
+                        )}
+                        <div className="row">
+                          {directories && (
+                            <>
+                              {d.source_id && only && (
+                                <label className="inline">
+                                  <input
+                                    type="checkbox"
+                                    checked={d.all_items}
+                                    onChange={(e) =>
+                                      update(i, {
+                                        all_items: e.target.checked,
+                                        offset: 0,
+                                      })
+                                    }
+                                  />
+                                  全部图像
+                                </label>
+                              )}
+                              {!d.all_items && (
+                                <>
+                                  <label>
+                                    起始序号
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      value={d.offset}
+                                      onChange={(e) =>
+                                        update(i, { offset: +e.target.value })
+                                      }
+                                    />
+                                  </label>
+                                  <label>
+                                    样本数量
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      value={d.count}
+                                      onChange={(e) =>
+                                        update(i, { count: +e.target.value })
+                                      }
+                                    />
+                                  </label>
+                                </>
+                              )}
+                            </>
+                          )}
+                          {!catalog && (
+                            <label>
+                              掩码策略
+                              <select
+                                value={d.mask_policy}
+                                onChange={(e) =>
+                                  update(i, { mask_policy: e.target.value })
+                                }
+                              >
+                                <option value="candidate">生成候选</option>
+                                <option value="keep">保留现状</option>
+                                <option value="required">必须有原标注</option>
+                              </select>
+                            </label>
+                          )}
+                        </div>
+                        {!catalog && (
+                          <div className="row">
+                            <label className="inline">
+                              <input
+                                type="checkbox"
+                                checked={d.enable_osm}
+                                onChange={(e) =>
+                                  update(i, { enable_osm: e.target.checked })
+                                }
+                              />
+                              可选 OSM
+                            </label>
+                            <label className="inline">
+                              <input
+                                type="checkbox"
+                                disabled={d.mask_policy !== "candidate"}
+                                checked={d.auto_replace_low_quality}
+                                onChange={(e) =>
+                                  update(i, {
+                                    auto_replace_low_quality: e.target.checked,
+                                  })
+                                }
+                              />
+                              自动替换低分标注
+                            </label>
+                          </div>
+                        )}
+                      </section>
+                    ))}
+                  {directories && (
+                    <button onClick={() => set([...list, initial])}>
+                      <Plus />
+                      添加目录
+                    </button>
+                  )}
+                  {catalog ? (
+                    <p>
+                      仅检查图像和标注质量，按所选范围入库，不消耗模型额度。
+                    </p>
+                  ) : (
+                    <>
+                      <label>
+                        文字生成方式
+                        <select
+                          value={mode}
+                          onChange={(e) => choose(e.target.value)}
+                        >
+                          {Object.entries(providers)
+                            .filter(
+                              ([k]) =>
+                                useAssessment ||
+                                !["dual_local", "deepseek_vision"].includes(k),
+                            )
+                            .map(([k, v]) => (
+                              <option
+                                key={k}
+                                value={k}
+                                disabled={!simulate && !config.providers[k]}
+                              >
+                                {v}
+                                {!simulate && !config.providers[k]
+                                  ? " · 未配置"
+                                  : ""}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <div className="row">
+                        {directories && (
                           <label>
-                            起始序号
+                            总样本上限
+                            <input
+                              type="number"
+                              value={limit}
+                              min={1}
+                              onChange={(e) => cap(+e.target.value)}
+                            />
+                          </label>
+                        )}
+                        {upload && (
+                          <label>
+                            付费调用上限
                             <input
                               type="number"
                               min={0}
-                              value={d.offset}
-                              onChange={(e) =>
-                                update(i, { offset: +e.target.value })
-                              }
+                              value={budget}
+                              disabled={config.offline || simulate}
+                              onChange={(e) => allow(+e.target.value)}
                             />
                           </label>
-                          <label>
-                            样本数量
-                            <input
-                              type="number"
-                              min={1}
-                              value={d.count}
-                              onChange={(e) =>
-                                update(i, { count: +e.target.value })
-                              }
-                            />
-                          </label>
-                        </>
+                        )}
+                      </div>
+                      {useAssessment && (
+                        <div className="readings">
+                          {mode === "dual_local" && (
+                            <small>
+                              Xiaomi-Lens 看图 → Qwen 独立看图 → Qwen
+                              综合。每个阶段都会保存进度。
+                            </small>
+                          )}
+                          <button
+                            disabled={busy || (scope === "cohort" && !cid)}
+                            onClick={preflight}
+                          >
+                            {checking ? "正在核对成员与冲突…" : "预检研判任务"}
+                          </button>
+                          {estimate?.recipe === formatted && (
+                            <div
+                              className="preview"
+                              role="status"
+                              ref={previewBox}
+                            >
+                              {estimate.total} 张 · {estimate.targets}{" "}
+                              个灾种任务
+                              <br />
+                              待完善 {estimate.counts.improve || 0} · 基础草稿{" "}
+                              {estimate.counts.template || 0} · 仅给建议{" "}
+                              {estimate.counts.protect || 0}
+                              <br />
+                              已核验 {estimate.counts.verified || 0} · 可复用{" "}
+                              {estimate.counts.reused || 0} · 已拦截{" "}
+                              {estimate.counts.blocked || 0}
+                              <small>
+                                重复或空间冲突 {estimate.conflicts}{" "}
+                                张，已从任务数扣除。启动时重新核对。
+                              </small>
+                            </div>
+                          )}
+                        </div>
                       )}
-                      <label>
-                        掩码策略
-                        <select
-                          value={d.mask_policy}
-                          onChange={(e) =>
-                            update(i, { mask_policy: e.target.value })
-                          }
-                        >
-                          <option value="candidate">生成候选</option>
-                          <option value="keep">保留现状</option>
-                          <option value="required">必须有原标注</option>
-                        </select>
-                      </label>
-                    </div>
-                    <div className="row">
+                      {!useAssessment && (
+                        <label className="inline">
+                          <input
+                            type="checkbox"
+                            checked={pauseBeforeText}
+                            onChange={(e) => switchStage(e.target.checked)}
+                          />
+                          文字生成前自动暂停，便于单卡切换模型
+                        </label>
+                      )}
                       <label className="inline">
                         <input
                           type="checkbox"
-                          checked={d.enable_osm}
-                          onChange={(e) =>
-                            update(i, { enable_osm: e.target.checked })
-                          }
+                          disabled={!config.test_profile}
+                          checked={simulate}
+                          onChange={(e) => mock(e.target.checked)}
                         />
-                        可选 OSM
+                        使用模拟服务（仅限隔离测试）
                       </label>
-                      <label className="inline">
-                        <input
-                          type="checkbox"
-                          disabled={d.mask_policy !== "candidate"}
-                          checked={d.auto_replace_low_quality}
-                          onChange={(e) =>
-                            update(i, {
-                              auto_replace_low_quality: e.target.checked,
-                            })
-                          }
-                        />
-                        自动替换低分标注
-                      </label>
-                    </div>
-                  </section>
-                ))}
-              {directories && (
-                <button onClick={() => set([...list, initial])}>
-                  <Plus />
-                  添加目录
-                </button>
+                    </>
+                  )}
+                </>
               )}
-              <label>
-                文字生成方式
-                <select value={mode} onChange={(e) => choose(e.target.value)}>
-                  {Object.entries(providers).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="row">
-                {directories && (
-                  <label>
-                    总样本上限
-                    <input
-                      type="number"
-                      value={limit}
-                      min={1}
-                      onChange={(e) => cap(+e.target.value)}
-                    />
-                  </label>
-                )}
-                <label>
-                  付费调用上限
-                  <input
-                    type="number"
-                    min={0}
-                    value={budget}
-                    disabled={config.offline || simulate}
-                    onChange={(e) => allow(+e.target.value)}
-                  />
-                </label>
-              </div>
-              <label className="inline">
-                <input
-                  type="checkbox"
-                  checked={pauseBeforeText}
-                  onChange={(e) => switchStage(e.target.checked)}
-                />
-                文字生成前自动暂停，便于单卡切换模型
-              </label>
-              <label className="inline">
-                <input
-                  type="checkbox"
-                  disabled={!config.test_profile}
-                  checked={simulate}
-                  onChange={(e) => mock(e.target.checked)}
-                />
-                使用模拟服务（仅限隔离测试）
-              </label>
             </>
           )}
         </div>
-        <button
-          className="primary launch"
-          disabled={busy || (!custom && scope === "cohort" && !cid)}
-          onClick={() => send("")}
-        >
-          <Play />
-          启动批处理
-        </button>
+        {!initialJob && (
+          <button
+            className="primary launch"
+            disabled={
+              busy ||
+              blocked ||
+              (!custom &&
+                !catalog &&
+                ((!simulate && !config.providers[mode]) ||
+                  (upload && budget < 1) ||
+                  (useAssessment && !config.assessment_version))) ||
+              (!custom && scope === "cohort" && (!cid || lostCohort))
+            }
+            onClick={() => send("")}
+          >
+            <Play />
+            启动批处理
+          </button>
+        )}
       </div>
     </div>
   );

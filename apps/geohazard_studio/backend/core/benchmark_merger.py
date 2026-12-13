@@ -491,6 +491,7 @@ def combine(request: Merge, temporary: Path | None = None) -> dict:
                     "cohort_id",
                     "sampling_seed",
                     "cohort_overlap",
+                    "archived_cohort_overlap",
                     "silver_parents",
                 )
                 if k in m

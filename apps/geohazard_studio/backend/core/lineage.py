@@ -38,13 +38,16 @@ def selection(
     rules: list[dict],
     cases: list[dict],
     baseline: dict,
+    strict_training: bool = False,
 ) -> tuple:
     gold = mode == "benchmark_v2"
     if gold:
         samples = [s for s in samples if s.review.status in ("Approved", "Abstain")]
         if not samples:
             raise ValueError("尚无已核验样本，导出已拦截")
-    report = audit_scope({s.id for s in samples}, cases)
+    report = audit_scope(
+        {s.id for s in samples}, cases, strict_training=strict_training
+    )
     if gold and (not report["reference_samples"] or report["unavailable"]):
         raise ValueError("缺少对照清单，请检查配置")
     if gold and not report["review_gate_passed"]:
@@ -52,7 +55,9 @@ def selection(
     if not gold and report["leaks"]:
         rejected = report["leaks"]
         samples = [s for s in samples if s.id not in rejected]
-        report = audit_scope({s.id for s in samples}, cases)
+        report = audit_scope(
+            {s.id for s in samples}, cases, strict_training=strict_training
+        )
         report["quarantined"] = rejected
     if not samples:
         raise ValueError("本批全部触发隔离，请查看排查清单")

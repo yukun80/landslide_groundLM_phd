@@ -4,8 +4,8 @@ import type { ToolProps } from "./StudioTools";
 
 const names: Record<string, string> = {
   local_visual_obs: "本地视觉观察",
-  deepseek_synthesis: "DeepSeek 合成",
-  cloud_vlm_direct: "云端视觉直出",
+  deepseek_synthesis: "旧配方 · DeepSeek 文字合成",
+  cloud_vlm_direct: "DeepSeek 看图",
   t1_t4_qa: "T1 至 T4 问答",
   t5_report: "T5 规范报告",
 };

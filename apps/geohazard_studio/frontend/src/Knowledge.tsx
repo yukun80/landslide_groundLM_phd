@@ -32,7 +32,7 @@ export function Knowledge({
     [parents, versions] = useState<string[]>([]),
     [parent, base] = useState("");
   useEffect(() => {
-    api("/jobs")
+    api("/jobs?annotations_only=true")
       .then(setJobs)
       .catch((e) => notify(String(e), true));
   }, []);

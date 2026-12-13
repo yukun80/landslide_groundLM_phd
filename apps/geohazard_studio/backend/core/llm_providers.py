@@ -7,6 +7,7 @@ from backend.core import prompt_templates as prompts
 from backend.core import rag_workshop as rag
 from backend.core.hazard_taxonomy import require
 from backend.core.model_requests import request_json
+from backend.core.raster_engine import optical, png
 from backend.core.som_renderer import panel
 from backend.schemas import AtomicFacts, SampleRecord
 from backend.settings import WORK, write_json
@@ -28,7 +29,8 @@ def validate_answers(
             "DEM" not in modalities
             or not physical.get("DEM", {}).get("slope_deg", {}).get("count")
         ) and re.search(
-            r"(坡度|坡角|高差|海拔|slope).{0,10}\d|\d+(\.\d+)?[°度]", normalized
+            r"(坡度|坡角|高差|海拔|(?<![a-z_])slope).{0,10}\d|\d+(\.\d+)?[°度]",
+            normalized,
         ):
             raise ValueError("缺少可靠地形证据，不能给出精确坡度或高差")
         lacks_motion = "InSAR" not in modalities or not physical.get("InSAR", {}).get(
@@ -142,11 +144,14 @@ def call_model(
     job: str,
     maximum: int,
     context: str,
+    extra_images: tuple[str, ...] = (),
 ) -> tuple[dict, str, bool]:
     headers = {}
     if kind == "xiaomi":
         url = os.getenv("XIAOMI_LENS_URL", "")
         body = {"prompt": prompt, "image_base64": image}
+        if extra_images:
+            body["additional_images"] = list(extra_images)
     elif kind == "gemini":
         name = os.getenv("GEMINI_MODEL", "")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
@@ -165,15 +170,24 @@ def call_model(
             "generationConfig": {"responseMimeType": "application/json"},
         }
     else:
-        prefix = {"qwen": "QWEN", "openai": "OPENAI", "deepseek": "DEEPSEEK"}[kind]
+        prefix = {
+            "qwen": "QWEN",
+            "openai": "OPENAI",
+            "deepseek": "DEEPSEEK",
+            "deepseek_vision": "DEEPSEEK",
+        }[kind]
         url = (
             os.getenv(prefix + "_BASE_URL")
-            or ("https://api.deepseek.com" if kind == "deepseek" else "")
+            or ("https://api.deepseek.com" if prefix == "DEEPSEEK" else "")
         ).rstrip("/") + "/chat/completions"
         name = os.getenv(prefix + "_MODEL") or ("Qwen3.5-4B" if kind == "qwen" else "")
         token = os.getenv(prefix + "_API_KEY")
         if token:
             headers["Authorization"] = "Bearer " + token
+        if kind == "deepseek_vision":
+            name, thinking = deepseek_model()
+            if not simulated and (not token or name != "deepseek-flash"):
+                raise ValueError("请配置支持看图的 deepseek-flash 和密钥")
         if kind == "deepseek":
             name, thinking = deepseek_model()
             if not simulated and not token:
@@ -193,14 +207,22 @@ def call_model(
                         "role": "user",
                         "content": [
                             {"type": "text", "text": prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": "data:image/png;base64," + image},
-                            },
+                            *[
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": "data:image/png;base64," + v},
+                                }
+                                for v in (image, *extra_images)
+                                if v
+                            ],
                         ],
                     }
                 ],
             }
+            if kind == "deepseek_vision":
+                body.update(
+                    thinking={"type": thinking}, response_format={"type": "json_object"}
+                )
     response, key, cached = request_json(
         kind, url, body, headers, simulated, job, maximum, context
     )
@@ -229,7 +251,11 @@ def call_model(
 
 def model_recipe(provider: str) -> dict:
     result = {"provider": provider}
-    if provider.startswith("qwen"):
+    if provider == "dual_local":
+        result.update(vision=["Xiaomi-Lens-0", "Qwen3.5-4B"], synthesis="Qwen3.5-4B")
+    elif provider == "deepseek_vision":
+        result["vision"], result["thinking"] = deepseek_model()
+    elif provider.startswith("qwen"):
         result["vision"] = os.getenv("QWEN_MODEL") or "Qwen3.5-4B"
     elif provider.startswith("xiaomi"):
         result["vision"] = os.getenv("XIAOMI_MODEL") or "Xiaomi-Lens-0"
@@ -238,6 +264,41 @@ def model_recipe(provider: str) -> dict:
     if provider.endswith("deepseek"):
         result["synthesis"], result["thinking"] = deepseek_model()
     return result
+
+
+def optical_image(sample):
+    return base64.b64encode(png(optical(sample))).decode()
+
+
+def evidence(sample, f, rule_ids=None):
+    name = require(sample.hazard_type)["name"]
+    selected = [
+        r
+        for r in rag.load("rules")
+        if r.get("route_reviewed")
+        and (not r.get("hazard_types") or sample.hazard_type in r["hazard_types"])
+        and set(r["required_modalities"]) <= set(f.available_modalities)
+        and (rule_ids is None or r["rule_id"] in rule_ids)
+    ]
+    selected = sorted(selected, key=lambda r: r["rule_id"])[:12]
+    if rule_ids and set(rule_ids) - {r["rule_id"] for r in selected}:
+        raise ValueError("所选规则尚未核验、超出 12 条或与实际观测不匹配")
+    info = {
+        "ids": [o["id"] for o in f.instances],
+        "mask_pixels": f.mask_pixels,
+        "modalities": f.available_modalities,
+        "physical": f.physical,
+        "geo": f.geo.get("relationships", {}),
+        "refusals": [
+            row["answer"] for row in questions(f.available_modalities, f.physical)
+        ],
+        "rules": [
+            rag.usable_rule(r, sample.hazard_type, f.available_modalities)
+            for r in selected
+        ],
+    }
+    info["hazard_name"] = name
+    return info, selected
 
 
 def draft(
@@ -272,37 +333,12 @@ def draft(
     if maximum is None:
         maximum = int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0)
     image = base64.b64encode(panel(sample)).decode()
-    selected = [
-        r
-        for r in rag.load("rules")
-        if r.get("route_reviewed")
-        and (not r.get("hazard_types") or sample.hazard_type in r["hazard_types"])
-        and set(r["required_modalities"]) <= set(f.available_modalities)
-        and (rule_ids is None or r["rule_id"] in rule_ids)
-    ]
-    selected = sorted(selected, key=lambda r: r["rule_id"])[:12]
-    if rule_ids and set(rule_ids) - {r["rule_id"] for r in selected}:
-        raise ValueError("所选规则尚未核验、超出 12 条或与实际观测不匹配")
-    info = {
-        "ids": [o["id"] for o in f.instances],
-        "mask_pixels": f.mask_pixels,
-        "modalities": f.available_modalities,
-        "physical": f.physical,
-        "geo": f.geo.get("relationships", {}),
-        "refusals": [
-            row["answer"] for row in questions(f.available_modalities, f.physical)
-        ],
-        "rules": [
-            rag.usable_rule(r, sample.hazard_type, f.available_modalities)
-            for r in selected
-        ],
-    }
-    info["hazard_name"] = name
+    info, selected = evidence(sample, f, rule_ids)
     templates = prompts.library()
     components = {}
     texts = []
     context = sample.mask_revision_hash
-    mode = "cloud" if provider in ("gemini", "openai") else "local"
+    mode = "cloud" if provider in ("gemini", "openai", "deepseek_vision") else "local"
     vision_cached = True
     kind = provider
     if provider in ("qwen_deepseek", "xiaomi_deepseek"):
@@ -345,9 +381,23 @@ def draft(
     prompt, more = prompts.compose(sample.hazard_type, phase, info, templates=templates)
     texts.append(prompt)
     components.update(more)
-    result, key, cached = call_model(
-        kind, prompt, image, simulated, job, maximum, context
-    )
+    if kind == "deepseek_vision":
+        prompt = "第一张为原始光学图，第二张为编号及可用辅助图层。" + prompt
+        texts[-1] = prompt
+        result, key, cached = call_model(
+            kind,
+            prompt,
+            optical_image(sample),
+            simulated,
+            job,
+            maximum,
+            context,
+            (image,),
+        )
+    else:
+        result, key, cached = call_model(
+            kind, prompt, image, simulated, job, maximum, context
+        )
     if set(result) != set(TASKS) or not all(
         isinstance(result.get(k), str) and result[k].strip() for k in TASKS
     ):

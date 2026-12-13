@@ -1,34 +1,33 @@
-# GeoHazard Studio V4.0
+# GeoHazard Studio V1.0
 
 多源遥感地灾多任务智能标注与地学知识库构建系统。从本机任意目录导入影像，复核异常、分灾种标注，再合并到已有基准。原始数据保持只读。
 
 ## 启动
 
-本机已配置好环境。在此目录运行以下命令后打开 [本地工作台](http://127.0.0.1:8765)。按 Ctrl+C 停止。
+本机已配置好环境。在此目录执行下方命令后打开[本地工作台](http://127.0.0.1:8765)。更新软件时，先保存编辑、等批次结束，在原终端按 Ctrl+C 停止旧服务，再启动并刷新页面。若提示端口占用或版本不一致，请看[工作集使用说明](docs/cohorts.md)。
 
 ```bash
 bash scripts/start_studio.sh
 ```
 
-首次进入时选择“数据源管理”，填入本地目录并预检。已有来源仍可用“导入数据”加载。原始影像只读。浏览器连接仅限本机。服务在运行时提供 [接口文档](http://127.0.0.1:8765/docs)。
+在“数据源管理”登记后，从“样本库 → 导入数据”选择已登记目录。首次试导前先选好划分，整目录归属会固定。[登记、预检和续导](docs/imports.md) · [1,000 张开发集与试做核对](docs/dev1000.md)。浏览器连接仅限本机。服务在运行时提供 [接口文档](http://127.0.0.1:8765/docs)。
 
 首次打开旧版库时会在 workspace/backups 自动留档后升级。正式工作区与模拟验收区隔离。默认关闭外部联网和付费调用。
 
-## V4 工作流程
+## 工作流程
 
 - [多模态知识工坊](docs/knowledge-v4.md)支持教材图谱、判别表和章节草案。已核验内容与预览内容分包交付。
-- [按配额建小集，再扩全量](docs/cohorts.md)按原图计数，支持续标、按范围发布和追溯多批次银标。[V4 验收结果](docs/acceptance-report-v4.md)
-
-- [目录接入、隔离审核和增量合并](docs/incremental.md) · [灾种与提示词](docs/templates.md) · [V3 验收结果](docs/acceptance-report-v3.md)
+- [按配额建小集，再扩全量](docs/cohorts.md)按原图计数，支持续标、按范围发布和追溯多批次银标。
+- [目录接入、隔离审核和增量合并](docs/incremental.md) · [灾种与提示词](docs/templates.md)
 - 同图多灾种共用原图和数据划分，分别核对掩码、观测事实、文字和审核。原图没有掩码时可以先生成候选，已有空掩码先进入隔离区。
 - 在“导出与合并”选择已有目录或清单，预检后生成独立新目录。已有基准保留不动。
 
 ## 标注与导出
 
 - 单例可从“样本库 → 开始核验”进入。框选或手绘后选择“追加为新实例”或“一键替换原始掩码”。修改后用“一键刷新”重新生成统计、编号图和文字，再由审核人保存。
-- 批量可从“批量任务”选择各目录、划分、掩码策略和文字方式。先导出 v1，逐例核验后按工作集或全量导出 v2。没有坐标的样本可跳过地图分析。
-- [操作手册](docs/guide.md) · [批处理与版本](docs/batch-pipeline.md) · [本地模型及费用控制](docs/local-models.md) · [数据与接口](docs/design.md)
-- [V2 验收与证据](docs/acceptance-report-v2.md) · [V1 历史验收](docs/acceptance-report.md)
+- 批量起草选“批量任务 → 指定工作集 → 批量研判 · 只处理文字 → 本地双模型联合研判”，预检后启动。按研判进度核对分歧和建议。先导出 v1，人工核验后发布 v2。
+- [操作手册](docs/guide.md) · [工作集与回收站](docs/cohorts.md) · [批处理与版本](docs/batch-pipeline.md) · [本地模型及费用控制](docs/local-models.md) · [数据与接口](docs/design.md)
+- **历史研发验收（沿用内部编号）**  [联合研判](docs/acceptance-report-v42.md) · [登记导入](docs/acceptance-report-v41.md) · [工作集与知识工坊](docs/acceptance-report-v4.md) · [增量合并](docs/acceptance-report-v3.md) · [批量生产](docs/acceptance-report-v2.md) · [原型](docs/acceptance-report.md)
 
 ## 新机器安装
 
@@ -53,7 +52,8 @@ SAM2_BUILD_CUDA=0 python -m pip install --no-build-isolation '.[sam]'
 
 ## 使用与维护
 
-- 完成安装后运行 python -m scripts.check_isolation 和 python -m pytest。浏览器验收额外需要 Playwright 的 Chromium，使用 python tests/browser_v4.py。
+- [架构回顾与清理清单](docs/architecture-review.md)记录历史设计、已复现的风险及保留范围。已有人工文字时，批量起草请勾选“批量研判 · 只处理文字”。
+- 完成安装后运行 python -m scripts.check_isolation 和 python -m pytest。浏览器验收额外需要 Playwright 的 Chromium，使用 python tests/browser_v41.py 验证导入，使用 python tests/browser_v4.py 验证工作集。
 - 仅通过标准文件或配置的 HTTP 服务与外部系统交换结果，无训练工程导入依赖。
 - 本地配置保存在 .env，工作数据保存在 workspace/。备份时请同时保留原始文件、标注版本和数据库。
 - 预览包包含未审核信息，不可直接用作独立黄金集。核验包要求人工审核、知识适用条件复核及隔离检查通过。

@@ -231,7 +231,14 @@ def export_package(
     versions = {}
     if versioned:
         samples, report, rules, cases = lineage.selection(
-            samples, mode, rules, cases, baseline
+            samples,
+            mode,
+            rules,
+            cases,
+            baseline,
+            strict_training=bool(
+                ((scope or {}).get("sampling_plan") or {}).get("guard_training")
+            ),
         )
     elif mode == "preview" and all(s.mask_revision_hash for s in samples):
         report = lineage.audit_scope({s.id for s in samples}, cases)
@@ -464,12 +471,17 @@ class ScopedExport(BaseModel):
 
 def distributions(samples: list[SampleRecord]) -> dict:
     unique = {s.id: s for s in samples}
+    splits = Counter(s.split for s in unique.values())
     source_counts = Counter(s.source_id or s.source for s in unique.values())
     overlap = Counter()
+    archived = Counter()
     with db.connect() as con:
-        for cid, sid in con.execute("select cohort_id,sid from cohort_members"):
+        for cid, sid, deleted in con.execute(
+            "select cohort_id,sid,deleted_at from cohort_members join cohort_plans on id=cohort_id"
+        ):
             if sid in unique:
-                overlap[cid] += 1
+                counts = archived if deleted else overlap
+                counts[cid] += 1
     return {
         "images": len(unique),
         "source_distribution": {
@@ -480,8 +492,13 @@ def distributions(samples: list[SampleRecord]) -> dict:
         "modality_distribution": dict(
             Counter("+".join(sorted(s.available_modalities)) for s in unique.values())
         ),
-        "split_distribution": dict(Counter(s.split for s in unique.values())),
+        "split_distribution": dict(splits),
+        "split_percent": {
+            k: round(100 * splits[k] / len(unique), 6) if unique else 0
+            for k in ("train", "val", "test")
+        },
         "cohort_overlap": dict(overlap),
+        "archived_cohort_overlap": dict(archived),
         "generation_jobs": dict(
             Counter(s.generation_job for s in samples if s.generation_job)
         ),
@@ -498,16 +515,13 @@ def scoped(request: ScopedExport) -> dict:
         raise ValueError("只补首次银标不能用于金标发布")
     seed = None
     plan = None
-    if request.cohort_id:
-        plans = cohorts.plans(request.cohort_id)
-        if not plans:
-            raise ValueError("工作集不存在")
-        plan = plans[0]["recipe"]
-        seed = plan["seed"]
     with db.connect() as con:
+        con.execute("BEGIN")
         query = "SELECT record FROM samples"
         args = ()
         if request.cohort_id:
+            plan = json.loads(db.active_cohort(con, request.cohort_id)["recipe"])
+            seed = plan["seed"]
             query += " WHERE id IN (SELECT sid FROM cohort_members WHERE cohort_id=?)"
             args = (request.cohort_id,)
         records = [

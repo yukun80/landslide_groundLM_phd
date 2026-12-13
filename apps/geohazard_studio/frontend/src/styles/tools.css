@@ -350,3 +350,192 @@
     word-break: break-word;
   }
 }
+.tools.importDialog {
+  width: min(94vw, 660px);
+  margin: 0;
+  padding: 22px;
+}
+.sourceForm,
+.builtinFields,
+.sourceSummary {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.sourceSummary,
+.receipt,
+.jobFilter {
+  padding: 12px 16px;
+  background: var(--subtle);
+  border-radius: 9px;
+  color: var(--sidebar);
+  overflow-wrap: anywhere;
+}
+.sourceSummary {
+  font-size: 13px;
+  line-height: 1.55;
+  gap: 5px;
+}
+.sourceSummary code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sourceSummary details,
+.sourcePreview details {
+  border: 0;
+  padding: 3px 0;
+}
+.sourceSummary summary {
+  cursor: pointer;
+  color: var(--primary);
+}
+.importDialog .actions > label:first-child {
+  flex: 1;
+  min-width: 140px;
+}
+.importDialog .actions {
+  align-items: end;
+}
+.importDialog label,
+.sourceForm label,
+.importDialog select {
+  min-width: 0;
+  max-width: 100%;
+}
+.sourcePreview pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.sourcePreview .tableWrap :is(th, td) {
+  padding: 6px 10px;
+}
+.receipt {
+  width: min(1440px, 92%);
+  margin: 16px auto;
+  background: var(--faint);
+}
+.jobFilter {
+  margin-bottom: 12px;
+}
+@media (max-width: 640px) {
+  .tools.importDialog {
+    padding: 15px;
+  }
+  .importDialog .actions {
+    gap: 8px;
+  }
+  .sourceForm .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.importDialog .note {
+  padding: 9px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.cohortLibrary .preview {
+  background: var(--background);
+  border: 1px solid var(--line);
+  padding: 15px;
+}
+.cohortLibrary .preview b {
+  font-size: 15px;
+}
+.cohortLibrary .guard[role="alert"] {
+  color: var(--warning);
+  background: var(--warm);
+}
+.cohortLibrary .row {
+  flex-wrap: wrap;
+}
+.cohortLibrary .actions {
+  margin-top: 12px;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cohortLibrary button.danger {
+  background: transparent;
+  border-color: transparent;
+  padding-inline: 4px;
+}
+.cohortLibrary button.danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.cohortConfirm {
+  width: min(450px, 94vw);
+  max-height: 90vh;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  border-radius: 16px;
+  background: var(--surface);
+  padding: 24px;
+  box-shadow: var(--shadow);
+}
+.cohortConfirm::backdrop {
+  background: color-mix(in srgb, var(--nav) 55%, transparent);
+}
+.cohortConfirm > * + * {
+  margin-top: 14px;
+}
+.cohortConfirm h2 {
+  font-size: 20px;
+}
+.cohortConfirm .actions {
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+}
+.cohortConfirm button.danger {
+  color: var(--surface);
+  background: var(--danger);
+  border-color: var(--danger);
+  padding-inline: 14px;
+}
+.tools .cohortConfirm [role="alert"] {
+  color: var(--danger);
+}
+
+.readings {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  margin: 10px 0;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+  line-height: 1.6;
+}
+.readings summary {
+  cursor: pointer;
+  color: var(--primary);
+}
+.readings p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.readings small {
+  display: block;
+  color: var(--muted);
+}
+.draftSuggestion {
+  display: block;
+  padding: 9px;
+  border-left: 3px solid var(--primary);
+  background: var(--faint);
+  color: var(--ink);
+  font-weight: normal;
+  white-space: pre-line;
+}
+.draftSource {
+  display: block;
+  margin: 8px 14px;
+  line-height: 1.55;
+  color: var(--muted);
+}

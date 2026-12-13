@@ -1,7 +1,25 @@
-import { useState } from "react";
+import { IntakePreview } from "./IntakePreview";
+import { useEffect, useState } from "react";
 import { api, labels } from "./api";
 import type { ToolProps } from "./StudioTools";
-export function Sources({ config, notify, reload }: ToolProps) {
+import {
+  FreshSplitNotice,
+  initialRange,
+  ImportRange,
+  Preview,
+  PreviewSummary,
+  sourceSplit,
+  importRegistered,
+  canImport,
+  splits,
+} from "./SourceImport";
+export function Sources({
+  config,
+  notify,
+  reload,
+  imported,
+  editId,
+}: ToolProps) {
   const blank = {
     id: "",
     name: "",
@@ -10,6 +28,12 @@ export function Sources({ config, notify, reload }: ToolProps) {
     mask_pattern: "mask/{stem}.png",
     no_mask: false,
     split: "train",
+    split_mode: "uniform",
+    split_manifest: "",
+    review_manifest: "",
+    ratios: [80, 10, 10],
+    preserve_train: true,
+    seed: 42,
     hazard_type: "landslide",
     region: "",
     evidence: "",
@@ -20,11 +44,18 @@ export function Sources({ config, notify, reload }: ToolProps) {
     thresholds: "{}",
   };
   const [form, set] = useState(blank),
-    [result, show] = useState<any>(),
+    [result, show] = useState<Preview>(),
     [busy, wait] = useState(false),
-    [count, limit] = useState(20),
-    [offset, start] = useState(0);
+    [range, setRange] = useState(initialRange);
+  useEffect(() => {
+    if (editId)
+      api("/sources/" + editId)
+        .then(load)
+        .catch((e) => notify(String(e), true));
+  }, [editId]);
+  const [dirty, markDirty] = useState(false);
   function change(p: Partial<typeof blank>) {
+    markDirty(true);
     set({ ...form, ...p });
     show(undefined);
   }
@@ -41,6 +72,8 @@ export function Sources({ config, notify, reload }: ToolProps) {
     );
   }
   function load(r: any) {
+    markDirty(false);
+    setRange(initialRange);
     set({
       ...blank,
       ...r,
@@ -84,6 +117,13 @@ export function Sources({ config, notify, reload }: ToolProps) {
         root,
         split,
         hazard_type,
+        split_mode: form.split_mode,
+        split_manifest:
+          form.split_mode === "uniform" ? "" : form.split_manifest,
+        review_manifest: form.review_manifest,
+        ratios: form.ratios,
+        seed: form.seed,
+        preserve_train: form.preserve_train,
         no_mask,
         rgb_glob,
         mask_pattern: no_mask ? "" : mask_pattern,
@@ -110,16 +150,14 @@ export function Sources({ config, notify, reload }: ToolProps) {
       load(r);
       reload();
       if (action === "save") {
-        notify("已保存目录，批量任务中可以直接选择");
+        notify(
+          "已保存登记。可在样本库的导入数据或批量任务中选择，尚未导入图像。",
+        );
         return;
       }
-      const res = await api(
-        "/sources/" + r.id + "/import?count=" + count + "&offset=" + offset,
-        "POST",
-      );
-      notify("新增 " + res.added + " 张，扫描 " + res.total + " 张");
-      reload();
+      if (result) imported(await importRegistered(r.id, range, result));
     } catch (e) {
+      show(undefined);
       notify(String(e), true);
     } finally {
       wait(false);
@@ -131,8 +169,10 @@ export function Sources({ config, notify, reload }: ToolProps) {
         <div className="row">
           <h3>已登记 · {config.sources.length}</h3>
           <button
+            disabled={busy}
             onClick={() => {
               set(blank);
+              setRange(initialRange);
               show(undefined);
             }}
           >
@@ -143,16 +183,17 @@ export function Sources({ config, notify, reload }: ToolProps) {
           <button
             className={"sourceItem " + (item.id === form.id ? "active" : "")}
             key={item.id}
+            disabled={busy}
             onClick={() => load(item)}
           >
             {item.name}
             <small>
-              {labels[item.split]} · {config.hazards[item.hazard_type]?.name}
+              {sourceSplit(item)} · {config.hazards[item.hazard_type]?.name}
             </small>
           </button>
         ))}
         <p>
-          支持本机可读目录。预检只统计匹配和坐标信息，入库时才检查图像质量。
+          预检只读，保存登记只保存规则。确认导入后，样本才会进入样本库和隔离审核区。
         </p>
         <p>
           可用变量包括文件名 {"{name}"}、无扩展名的 {"{stem}"}、相对父目录{" "}
@@ -161,88 +202,195 @@ export function Sources({ config, notify, reload }: ToolProps) {
       </section>
       <section>
         <h3>目录与配对规则</h3>
-        <div className="fields">
-          {input("name", "数据源名称", "例 · 河谷灾后调查")}
-          {input("root", "本地根目录", "绝对路径")}
-          {input("rgb_glob", "光学图像匹配规则")}
-          {!form.no_mask && input("mask_pattern", "原始掩码配对规则")}
-          <label>
-            默认灾种
-            <select
-              value={form.hazard_type}
-              onChange={(e) => change({ hazard_type: e.target.value })}
-            >
-              {Object.values(config.hazards).map((h) => (
-                <option key={h.code} value={h.code}>
-                  {h.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            数据划分
-            <select
-              value={form.split}
-              onChange={(e) => change({ split: e.target.value })}
-            >
-              {["train", "val", "test"].map((k) => (
-                <option key={k} value={k}>
-                  {labels[k]}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <label className="inline">
-          <input
-            type="checkbox"
-            checked={form.no_mask}
-            onChange={(e) => change({ no_mask: e.target.checked })}
-          />
-          无原始掩码，后续生成候选
-        </label>
-        <details>
-          <summary>多类别与辅助图层</summary>
-          {!form.no_mask && (
+        <fieldset disabled={busy} className="sourceForm">
+          <div className="fields">
+            {input("name", "数据源名称", "例 · 河谷灾后调查")}
+            {input("root", "本地根目录", "绝对路径")}
+            {input("rgb_glob", "光学图像匹配规则")}
+            {!form.no_mask && input("mask_pattern", "原始掩码配对规则")}
             <label>
-              像元值与灾种（留空对象即二值）
-              <input
-                aria-label="像元映射"
-                value={form.class_map}
-                onChange={(e) => change({ class_map: e.target.value })}
+              默认灾种
+              <select
+                value={form.hazard_type}
+                onChange={(e) => change({ hazard_type: e.target.value })}
+              >
+                {Object.values(config.hazards).map((h) => (
+                  <option key={h.code} value={h.code}>
+                    {h.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              划分方式
+              <select
+                aria-label="划分方式"
+                value={form.split_mode}
+                onChange={(e) => change({ split_mode: e.target.value })}
+              >
+                <option value="uniform">统一划分</option>
+                <option value="manifest">沿用划分清单</option>
+                <option value="ratio">按比例划分</option>
+              </select>
+            </label>
+            {form.split_mode === "uniform" && (
+              <label>
+                数据划分
+                <select
+                  value={form.split}
+                  onChange={(e) => change({ split: e.target.value })}
+                >
+                  {["train", "val", "test"].map((k) => (
+                    <option key={k} value={k}>
+                      {labels[k]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+          {form.split_mode === "ratio" && (
+            <>
+              <label>
+                划分用途
+                <select
+                  aria-label="划分用途"
+                  value={form.preserve_train ? "keep" : "fresh"}
+                  onChange={(e) =>
+                    change({ preserve_train: e.target.value === "keep" })
+                  }
+                >
+                  <option value="keep">保留已知训练样本，再分配剩余图像</option>
+                  <option value="fresh">从头划分，忽略原清单的分组</option>
+                </select>
+              </label>
+              {!form.preserve_train && <FreshSplitNotice />}
+              <div className="actions">
+                {splits.map((k, i) => (
+                  <label key={k}>
+                    {labels[k]}比例（%）
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="any"
+                      value={form.ratios[i]}
+                      onChange={(e) =>
+                        change({
+                          ratios: form.ratios.map((v, n) =>
+                            n === i ? +e.target.value : v,
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                ))}
+                <label>
+                  随机种子
+                  <input
+                    type="number"
+                    value={form.seed}
+                    onChange={(e) => change({ seed: +e.target.value })}
+                  />
+                </label>
+                <b
+                  className={
+                    Math.abs(form.ratios.reduce((a, b) => a + b) - 100) < 1e-8
+                      ? ""
+                      : "danger"
+                  }
+                >
+                  合计 {Number(form.ratios.reduce((a, b) => a + b).toFixed(6))}%
+                </b>
+              </div>
+              <small>
+                以整目录原图为分母，含历史待复核。已固定的图像不会移动，实际占比以预检为准。
+              </small>
+            </>
+          )}
+          {form.split_mode !== "uniform" && (
+            <label>
+              划分清单{form.split_mode === "ratio" && "（可选）"}
+              <textarea
+                rows={2}
+                value={form.split_manifest}
+                onChange={(e) => change({ split_manifest: e.target.value })}
+                placeholder="包含 train、val、test 清单的目录，或每行一个 JSONL / TXT 文件路径"
               />
-              <small>{'例 {"1":"debris_flow","2":"talus_slope"}'}</small>
             </label>
           )}
-          <label>
-            辅助模态配对
+          {input(
+            "review_manifest",
+            "历史待复核清单（可选）",
+            "待复核目录或 review_queue.jsonl，命中后先进入隔离审核区",
+          )}
+          <label className="inline">
             <input
-              aria-label="辅助映射"
-              value={form.modalities}
-              onChange={(e) => change({ modalities: e.target.value })}
+              type="checkbox"
+              checked={form.no_mask}
+              onChange={(e) => change({ no_mask: e.target.checked })}
             />
+            无原始掩码，后续生成候选
+          </label>
+          <details>
+            <summary>多类别与辅助图层</summary>
+            {!form.no_mask && (
+              <label>
+                像元值与灾种（留空对象即二值）
+                <input
+                  aria-label="像元映射"
+                  value={form.class_map}
+                  onChange={(e) => change({ class_map: e.target.value })}
+                />
+                <small>{'例 {"1":"debris_flow","2":"talus_slope"}'}</small>
+              </label>
+            )}
+            <label>
+              辅助模态配对
+              <input
+                aria-label="辅助映射"
+                value={form.modalities}
+                onChange={(e) => change({ modalities: e.target.value })}
+              />
+              <small>
+                {
+                  '例 {"DEM":"dem/{stem}.tif","Before":"before/{name}"}，也支持 InSAR、IR 和 valid。'
+                }
+              </small>
+            </label>
+          </details>
+          <details>
+            <summary>图像质检阈值与来源区域声明</summary>
+            {input("thresholds", "本目录阈值")}
             <small>
               {
-                '例 {"DEM":"dem/{stem}.tif","Before":"before/{name}"}，也支持 InSAR、IR 和 valid。'
+                '例 {"min_blur":40,"max_noise":0.24,"min_valid":0.5}。只影响新入库图像。'
               }
             </small>
-          </label>
-        </details>
-        <details>
-          <summary>图像质检阈值与来源区域声明</summary>
-          {input("thresholds", "本目录阈值")}
-          <small>
-            {
-              '例 {"min_blur":40,"max_noise":0.24,"min_valid":0.5}。只影响新入库图像。'
-            }
-          </small>
-          <div className="fields">
-            {input("region", "确认来源区域（可选）")}
-            {input("evidence", "核查依据")}
-            {input("reviewer", "确认人")}
-            {input("prefix", "适用文件前缀")}
-          </div>
-        </details>
+            <div className="fields">
+              {form.split_mode !== "uniform" && (
+                <label>
+                  区域声明仅适用
+                  <select
+                    aria-label="区域声明划分"
+                    value={form.split}
+                    onChange={(e) => change({ split: e.target.value })}
+                  >
+                    {splits.map((k) => (
+                      <option key={k} value={k}>
+                        {labels[k]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {input("region", "确认来源区域（可选）")}
+              {input("evidence", "核查依据")}
+              {input("reviewer", "确认人")}
+              {input("prefix", "适用文件前缀")}
+            </div>
+          </details>
+        </fieldset>
         <div className="actions">
           <button disabled={busy} onClick={() => act("preview")}>
             预检预览
@@ -260,53 +408,25 @@ export function Sources({ config, notify, reload }: ToolProps) {
             </button>
           )}
         </div>
-        {result && (
-          <div className="preview">
-            <b>
-              图像 {result.images} · 匹配掩码 {result.masks} · 有坐标{" "}
-              {result.crs} · 无法读取 {result.corrupted}
-            </b>
-            <pre>
-              {Object.keys(result.modalities).length
-                ? Object.entries(result.modalities)
-                    .map(([k, n]) => k + " " + n)
-                    .join(" · ")
-                : "未配置辅助图层"}
-              {"\n"}
-              {result.examples
-                .map((x: any) => Object.values(x).join(" → "))
-                .join("\n")}
-            </pre>
-          </div>
+        {form.id && !dirty && (
+          <IntakePreview
+            key={form.id}
+            id={form.id}
+            busy={busy}
+            wait={wait}
+            notify={notify}
+            imported={imported}
+          />
         )}
-        <div className="actions">
-          <label>
-            起始序号
-            <input
-              type="number"
-              min="0"
-              value={offset}
-              onChange={(e) => start(+e.target.value)}
-            />
-          </label>
-          <label>
-            本次张数
-            <input
-              type="number"
-              min="1"
-              max="500"
-              value={count}
-              onChange={(e) => limit(+e.target.value)}
-            />
-          </label>
-          <button
-            disabled={busy}
-            className="primary"
-            onClick={() => act("import")}
-          >
-            {busy ? "处理中…" : "保存并导入"}
-          </button>
-        </div>
+        {result && <PreviewSummary result={result} />}
+        <ImportRange value={range} change={setRange} preview={result} />
+        <button
+          disabled={busy || !canImport(result, range)}
+          className="primary"
+          onClick={() => act("import")}
+        >
+          {busy ? "处理中…" : result ? "保存并导入" : "请先预检"}
+        </button>
       </section>
     </div>
   );

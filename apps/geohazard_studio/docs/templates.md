@@ -16,8 +16,8 @@
 |环节|何时生效|
 |---|---|
 |local_visual_obs|本地视觉直出或双模型中的形态观察|
-|deepseek_synthesis|双模型的文字合成，仅接收文字观察和证据|
-|cloud_vlm_direct|云端视觉模型读取编号图直出|
+|deepseek_synthesis|旧配方的 DeepSeek 文字合成，仅接收文字观察和证据|
+|cloud_vlm_direct|DeepSeek 读取原图和编号图直出，旧配方也可读取编号图|
 |t1_t4_qa|各模型最终输出的前四项任务|
 |t5_report|各模型最终报告|
 

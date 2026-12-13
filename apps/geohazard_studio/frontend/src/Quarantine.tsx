@@ -1,8 +1,9 @@
 import { useState, useEffect } from "react";
 import { ShieldAlert } from "lucide-react";
-import { api, Sample, disposition, flagNames } from "./api";
+import { api, Sample, disposition, flagNames, labels } from "./api";
 import type { ToolProps } from "./StudioTools";
 export function Quarantine({ notify, go, config }: ToolProps) {
+  const [history, onlyHistory] = useState(false);
   const [status, filter] = useState("quarantined"),
     [src, source] = useState(""),
     [items, show] = useState<Sample[]>([]),
@@ -24,7 +25,8 @@ export function Quarantine({ notify, go, config }: ToolProps) {
         "&triage=" +
         status +
         "&source=" +
-        encodeURIComponent(src),
+        encodeURIComponent(src) +
+        (history ? "&quality=historical" : ""),
     )
       .then((r) => {
         if (live) {
@@ -37,7 +39,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
     return () => {
       live = false;
     };
-  }, [num, src, status, tick]);
+  }, [num, src, status, tick, history]);
   async function decide(next: string) {
     wait(true);
     try {
@@ -89,6 +91,17 @@ export function Quarantine({ notify, go, config }: ToolProps) {
               <option key={v}>{v}</option>
             ))}
           </select>
+          <label className="inline">
+            <input
+              type="checkbox"
+              checked={history}
+              onChange={(e) => {
+                onlyHistory(e.target.checked);
+                turn(1);
+              }}
+            />
+            仅历史待复核
+          </label>
           <button
             onClick={() =>
               pick(
@@ -187,6 +200,18 @@ export function Quarantine({ notify, go, config }: ToolProps) {
             <small>
               {s.source} · {config.hazards[s.hazard_type]?.name}
             </small>
+            {s.historical_review?.id && (
+              <small>
+                历史待复核 · {s.historical_review.id} · 原
+                {labels[s.historical_review.original_split || ""] || "划分未知"}{" "}
+                · 现{labels[s.split]}
+                {s.historical_review.screening_iou != null &&
+                  " · 旧筛查 IoU " + s.historical_review.screening_iou}
+                {s.historical_review.defect_tags?.length
+                  ? " · " + s.historical_review.defect_tags.join("、")
+                  : ""}
+              </small>
+            )}
             <div>
               {s.image_flags.map((f) => (
                 <span className="flag" key={f}>

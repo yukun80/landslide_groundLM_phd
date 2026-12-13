@@ -50,6 +50,8 @@ export type ToolProps = {
   config: Settings;
   notify: Notify;
   reload: () => void;
+  editId: string;
+  imported: (r: import("./SourceImport").Receipt) => void;
   reviewCohort: (id: string) => void;
   go: (p: number, s?: Sample) => void;
 };

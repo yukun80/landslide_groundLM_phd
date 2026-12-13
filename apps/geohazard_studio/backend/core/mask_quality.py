@@ -45,7 +45,11 @@ def prioritize(sample: SampleRecord) -> None:
         sample.needs_review_priority = 1
     elif sample.review.scene == "hidden_conflict":
         sample.needs_review_priority = 2
-    elif sample.text_warning:
+    elif (
+        sample.text_warning
+        or sample.assessment.get("differences")
+        or sample.assessment.get("proposal", {}).get("differences")
+    ):
         sample.needs_review_priority = 3
     else:
         sample.needs_review_priority = 4

@@ -1,12 +1,13 @@
 from io import BytesIO
-from itertools import islice
 
 from fastapi import APIRouter, Query, Response
 from PIL import Image
 from pydantic import BaseModel
 
 from backend import db
+from backend.core import batch_runner as batch
 from backend.core import hazard_taxonomy as hazards
+from backend.core import intake
 from backend.core import prompt_templates as prompts
 from backend.core import quality_triage as qc
 from backend.core import rag_workshop as rag
@@ -54,21 +55,72 @@ def remove(identifier: str):
         }
 
 
+@router.post("/sources/{identifier}/preview")
+def preview_registered(identifier: str):
+    source = generic.lookup(identifier)
+    return {
+        **generic.preview(source),
+        "directory": {"id": identifier, **source.model_dump()},
+    }
+
+
+class IntakeRequest(BaseModel):
+    counts: dict[str, int]
+    seed: int = 42
+    spatial: bool = False
+    balance_prefix: bool = False
+
+
+@router.post("/sources/{identifier}/intake-preview")
+def intake_preview(identifier: str, request: IntakeRequest):
+    return intake.preview(identifier, **request.model_dump())
+
+
 @router.post("/sources/{identifier}/import")
 def add(
-    identifier: str, offset: int = Query(0, ge=0), count: int = Query(20, ge=1, le=500)
+    identifier: str,
+    offset: int = Query(0, ge=0),
+    count: int = Query(20, ge=1, le=1000000),
+    all_items: bool = False,
+    minimum_area_px: int = 1,
+    preview_key: str = "",
 ):
-    source = generic.lookup(identifier)
-    ids = []
-    added = 0
-    for row in islice(generic.scan(source), offset, offset + count):
-        s = generic.sample(source, row["paths"], identifier)
-        if db.save(s, "import", {"source_id": identifier, "key": s.key}):
-            added += 1
-        elif db.get(s.id).split != s.split:
-            raise ValueError("原图已归属其他划分")
-        ids.append(s.id)
-    return {"added": added, "total": len(ids), "ids": ids}
+    dataset = batch.Dataset(
+        source="generic_dir",
+        source_id=identifier,
+        offset=offset,
+        count=count,
+        all_items=all_items,
+        mask_policy="keep",
+        minimum_area_px=minimum_area_px,
+        preview_key=preview_key,
+    )
+    recipe = batch.Recipe(
+        datasets=[dataset],
+        catalog_only=True,
+        max_samples=1000000 if all_items else count,
+    )
+    background = all_items or count > 500
+    job = batch.run(recipe, background=background)
+    if background:
+        return {"job": job, "background": True}
+    info = batch.status(job)
+    with db.connect() as con:
+        ids = [
+            r[0]
+            for r in con.execute(
+                "select sid from batch_job_items where job=? and stage=4 order by seq",
+                (job,),
+            )
+        ]
+    return {
+        **info["catalog"],
+        "ids": ids,
+        "job": job,
+        "background": False,
+        "failed": info["failure_count"],
+        "errors": info["failed"],
+    }
 
 
 @router.post("/merge")

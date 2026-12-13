@@ -10,16 +10,18 @@ from backend import db
 from backend.api.routes import router
 from backend.api.v3 import router as v3
 from backend.api.v4 import router as v4
+from backend.core.batch_runner import recover_interrupted
 from backend.settings import HOME
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    recover_interrupted()
     yield
 
 
-app = FastAPI(title="GeoHazard Studio", version="4.0", lifespan=lifespan)
+app = FastAPI(title="GeoHazard Studio", version="1.0", lifespan=lifespan)
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )
@@ -34,7 +36,11 @@ async def local_only(request: Request, call_next):
         "testserver",
     ):
         return JSONResponse({"detail": "仅限本机操作"}, 403)
-    return await call_next(request)
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/index.html", "/api/settings") or path.startswith("/api/cohorts"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 async def invalid(request: Request, exc: Exception):

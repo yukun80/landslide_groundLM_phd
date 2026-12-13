@@ -9,12 +9,12 @@ import {
   Check,
   ChevronRight,
   ChevronLeft,
-  X,
-  ArrowRight,
   AlertCircle,
   Layers,
 } from "lucide-react";
 import { SampleListPane, emptyFilters, Filters, Page } from "./SampleListPane";
+import { ImportDialog } from "./ImportDialog";
+import { Receipt, receiptText } from "./SourceImport";
 import { BatchJobDrawer } from "./BatchJobDrawer";
 import { api, labels, Sample, Settings, name } from "./api";
 import "./styles/tokens.css";
@@ -31,11 +31,14 @@ function App() {
     [drawer, draw] = useState(false),
     [config, configure] = useState<Settings>(),
     [modal, show] = useState(false),
-    [busy, setBusy] = useState(false),
+    [jobId, focusJob] = useState(""),
+    [lastImport, receipt] = useState<Receipt>(),
+    [editId, edit] = useState(""),
     [toast, setToast] = useState({ text: "", error: false });
   const [filters, filter] = useState(emptyFilters),
     [number, turn] = useState(1),
-    [tick, refresh] = useState(0);
+    [tick, refresh] = useState(0),
+    [loadedTick, loaded] = useState(-1);
   const [result, setResult] = useState<Page>({
     page: 1,
     items: [],
@@ -50,23 +53,75 @@ function App() {
   };
   const fetchPage = (num: number, f = filters) =>
     api<Page>("/samples?page=" + num + "&" + new URLSearchParams(f));
-  const [adapter, setAdapter] = useState("demo"),
-    [dirty, setDirty] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const notify = (text: string, error = false) => setToast({ text, error });
   const init = () => refresh((k) => k + 1);
+  const cohortVersion = config ? (config.cohort_api_version ?? 0) : null;
+  const assessmentVersion = config?.assessment_version;
   useEffect(() => {
+    let live = true;
+    async function reconnect() {
+      try {
+        const settings = await api<Settings>("/settings");
+        if (
+          live &&
+          ((settings.cohort_api_version ?? 0) !== cohortVersion ||
+            settings.assessment_version !== assessmentVersion)
+        )
+          init();
+      } catch (e) {
+        if (live) notify(String(e), true);
+      }
+    }
+    window.addEventListener("focus", reconnect);
+    window.addEventListener("online", reconnect);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", reconnect);
+      window.removeEventListener("online", reconnect);
+    };
+  }, [cohortVersion, assessmentVersion]);
+  useEffect(() => {
+    if (!("BroadcastChannel" in window)) return;
+    const channel = new BroadcastChannel("studio-cohorts");
+    channel.onmessage = init;
+    return () => channel.close();
+  }, []);
+  const lostCohort = !!(
+    config &&
+    filters.cohort_id &&
+    !config.cohorts.some((c) => c.cohort_id === filters.cohort_id)
+  );
+  useEffect(() => {
+    if (!lostCohort) return;
+    if (page === 1 || page === 2) {
+      notify("此工作集已移除。当前标注仍可保存，请返回样本库重新选择。", true);
+    } else {
+      change("cohort_id", "");
+      notify("工作集已移除，已解除样本库的工作集筛选");
+    }
+  }, [lostCohort, page]);
+  useEffect(() => {
+    let live = true;
     Promise.all([
       api<Settings>("/settings"),
       api("/sources"),
       api("/hazards"),
       api("/cohorts"),
     ])
-      .then(([settings, sources, hazards, cohorts]) =>
-        configure({ ...settings, sources, hazards, cohorts }),
-      )
+      .then(([settings, sources, hazards, cohorts]) => {
+        if (!live) return;
+        configure({ ...settings, sources, hazards, cohorts });
+        loaded(tick);
+      })
       .catch((e) => notify(String(e), true));
+    return () => {
+      live = false;
+    };
   }, [tick]);
   useEffect(() => {
+    // 刷新时先确认原工作集仍可用，避免向已移除的名单请求样本。
+    if (lostCohort || loadedTick !== tick) return;
     let active = true;
     const timer = setTimeout(() => {
       fetchPage(number)
@@ -79,7 +134,7 @@ function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [filters, number, tick]);
+  }, [filters, number, tick, loadedTick, lostCohort]);
   useEffect(() => {
     const id = setTimeout(() => setToast({ text: "", error: false }), 5500);
     return () => clearTimeout(id);
@@ -93,6 +148,7 @@ function App() {
   }, [dirty]);
   const index = result.items.findIndex((i) => i.id === sample?.id);
   async function go(p: number, s?: Sample, confirmed = false) {
+    if (p !== 4) edit("");
     const next = s || sample || result.items[0];
     if (
       !confirmed &&
@@ -163,21 +219,28 @@ function App() {
       notify(String(e), true);
     }
   }
-  async function ingest(form: HTMLFormElement) {
-    setBusy(true);
-    const data = Object.fromEntries(new FormData(form));
-    try {
-      const res = await api("/datasets/import", "POST", data);
-      await init();
-      show(false);
-      notify(
-        "已新增 " + res.added + " 例 · 跳过重复记录 " + (res.total - res.added),
-      );
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusy(false);
+  function openJobs(id = "") {
+    focusJob(id);
+    init();
+    draw(true);
+  }
+  function imported(r: Receipt) {
+    show(false);
+    init();
+    if (r.background) {
+      openJobs(r.job);
+      return;
     }
+    receipt(r);
+    notify(receiptText(r), !!r.failed);
+  }
+  function viewJob(id: string) {
+    if (dirty && !confirm("尚有未保存的修改，确认离开？")) return;
+    draw(false);
+    receipt(undefined);
+    filter({ ...emptyFilters, job: id });
+    turn(1);
+    go(0, undefined, true);
   }
   return (
     <>
@@ -203,7 +266,7 @@ function App() {
             );
           })}
         </nav>
-        <button className="batch" onClick={() => draw(true)}>
+        <button className="batch" onClick={() => openJobs()}>
           <Layers />
           批量任务
         </button>
@@ -214,7 +277,7 @@ function App() {
             : config?.offline
               ? "离线工作区"
               : "本地工作区"}{" "}
-          <small>V4.0</small>
+          <small>V1.0</small>
         </div>
       </header>
       {(page === 0 || page >= 3) && <ToolNav page={page} go={go} />}
@@ -222,6 +285,8 @@ function App() {
         config && (
           <StudioTools
             page={page}
+            editId={editId}
+            imported={imported}
             config={config}
             reload={init}
             reviewCohort={(id) => {
@@ -234,18 +299,30 @@ function App() {
           />
         )
       ) : page === 0 ? (
-        <SampleListPane
-          cohorts={config?.cohorts || []}
-          hazards={config?.hazards || {}}
-          result={result}
-          filters={filters}
-          change={change}
-          turn={turn}
-          open={(s) => go(1, s)}
-          show={() => show(true)}
-          reload={init}
-          start={startReview}
-        />
+        <>
+          {lastImport && (
+            <div className="receipt actions">
+              <span>{receiptText(lastImport)}</span>
+              <button onClick={() => viewJob(lastImport.job)}>
+                查看本次样本
+              </button>
+              <button onClick={() => openJobs(lastImport.job)}>任务详情</button>
+              <button onClick={() => receipt(undefined)}>收起</button>
+            </div>
+          )}
+          <SampleListPane
+            cohorts={config?.cohorts || []}
+            hazards={config?.hazards || {}}
+            result={result}
+            filters={filters}
+            change={change}
+            turn={turn}
+            open={(s) => go(1, s)}
+            show={() => show(true)}
+            reload={init}
+            start={startReview}
+          />
+        </>
       ) : page === 3 ? (
         config && <Knowledge config={config} notify={notify} />
       ) : (
@@ -262,7 +339,7 @@ function App() {
               <div className="row">
                 <button
                   title="上一例"
-                  disabled={index <= 0 && number === 1}
+                  disabled={lostCohort || (index <= 0 && number === 1)}
                   onClick={() => step(-1)}
                 >
                   <ChevronLeft />
@@ -270,7 +347,9 @@ function App() {
                 {(number - 1) * 40 + index + 1} / {result.total}
                 <button
                   title="下一例"
-                  disabled={(number - 1) * 40 + index + 1 >= result.total}
+                  disabled={
+                    lostCohort || (number - 1) * 40 + index + 1 >= result.total
+                  }
                   onClick={() => step(1)}
                 >
                   <ChevronRight />
@@ -292,6 +371,8 @@ function App() {
       )}
       {drawer && config && (
         <BatchJobDrawer
+          initialJob={jobId}
+          viewJob={viewJob}
           config={config}
           notify={notify}
           close={() => {
@@ -300,123 +381,19 @@ function App() {
           }}
         />
       )}
-      {modal && (
-        <div className="backdrop">
-          <form
-            className="modal"
-            onSubmit={(e) => {
-              e.preventDefault();
-              ingest(e.currentTarget);
-            }}
-          >
-            <div className="row">
-              <h2>导入数据</h2>
-              <button type="button" disabled={busy} onClick={() => show(false)}>
-                <X />
-              </button>
-            </div>
-            <p>原始数据只读，重复导入将保留已有的审核记录。</p>
-            <button
-              type="button"
-              onClick={() => {
-                show(false);
-                go(4);
-              }}
-            >
-              登记任意本地目录
-            </button>
-            <label>
-              数据格式
-              <select
-                name="source"
-                value={adapter}
-                onChange={(e) => setAdapter(e.target.value)}
-              >
-                {config?.adapters.map((k) => (
-                  <option key={k} value={k}>
-                    {k === "demo" ? "首轮样本 · 3 个来源，共 12 例" : k}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {adapter === "demo" ? (
-              <div className="note">
-                GDCLD 纯光学、多源滑坡及 GVLM 灾前灾后各 4 例。仅使用本机文件。
-              </div>
-            ) : (
-              <>
-                <label>
-                  本地目录（.env）
-                  <code>
-                    {config?.roots[
-                      config.adapter_roots[adapter] || "IMPORT_ROOT"
-                    ] || "尚未设置 IMPORT_ROOT"}
-                  </code>
-                </label>
-                {["GeoTIFF", "LabelMe", "COCO", "GVLM"].includes(adapter) && (
-                  <label>
-                    清单或标注文件
-                    <input
-                      name="index"
-                      placeholder={
-                        adapter === "GVLM"
-                          ? "留空使用四个预设区域"
-                          : "相对目录内的文件名，如 sample.json"
-                      }
-                      required={adapter !== "GVLM"}
-                    />
-                  </label>
-                )}
-                <div className="row">
-                  {adapter !== "GVLM" && (
-                    <label>
-                      划分
-                      <select name="split">
-                        <option value="train">训练</option>
-                        <option value="val">验证</option>
-                        {adapter !== "mm-dataset" && (
-                          <option value="test">测试</option>
-                        )}
-                      </select>
-                    </label>
-                  )}
-                  <label>
-                    起始序号
-                    <input
-                      type="number"
-                      defaultValue="0"
-                      min="0"
-                      name="offset"
-                    />
-                  </label>
-                  <label>
-                    读取数量
-                    <input
-                      type="number"
-                      name="count"
-                      min="1"
-                      max="20"
-                      defaultValue="4"
-                    />
-                  </label>
-                </div>
-              </>
-            )}
-            <label>
-              最小实例面积（像素）
-              <input
-                type="number"
-                name="minimum_area_px"
-                defaultValue="1"
-                min="1"
-              />
-            </label>
-            <button className="primary" disabled={busy}>
-              {busy ? "正在核对与导入…" : "确认导入"}
-              <ArrowRight />
-            </button>
-          </form>
-        </div>
+      {modal && config && (
+        <ImportDialog
+          config={config}
+          notify={notify}
+          close={() => show(false)}
+          refresh={init}
+          imported={imported}
+          manage={(id) => {
+            show(false);
+            edit(id);
+            go(4);
+          }}
+        />
       )}
       {toast.text && (
         <div

@@ -1,4 +1,5 @@
 from backend import db
+from backend.core import local_runtime
 from backend.core import osm_gis_engine as gis
 from backend.core.instance_engine import invalidate_all, source_signature
 from backend.core.llm_providers import TASKS, check_grounding, draft, model_recipe
@@ -47,12 +48,28 @@ def refresh(
         raise ValueError("请先完成隔离审核或确认缺失的掩码")
     f = observe(s)
     try:
-        response = draft(s, f, provider, simulated, job, maximum, rule_ids)
+        with local_runtime.session():
+            response = draft(s, f, provider, simulated, job, maximum, rule_ids)
     except ValueError as error:
         s.text_warning = str(error)
         db.save(s, "draft_error", {"message": s.text_warning})
         raise
+    return apply_draft(s, response, job)
+
+
+def apply_draft(s: SampleRecord, response: dict, job: str = "") -> dict:
+    check_grounding(response["answers"], gis.facts(s))
     old = s.review.model_dump()
+    s.manual_text = False
+    s.assessment = (
+        {
+            "views": response.get("views", {}),
+            "differences": response.get("differences", []),
+            "key": response.get("key", ""),
+        }
+        if response.get("views")
+        else {}
+    )
     s.review = s.review.model_copy(
         update={
             "answers": response["answers"],
@@ -77,6 +94,9 @@ def refresh(
     s.provider = response["provider"]
     s.model_recipe = model_recipe(s.provider)
     s.model_recipe["mode"] = s.text_pipeline_mode
+    if response.get("views"):
+        s.model_recipe["models"] = {k: v["model"] for k, v in response["views"].items()}
+        s.model_recipe["disputed"] = bool(response["differences"])
     s.cited_rules = response.get("rules", {})
     s.text_warning = ""
     db.save(
@@ -119,6 +139,10 @@ def review(s: SampleRecord, r: Review) -> None:
         raise ValueError("空间事实已改变，请刷新后重新审核")
     if "rag_case_sync" in s.derived and (r != s.review or not approved):
         s.derived["rag_case_sync"].stale = True
+    if approved or r.answers != s.review.answers:
+        s.manual_text = True
+    if approved:
+        s.assessment.pop("proposal", None)
     s.review = r
     s.reviewed_hash = s.mask_revision_hash if approved else ""
     if approved:

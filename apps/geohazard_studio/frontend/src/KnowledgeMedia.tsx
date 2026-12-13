@@ -180,19 +180,19 @@ function TableEditor({
 }: Common & { table: Table; change: (t: Partial<Table>) => void }) {
   const [provider, choose] = useState("qwen"),
     [busy, wait] = useState(false);
-  const active =
-    config.test_profile || (!config.offline && config.providers[provider]);
+  const active = config.test_profile || config.providers[provider];
   async function convert() {
     if (
       !config.test_profile &&
-      ["gemini", "openai"].includes(provider) &&
-      !confirm("将发送此截图至云端视觉服务并按额度计费，继续？")
+      provider === "deepseek_vision" &&
+      !confirm("将发送此截图和提示词至 DeepSeek 并按额度计费，继续？")
     )
       return;
     wait(true);
     try {
       const r = await api("/knowledge/tables/draft", "POST", {
         provider,
+        confirm_upload: provider === "deepseek_vision",
         path: table.table_image_rel_path,
         simulate: config.test_profile,
       });
@@ -227,7 +227,7 @@ function TableEditor({
               value={provider}
               onChange={(e) => choose(e.target.value)}
             >
-              {["qwen", "xiaomi", "openai", "gemini"].map((p) => (
+              {["qwen", "xiaomi", "deepseek_vision"].map((p) => (
                 <option key={p} value={p}>
                   {providers[p]}
                 </option>
@@ -240,7 +240,7 @@ function TableEditor({
               取消附图
             </button>
           </div>
-          {!active && <small>当前离线或服务未配置，请粘贴表格文字。</small>}
+          {!active && <small>服务未配置或已禁用，请粘贴表格文字。</small>}
         </>
       )}
       <label>

@@ -26,11 +26,26 @@ export type EditAction = {
   polygon?: Shape;
   candidate?: string;
 };
+export type Finding = {
+  views?: Record<string, { answer: Record<string, string> }>;
+  differences?: string[];
+  answers?: Record<string, string>;
+};
 export type Sample = {
+  drafting?: string;
+  assessment?: Finding & { proposal?: Finding };
+  manual_text?: boolean;
   hazard_type: string;
   hazard_types: string[];
   hazard_revision: number | null;
   image_flags: string[];
+  historical_review?: {
+    id?: string;
+    original_split?: string;
+    defect_tags?: string[];
+    screening_iou?: number;
+    priority?: string;
+  };
   quality_metrics: Record<string, number | boolean>;
   quality_reason: string;
   triage_status: string;
@@ -75,15 +90,13 @@ export type Sample = {
   window?: number[];
 };
 export type Settings = {
+  cohort_api_version?: number;
+  assessment_version?: number;
+  managed_models?: boolean;
+  interactive_limit?: number;
   cohorts: import("./Cohorts").Cohort[];
   hazards: Record<string, Hazard>;
-  sources: {
-    id: string;
-    name: string;
-    split: string;
-    root: string;
-    hazard_type: string;
-  }[];
+  sources: import("./SourceImport").Directory[];
   adapters: string[];
   adapter_roots: Record<string, string>;
   offline: boolean;
@@ -95,6 +108,30 @@ export type Settings = {
 };
 export type Point = [number, number];
 export type Notify = (message: string, error?: boolean) => void;
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+  toString() {
+    return this.message;
+  }
+}
+
+export const cohortUpdate =
+  "页面和后台的工作集版本不一致。请保存修改，重启工作台后刷新页面。";
+export function cohortCompatible(config: Pick<Settings, "cohort_api_version">) {
+  return config.cohort_api_version === 2;
+}
+
+// 页面打开后后台可能已被替换。提交前重新确认，避免向旧服务发送写入请求。
+export async function checkCohortVersion() {
+  if (!cohortCompatible(await api<Settings>("/settings")))
+    throw new ApiError(0, cohortUpdate);
+}
+
 export async function api<T = any>(
   path: string,
   method = "GET",
@@ -103,17 +140,21 @@ export async function api<T = any>(
   const form = data instanceof FormData;
   const reply = await fetch("/api" + path, {
     method,
+    cache: "no-store",
     headers: form ? {} : { "Content-Type": "application/json" },
     body: form ? data : JSON.stringify(data),
+  }).catch(() => {
+    throw new ApiError(0, "暂时无法连接工作台，请检查后台是否运行。");
   });
-  const payload = await reply
-    .json()
-    .catch(() => ({ detail: "服务未返回有效结果" }));
+  const payload = await reply.json().catch(() => {
+    throw new ApiError(reply.status, "服务未返回有效结果");
+  });
   if (!reply.ok)
-    throw Error(
-      Array.isArray(payload.detail)
+    throw new ApiError(
+      reply.status,
+      Array.isArray(payload?.detail)
         ? payload.detail.map((e: any) => e.msg).join(" · ")
-        : payload.detail,
+        : payload?.detail || "服务未返回有效结果",
     );
   return payload;
 }
@@ -168,14 +209,29 @@ export function name(s: Sample) {
 export const fraction = (s: Sample) => (s.fraction * 100).toFixed(2) + "%";
 
 export const providers: Record<string, string> = {
-  local: "本地事实模板",
-  qwen_deepseek: "本地 Qwen + DeepSeek",
-  xiaomi_deepseek: "本地 Xiaomi + DeepSeek",
-  qwen: "纯本地 · Qwen3.5-4B",
-  xiaomi: "纯本地 · Xiaomi-Lens-0",
-  gemini: "云端 · Gemini",
-  openai: "云端 · Qwen-VL / OpenAI 兼容",
+  local: "本地事实模板 · 不调用模型",
+  qwen: "本地 Qwen3.5-4B",
+  xiaomi: "本地 Xiaomi-Lens-0",
+  dual_local: "本地双模型联合研判",
+  deepseek_vision: "DeepSeek API · 上传图片与提示词",
 };
+export const draftLabels: Record<string, string> = {
+  empty: "未起草",
+  running: "研判中",
+  template: "基础草稿",
+  ready: "模型草稿待核验",
+  disputed: "模型有分歧",
+  suggested: "有对照建议",
+  manual: "人工修订",
+  stale: "需更新",
+  verified: "已核验",
+};
+export function preferred(config: Settings) {
+  return config.assessment_version === 1 &&
+    (config.providers.dual_local || config.test_profile)
+    ? "dual_local"
+    : "local";
+}
 export const priorities = ["", "标注异常", "观测冲突", "文字预警", "常规抽检"];
 export function stale(s: Sample) {
   return Object.entries(s.derived)
@@ -202,6 +258,7 @@ export const disposition: Record<string, string> = {
   abstain_quality: "质量拒答",
 };
 export const flagNames: Record<string, string> = {
+  historical_review: "历史待复核",
   uniform: "单一像素",
   blurry: "模糊",
   noisy: "噪点过多",

@@ -58,6 +58,22 @@ def stop(kind: str) -> None:
     print(kind, "已停止")
 
 
+def wait_for_memory(minimum: int, timeout: float = 20) -> None:
+    # WSL 中进程退出早于显存统计刷新。等前一个模型真正释放显存。
+    deadline = time.monotonic() + timeout
+    while True:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        )
+        if int(output.splitlines()[0]) >= minimum:
+            return
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"空闲显存小于 {minimum} MiB，请释放显存后继续。")
+        time.sleep(1)
+
+
 def start(kind: str, simulate: bool) -> None:
     for model in ("QWEN", "XIAOMI"):
         if running(model):
@@ -81,16 +97,7 @@ def start(kind: str, simulate: bool) -> None:
             raise SystemExit("请配置真实模型目录")
         minimum = int(os.getenv(kind + "_MIN_FREE_MIB") or 12000)
         if minimum > 0:
-            output = subprocess.check_output(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=memory.free",
-                    "--format=csv,noheader,nounits",
-                ],
-                text=True,
-            )
-            if int(output.splitlines()[0]) < minimum:
-                raise SystemExit(f"空闲显存小于 {minimum} MiB，未启动。")
+            wait_for_memory(minimum)
         raw = os.getenv(kind + "_COMMAND", "")
         if not raw and kind == "QWEN":
             raw = "transformers serve --host 127.0.0.1 --port {port} --force-model {weights}"

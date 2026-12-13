@@ -129,6 +129,7 @@ def compose(
     info: dict,
     observation: bool = False,
     templates: dict | None = None,
+    guide_only: bool = False,
 ) -> tuple[str, dict]:
     stages = (templates or library())[code]
     context = {
@@ -142,6 +143,8 @@ def compose(
     if not observation:
         entries.extend([stages["t1_t4_qa"], stages["t5_report"]])
     body = "\n".join(render(item["body"], context) for item in entries)
+    if guide_only:
+        return body, {item["id"]: item["version"] for item in entries}
     properties = (
         {
             "observations": {

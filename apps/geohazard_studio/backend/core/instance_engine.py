@@ -70,6 +70,8 @@ STATE_FIELDS = {
     "reviewed_hash",
     "provider",
     "model_recipe",
+    "assessment",
+    "manual_text",
     "generation_job",
     "text_pipeline_mode",
     "text_warning",
@@ -216,6 +218,7 @@ def initial(s: SampleRecord) -> str:
 
 
 def invalidate(s: SampleRecord, keep_som: bool = False) -> None:
+    s.assessment = {}
     for name in ("atomic_facts", "som_preview", "annotations"):
         if name != "som_preview" or not keep_som:
             s.derived.setdefault(

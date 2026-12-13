@@ -57,6 +57,91 @@ def snapshot(root):
     }
 
 
+def check_version_switch(context, url, logs, cid):
+    page = context.new_page()
+    page.set_default_timeout(12000)
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    incompatible = True
+    requests = []
+
+    def serve(route):
+        path = route.request.url.removeprefix(url + "/api/")
+        requests.append((route.request.method, path))
+        if incompatible and path == "settings":
+            old = route.fetch().json()
+            old.pop("cohort_api_version")
+            route.fulfill(json=old)
+        elif incompatible and path == "cohorts":
+            rows = route.fetch().json()
+            for row in rows:
+                for key in ("created", "revision", "drafted"):
+                    row.pop(key)
+            route.fulfill(json=rows)
+        else:
+            route.continue_()
+
+    page.route("**/api/**", serve)
+
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    page.goto(url)
+    button("工作集管理").click()
+    alert = page.locator(".cohortLibrary [role=alert]")
+    expect(alert).to_contain_text("重启工作台")
+    expect(button("删除工作集")).to_be_disabled()
+    expect(button("回收站不可用")).to_be_disabled()
+    expect(page.locator(".cohortLibrary")).not_to_contain_text("Invalid Date")
+    page.screenshot(path=logs / "old-server.png")
+    button("批量任务").click()
+    page.get_by_label("批处理范围").select_option("cohort")
+    page.get_by_label("批处理工作集").select_option(cid)
+    expect(button("启动批处理")).to_be_disabled()
+    button("关闭批量任务").click()
+    button("导出与合并").click()
+    page.get_by_label("发布范围").select_option("cohort")
+    page.get_by_label("导出工作集").select_option(cid)
+    expect(button("预演导出")).to_be_disabled()
+    button("工作集管理").click()
+    expect(alert).to_contain_text("重启工作台")
+    assert not any(
+        p == "cohorts/trash" or p.endswith("/delete-preview") for _, p in requests
+    )
+    page.get_by_label("工作集名称").fill("未保存的方案")
+    incompatible = False
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(button("回收站（0）")).to_be_enabled()
+    expect(page.get_by_label("工作集名称")).to_have_value("未保存的方案")
+    expect(page.locator(".cohortLibrary")).not_to_contain_text("时间未知")
+    page.route("**/cohorts/trash", lambda route: route.abort(), times=1)
+    page.evaluate("new BroadcastChannel('studio-cohorts').postMessage('reload')")
+    expect(alert).to_contain_text("回收站读取失败")
+    expect(button("回收站不可用")).to_be_disabled()
+    button("重新检查").click()
+    expect(button("回收站（0）")).to_be_enabled()
+    before = requests.count(("GET", "cohorts/trash"))
+    page.route(
+        "**/delete-preview",
+        lambda route: route.fulfill(status=404, json={"detail": "Not Found"}),
+        times=1,
+    )
+    button("删除工作集").click()
+    expect(alert).to_contain_text("重启工作台")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert requests.count(("GET", "cohorts/trash")) == before
+    button("重新检查").click()
+    expect(alert).to_have_count(0)
+    button("删除工作集").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    incompatible = True
+    button("移入回收站").click()
+    expect(page.get_by_role("dialog")).to_contain_text("重启工作台")
+    assert not any(method != "GET" for method, _ in requests)
+    assert not errors, errors
+    page.close()
+
+
 def exercise(root, url):
     logs = root / "logs"
     with (
@@ -100,7 +185,8 @@ def exercise(root, url):
                 == 2
             )
         browser = driver.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1440, "height": 970})
+        context = browser.new_context(viewport={"width": 1440, "height": 970})
+        page = context.new_page()
         page.set_default_timeout(17000)
         errors = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -136,6 +222,11 @@ def exercise(root, url):
             label("批处理范围").select_option(scope)
             if cid:
                 label("批处理工作集").select_option(cid)
+                expect(label("文字生成方式")).to_have_value("dual_local")
+                preview = request("预检研判任务", "/api/jobs/preview")
+                assert preview["total"] == 3 and preview["targets"] == 4
+                expect(page.locator(".readings .preview")).to_be_in_viewport(ratio=0.98)
+                shot("assessment-preview")
             job = request("启动批处理", "/api/jobs")["id"]
             for _ in range(200):
                 result = client.get("/api/jobs/" + job).raise_for_status().json()
@@ -227,6 +318,11 @@ def exercise(root, url):
             page.set_viewport_size({"width": 1440, "height": 970})
             click("工作集管理")
             label("工作集名称").fill("dev_3")
+            page.get_by_text("划分与备用样本", exact=True).click()
+            label("各来源尽量接近训练").check()
+            label("按首个下划线前的区域名均衡抽取").check()
+            expect(label("从工作集内抽样")).to_have_value("")
+            expect(label("排除工作集")).to_have_value("")
             label("目标原图数").fill("3")
             label("配额单位").select_option("count")
             for name in names:
@@ -234,11 +330,28 @@ def exercise(root, url):
             request("预演抽样", "/api/cohorts/preview")
             shot("quota")
             cid = request("锁定工作集", "/api/cohorts?")["cohort_id"]
+            check_version_switch(context, url, logs, cid)
             click("查看成员")
             expect(label("筛选工作集")).to_have_value(cid)
             expect(page.locator(".tile")).to_have_count(3)
             first = launch("cohort", cid)
             assert first["processed"] == 3
+            page.locator(".tile").first.click()
+            click("空间与研判")
+            expect(page.get_by_text("独立判读 · 仅供复核")).to_be_visible()
+            page.get_by_text("独立判读 · 仅供复核").scroll_into_view_if_needed()
+            shot("readings")
+            t1 = label("T1 ·").first
+            t1.fill("保留人工核对的文字")
+            request("保存审核", "/review")
+            suggested = request("生成 T1–T5 草稿", "/refresh")
+            assert suggested["outcome"] == "suggested"
+            expect(t1).to_have_value("保留人工核对的文字")
+            expect(page.locator(".draftSuggestion")).to_have_count(5)
+            shot("suggested")
+            request("采用建议", "/adopt")
+            expect(t1).not_to_have_value("保留人工核对的文字")
+            page.get_by_role("button", name="样本库", exact=True).first.click()
             click("导出与合并")
             label("发布范围").select_option("cohort")
             label("导出工作集").select_option(cid)
@@ -264,6 +377,35 @@ def exercise(root, url):
             shot("export-mobile")
             click("工作集管理")
             shot("quota-mobile")
+            other = context.new_page()
+            other.on("pageerror", lambda exc: errors.append(str(exc)))
+            other.goto(url)
+            other.get_by_role("button", name="导出与合并", exact=True).click()
+            other.get_by_label("发布范围").select_option("cohort")
+            other.get_by_label("导出工作集").select_option(cid)
+            other.get_by_role("button", name="预演导出").click()
+            expect(other.get_by_role("button", name="确认导出")).to_be_visible()
+            other.get_by_role("button", name="批量任务", exact=True).click()
+            other.get_by_label("批处理范围").select_option("cohort")
+            other.get_by_label("批处理工作集").select_option(cid)
+            click("删除工作集")
+            expect(page.get_by_role("dialog")).to_contain_text("关联批量任务 1 次")
+            click("取消")
+            click("删除工作集")
+            shot("delete-mobile")
+            click("移入回收站")
+            expect(other.get_by_label("批处理工作集")).to_have_value("")
+            expect(other.get_by_role("button", name="启动批处理")).to_be_disabled()
+            expect(other.get_by_label("发布范围")).to_have_value("cohort")
+            expect(other.get_by_label("导出工作集")).to_have_value("")
+            expect(other.get_by_role("button", name="确认导出")).to_have_count(0)
+            other.close()
+            click("回收站（1）")
+            click("恢复工作集")
+            click("确认恢复")
+            click("查看成员")
+            expect(label("筛选工作集")).to_have_value(cid)
+            expect(page.locator(".tile")).to_have_count(3)
             assert not errors, errors
         except Exception:
             print(errors, flush=True)

@@ -11,9 +11,10 @@ from typing import Literal
 
 import numpy as np
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from backend import db
+from backend.core import assessment, local_runtime, source_plan
 from backend.core import cohort_planner as cohorts
 from backend.core.adapters import SCENES, from_line, generic, ingest, scene
 from backend.core.annotations import observe, refresh, set_osm
@@ -48,6 +49,9 @@ class Dataset(BaseModel):
     split: Literal["train", "val", "test"] = "train"
     offset: int = Field(default=0, ge=0)
     count: int = Field(default=4, ge=1, le=1000000)
+    all_items: bool = False
+    selected_rgb: list[str] = Field(default_factory=list, max_length=10000)
+    preview_key: str = ""
     index: str = ""
     windows: dict[str, tuple[int, int, int, int]] = {}
     enable_osm: bool = False
@@ -74,6 +78,16 @@ class Dataset(BaseModel):
     def validate_split(self):
         if self.hazard_type:
             require(self.hazard_type)
+        if self.selected_rgb and (
+            self.source != "generic_dir"
+            or not self.source_id
+            or self.offset
+            or self.all_items
+            or len(self.selected_rgb) != len(set(self.selected_rgb))
+        ):
+            raise ValueError("抽样清单必须对应一个已登记目录，不能重复或混用导入范围")
+        if self.all_items and (self.source != "generic_dir" or self.offset):
+            raise ValueError("全部导入只适用于从头扫描的登记目录")
         if self.source == "generic_dir":
             if not self.directory:
                 self.directory = generic.lookup(self.source_id)
@@ -101,11 +115,14 @@ class Recipe(BaseModel):
     scope_mode: Literal["datasets", "cohort", "all_active"] = "datasets"
     cohort_id: str = ""
     catalog_only: bool = False
+    assessment_only: bool = False
+    regenerate: bool = False
+    confirm_upload: bool = False
     options: dict = {}
     source_options: dict[str, dict] = {}
 
     @model_validator(mode="after")
-    def scope(self):
+    def scope(self, info: ValidationInfo):
         if (
             self.scope_mode == "datasets"
             and not self.datasets
@@ -117,9 +134,35 @@ class Recipe(BaseModel):
         if (self.scope_mode == "cohort") != bool(self.cohort_id):
             raise ValueError("工作集与执行范围不一致")
         if (
-            self.scope_mode != "datasets" or not self.datasets
+            self.scope_mode != "datasets"
+            or not self.datasets
+            or (
+                self.catalog_only
+                and any(d.source == "generic_dir" for d in self.datasets)
+            )
         ) and "max_samples" not in self.model_fields_set:
             self.max_samples = 1000000
+        if self.provider in ("dual_local", "deepseek_vision"):
+            self.assessment_only = True
+        if self.assessment_only:
+            if (
+                self.scope_mode == "datasets"
+                or self.catalog_only
+                or self.options
+                or self.source_options
+            ):
+                raise ValueError(
+                    "批量研判仅处理已有工作集或活跃样本，请移除目录和分割选项"
+                )
+            if self.provider not in assessment.PROVIDERS:
+                raise ValueError("请选择本地研判或 DeepSeek 看图")
+            if (
+                self.provider == "deepseek_vision"
+                and not self.simulate
+                and not self.confirm_upload
+                and not (info.context or {}).get("preview")
+            ):
+                raise ValueError("请明确确认上传图片和提示词")
         for opts in [self.options, *self.source_options.values()]:
             self.policy(opts)
         return self
@@ -148,18 +191,20 @@ class Recipe(BaseModel):
         "gemini",
         "openai",
         "local",
-    ] = "qwen_deepseek"
+        "dual_local",
+        "deepseek_vision",
+    ] = "local"
     simulate: bool = False
     pause_before_text: bool = False
     refine_sam2: bool = True
     rule_ids: list[str] | None = None
 
 
-def parse(text: str) -> Recipe:
+def parse(text: str, *, preview: bool = False) -> Recipe:
     if len(text) > 2000000:
         raise ValueError("配方过大")
     try:
-        return Recipe.model_validate(yaml.safe_load(text))
+        return Recipe.model_validate(yaml.safe_load(text), context={"preview": preview})
     except yaml.YAMLError as exc:
         raise ValueError(f"配方格式有误 {exc}") from exc
 
@@ -167,8 +212,6 @@ def parse(text: str) -> Recipe:
 def inputs(d: Dataset, limit: int) -> list[dict]:
     base = d.base()
     count = min(d.count, limit)
-    if d.source == "generic_dir":
-        return list(islice(generic.scan(d.directory), d.offset, d.offset + count))
     if d.source in ("mm-dataset", "GDCLD"):
         name = (
             f"list_06/{d.split}.txt"
@@ -196,38 +239,96 @@ def inputs(d: Dataset, limit: int) -> list[dict]:
     return [{"offset": i} for i in range(d.offset, min(size, d.offset + count))]
 
 
+def existing_ids(recipe: Recipe) -> list[str]:
+    if recipe.scope_mode == "cohort":
+        ids = cohorts.member_ids(recipe.cohort_id)
+    elif recipe.catalog_only:
+        ids = [r["id"] for r in cohorts.candidates() if not r["quality_checked"]]
+    else:
+        rows = cohorts.candidates()
+        if any(not r.get("quality_checked") for r in rows):
+            raise ValueError("请先运行只入库质检，补查旧样本")
+        ids = [
+            r["id"]
+            for r in rows
+            if r["triage_status"] not in BLOCKED and r["review"]["status"] != "Rejected"
+        ]
+    if len(ids) > recipe.max_samples:
+        raise ValueError("范围超过样本上限，请提高上限或另建小集，未截断成员")
+    return ids
+
+
+def preview_assessment(recipe: Recipe) -> dict:
+    if not recipe.assessment_only:
+        raise ValueError("预检仅适用于批量研判")
+    ids = existing_ids(recipe)
+    audit = audit_scope(set(ids), strict_training=cohorts.guarded(recipe.cohort_id))
+    conflicts = set(audit["leaks"])
+    result = assessment.preview(
+        [i for i in ids if i not in conflicts], recipe.provider, recipe.regenerate
+    )
+    return {**result, "total": len(ids), "conflicts": len(conflicts)}
+
+
 def create_job(recipe: Recipe) -> str:
+    recipe = Recipe.model_validate(recipe)
     if recipe.simulate and not profile:
         raise ValueError("请使用独立测试工作区运行模拟配方，避免影响正式审核")
     job = uuid.uuid4().hex[:16]
     items = []
+    plans = []
     for i, d in enumerate(recipe.datasets):
-        if len(items) == recipe.max_samples:
-            break
+        remaining = recipe.max_samples - len(items)
+        if d.source_id and d.source == "generic_dir":
+            current = generic.lookup(d.source_id)
+            if current != d.directory:
+                raise ValueError("登记内容已变化，请重新选择")
         d.root = str(d.base())
-        for row in inputs(d, recipe.max_samples - len(items)):
+        if d.source == "generic_dir":
+            rows = list(generic.scan(d.directory))
+            plan = source_plan.prepare(d.directory, rows)
+            if plan["issues"]:
+                raise ValueError(f"无法确定划分，请预检并修正清单 {plan['issues']}")
+            if d.preview_key and plan["preview_key"] != d.preview_key:
+                raise ValueError("目录、登记信息或划分已变化，请重新预检")
+            if d.selected_rgb:
+                by_name = {row["paths"]["RGB"]: row for row in rows}
+                if not set(d.selected_rgb) <= by_name.keys():
+                    raise ValueError("抽样清单中的图像已不在登记范围，请重新预演")
+                selected = [by_name[path] for path in d.selected_rgb]
+            else:
+                selected = rows if d.all_items else rows[d.offset : d.offset + d.count]
+            if not selected:
+                raise ValueError(f"{d.directory.name} 所选范围内没有图像")
+            if len(selected) > remaining:
+                raise ValueError("登记目录的张数超过任务上限，请调整总样本上限")
+            plans.append((d, rows))
+        else:
+            if not remaining:
+                break
+            selected = inputs(d, remaining)
+        for row in selected:
             items.append((job, len(items), json.dumps({"dataset": i, **row})))
     if recipe.scope_mode != "datasets" or not recipe.datasets:
-        if recipe.scope_mode == "cohort":
-            ids = cohorts.member_ids(recipe.cohort_id)
-        elif recipe.catalog_only:
-            ids = [r["id"] for r in cohorts.candidates() if not r["quality_checked"]]
-        else:
-            rows = cohorts.candidates()
-            if any(not r.get("quality_checked") for r in rows):
-                raise ValueError("请先运行只入库质检，补查旧样本")
-            ids = [
-                r["id"]
-                for r in rows
-                if r["triage_status"] not in BLOCKED
-                and r["review"]["status"] != "Rejected"
-            ]
-        if len(ids) > recipe.max_samples:
-            raise ValueError("范围超过样本上限，请提高上限或另建小集，未截断成员")
+        ids = existing_ids(recipe)
         items = [(job, i, json.dumps({"sid": sid})) for i, sid in enumerate(ids)]
     if not items:
         raise ValueError("没有可用样本")
     with db.connect() as con:
+        con.execute("begin immediate")
+        if recipe.cohort_id:
+            db.active_cohort(con, recipe.cohort_id)
+        for d, rows in plans:
+            if d.source_id:
+                record = con.execute(
+                    "select record from sources where id=?", (d.source_id,)
+                ).fetchone()
+                if (
+                    not record
+                    or generic.Source.model_validate_json(record[0]) != d.directory
+                ):
+                    raise ValueError("登记已移除或更新，请刷新")
+            source_plan.freeze(con, d.source_id, rows)
         con.execute(
             "insert into batch_jobs (id,recipe,state,created) values(?,?,?,?)",
             (job, recipe.model_dump_json(), "queued", datetime.now(UTC).isoformat()),
@@ -241,7 +342,13 @@ def create_job(recipe: Recipe) -> str:
 
 def import_item(d: Dataset, row: dict) -> SampleRecord:
     if d.source == "generic_dir":
-        s = generic.sample(d.directory, row["paths"], d.source_id)
+        s = generic.sample(
+            d.directory,
+            row["paths"],
+            d.source_id,
+            row.get("split", ""),
+            row.get("history"),
+        )
     elif "line" in row:
         s = from_line(
             d.source, d.split, row["line"], d.base(), d.mask_policy != "required"
@@ -311,6 +418,33 @@ def propose(s: SampleRecord, d: Dataset, recipe: Recipe) -> None:
         )
 
 
+def existing_sample(d: Dataset, row: dict) -> SampleRecord | None:
+    if d.source != "generic_dir":
+        return None
+    base = d.base()
+    paths = {k: str(within(base, v)) for k, v in row["paths"].items()}
+    if row.get("path", paths["RGB"]) != paths["RGB"]:
+        raise ValueError("原图位置发生变化，请核对登记目录")
+    with db.connect() as con:
+        found = con.execute(
+            """select id from catalog where json_extract(signature,'$.path')=?
+            and json_extract(signature,'$.window') is null""",
+            (paths["RGB"],),
+        ).fetchone()
+    if not found:
+        return None
+    s = db.get(found[0])
+    if d.mask_policy == "required" and s.original_missing:
+        raise ValueError("要求原始掩码")
+    if s.split != row.get("split", d.split):
+        raise ValueError("原图已归属其他划分")
+    if paths != s.paths or (
+        s.source_signature and source_signature(s) != s.source_signature
+    ):
+        raise ValueError(f"{s.key} 源文件或配对已变化，已保留原记录，请核对")
+    return s
+
+
 def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
     row = json.loads(item["input"])
     stage = item["stage"]
@@ -322,11 +456,23 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
     else:
         d = recipe.datasets[row["dataset"]]
         if stage == 0:
-            s = import_item(d, row)
-            if not db.save(s, "import", {"source": s.source, "job": job}):
-                s = db.get(s.id)
-                if s.split != d.split:
-                    raise ValueError("同一原图被分配至不同划分，已拦截")
+            s = existing_sample(d, row)
+            if s is None:
+                s = import_item(d, row)
+                if not db.save(
+                    s,
+                    "import",
+                    {
+                        "source": s.source,
+                        "source_id": s.source_id,
+                        "key": s.key,
+                        "job": job,
+                        "seq": item["seq"],
+                    },
+                ):
+                    s = db.get(s.id)
+                    if s.split != row.get("split", d.split):
+                        raise ValueError("同一原图被分配至不同划分，已拦截")
         else:
             s = db.get(item["sid"])
     if stage == 0:
@@ -444,6 +590,17 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
     return s.id
 
 
+def failures(job: str) -> list[int]:
+    with db.connect() as con:
+        return [
+            r[0]
+            for r in con.execute(
+                "select seq from batch_job_items where job=? and error!='' order by seq",
+                (job,),
+            )
+        ]
+
+
 def status(job: str) -> dict:
     with db.connect() as con:
         row = con.execute("select * from batch_jobs where id=?", (job,)).fetchone()
@@ -451,6 +608,13 @@ def status(job: str) -> dict:
             raise ValueError("批次不存在")
         info = dict(row)
         info["recipe"] = json.loads(info["recipe"])
+        cid = info["recipe"].get("cohort_id")
+        info["cohort_unavailable"] = bool(
+            cid
+            and not con.execute(
+                "select 1 from cohort_plans where id=? and deleted_at is null", (cid,)
+            ).fetchone()
+        )
         info["progress"] = dict(
             con.execute(
                 "select stage,count(*) from batch_job_items where job=? group by stage",
@@ -471,7 +635,28 @@ def status(job: str) -> dict:
         info["skipped_already_completed"] = info["outcomes"].get(
             "skipped_already_completed", 0
         )
-        info["processed"] = info["outcomes"].get("processed", 0)
+        info["processed"] = sum(
+            info["outcomes"].get(k, 0) for k in ("processed", "suggested", "disputed")
+        )
+        info["failure_count"] = con.execute(
+            "select count(*) from batch_job_items where job=? and error!=''", (job,)
+        ).fetchone()[0]
+        if info["recipe"].get("catalog_only"):
+            info["catalog"] = dict(
+                con.execute(
+                    """
+                select count(*) total,
+                count(*) filter(where json_extract(a.detail,'$.job')=b.job and json_extract(a.detail,'$.seq')=b.seq) added,
+                count(*) filter(where json_extract(c.summary,'$.triage_status')='quarantined') quarantined
+                from batch_job_items b join catalog c on c.id=b.sid
+                left join audit a on a.id=b.sid and a.action='import'
+                where b.job=? and b.stage=4""",
+                    (job,),
+                ).fetchone()
+            )
+            info["catalog"]["duplicates"] = (
+                info["catalog"]["total"] - info["catalog"]["added"]
+            )
         info["failed"] = [
             dict(r)
             for r in con.execute(
@@ -509,7 +694,7 @@ def process(job: str, recipe: Recipe) -> None:
             change_state(job, "partial" if status(job)["failed"] else "completed")
             return
         stage = item["stage"]
-        if stage != last_stage and stage == 1:
+        if stage != last_stage and stage == (0 if recipe.assessment_only else 1):
             with db.connect() as con:
                 ids = {
                     r[0]
@@ -518,7 +703,7 @@ def process(job: str, recipe: Recipe) -> None:
                         (job,),
                     )
                 }
-            report = audit_scope(ids)
+            report = audit_scope(ids, strict_training=cohorts.guarded(recipe.cohort_id))
             write_json(WORK / "jobs" / f"{job}-audit.json", report)
             for sid in report["leaks"]:
                 if recipe.scope_mode != "datasets":
@@ -535,7 +720,12 @@ def process(job: str, recipe: Recipe) -> None:
             if recipe.scope_mode != "datasets" and report["leaks"]:
                 last_stage = stage
                 continue
-        if stage == 3 and last_stage == 2 and recipe.pause_before_text:
+        if (
+            stage == 3
+            and last_stage == 2
+            and recipe.pause_before_text
+            and not recipe.assessment_only
+        ):
             change_state(
                 job, "paused", "分割与统计已结束。请切换到所选文字服务后继续。"
             )
@@ -546,27 +736,35 @@ def process(job: str, recipe: Recipe) -> None:
         started = time.monotonic()
         outcome = ""
         try:
-            sid = step(job, recipe, item)
-            if stage == 0:
-                entry = db.get(sid)
-                if recipe.catalog_only:
-                    outcome = "cataloged"
-                elif (
-                    entry.triage_status in BLOCKED or entry.review.status == "Rejected"
-                ):
-                    outcome = "blocked"
-                elif all(db.is_complete(entry, code) for code in targets(entry)):
-                    outcome = "skipped_already_completed"
-            elif stage == 3:
-                entry = db.get(sid)
-                outcome = (
-                    "blocked"
-                    if entry.triage_status in BLOCKED
-                    else "processed"
-                    if all(db.is_complete(entry, c) for c in targets(entry))
-                    else "pending_review"
-                )
+            if recipe.assessment_only:
+                sid = item["sid"]
+                outcome = assessment.step(job, recipe, item)
+            else:
+                sid = step(job, recipe, item)
+                if stage == 0:
+                    entry = db.get(sid)
+                    if recipe.catalog_only:
+                        outcome = "cataloged"
+                    elif (
+                        entry.triage_status in BLOCKED
+                        or entry.review.status == "Rejected"
+                    ):
+                        outcome = "blocked"
+                    elif all(db.is_complete(entry, code) for code in targets(entry)):
+                        outcome = "skipped_already_completed"
+                elif stage == 3:
+                    entry = db.get(sid)
+                    outcome = (
+                        "blocked"
+                        if entry.triage_status in BLOCKED
+                        else "processed"
+                        if all(db.is_complete(entry, c) for c in targets(entry))
+                        else "pending_review"
+                    )
             error = ""
+        except local_runtime.ServiceUnavailable as exc:
+            change_state(job, "paused", str(exc))
+            return
         except BudgetStop as exc:
             change_state(job, "budget_stop", str(exc))
             return
@@ -601,50 +799,79 @@ def process(job: str, recipe: Recipe) -> None:
             )
 
 
+def recover_interrupted() -> None:
+    """服务重启时保留队列进度。命令行仍在运行的任务由同一把锁保护。"""
+    with (WORK / "jobs" / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with db.connect() as con:
+            con.execute(
+                "update batch_jobs set state='interrupted',note='上次运行已中断，点击继续从未完成项恢复。' where state='running'"
+            )
+
+
 def run(
-    job: str,
+    job: str | Recipe,
     retry: list[int] | None = None,
     background: bool = False,
     max_paid_calls: int | None = None,
-) -> None:
-    info = status(job)
-    if max_paid_calls is not None and not info["spent"] <= max_paid_calls <= 1000000:
-        raise ValueError("新上限不能低于已占用次数或超过 100 万")
+) -> str:
     lock = (WORK / "jobs" / "worker.lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         lock.close()
         raise ValueError("单卡已有运行任务，请先暂停") from exc
-    if max_paid_calls is not None:
-        info["recipe"]["max_paid_calls"] = max_paid_calls
+    try:
+        if isinstance(job, Recipe):
+            job = create_job(job)
+        info = status(job)
+        if (
+            max_paid_calls is not None
+            and not info["spent"] <= max_paid_calls <= 1000000
+        ):
+            raise ValueError("新上限不能低于已占用次数或超过 100 万")
         with db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if cid := info["recipe"].get("cohort_id"):
+                db.active_cohort(con, cid)
+            if max_paid_calls is not None:
+                info["recipe"]["max_paid_calls"] = max_paid_calls
+                con.execute(
+                    "update batch_jobs set recipe=? where id=?",
+                    (json.dumps(info["recipe"]), job),
+                )
+            if retry is not None:
+                con.executemany(
+                    "update batch_job_items set error='' where job=? and seq=?",
+                    [(job, i) for i in retry],
+                )
             con.execute(
-                "update batch_jobs set recipe=? where id=?",
-                (json.dumps(info["recipe"]), job),
+                "update batch_jobs set state='running',note='' where id=?", (job,)
             )
-    if retry is not None:
-        with db.connect() as con:
-            con.executemany(
-                "update batch_job_items set error='' where job=? and seq=?",
-                [(job, i) for i in retry],
-            )
-    change_state(job, "running")
+
+    except Exception:
+        lock.close()
+        raise
 
     def worker() -> None:
         try:
             # 保持一个空闲连接，避免每次提交后关闭 WAL 并重复写回整个文件。
-            with db.connect() as anchor:
+            with db.connect() as anchor, local_runtime.session():
                 anchor.execute("select 1 from batch_jobs limit 1").fetchall()
                 process(job, Recipe.model_validate(info["recipe"]))
         except Exception as exc:
             change_state(job, "interrupted", str(exc)[:400])
             raise
         finally:
-            sam.release()
+            if not info["recipe"].get("catalog_only"):
+                sam.release()
             lock.close()
 
     if background:
         threading.Thread(target=worker, daemon=True).start()
     else:
         worker()
+    return job

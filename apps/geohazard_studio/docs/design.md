@@ -1,4 +1,4 @@
-# 数据与接口
+# GeoHazard Studio V1.0 数据与接口
 
 [返回软件首页](../README.md) · [上一节 · 本地模型](local-models.md) · [下一节 · V2 验收](acceptance-report-v2.md)
 
@@ -13,6 +13,14 @@
 ```
 
 backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处理，frontend/src 提供工作台及四个新增管理页面。生产页面由后端提供。开发时可先启动后端，再运行前端的 npm run dev，代理默认连接 8765 端口。
+
+## 登记导入
+
+- [导入向导](imports.md)由 ImportDialog、SourceImport 和 Sources 共用选项、预检结果和范围控件。BatchJobDrawer 共用选项和来源摘要，JobProgress 区分入库与标注。GET /api/sources 每次打开向导时重新读取，登记编号与内置格式独立。
+- POST /api/sources/preview 预检表单。POST /api/sources/{id}/preview 预检已登记配置。POST /api/sources/{id}/import 支持 offset、count、minimum_area_px、all_items 和 preview_key。保留原同步响应 added、total、ids，额外返回任务编号和统计。后台返回 job、background，按 /api/jobs/{job} 查看。
+- source_plan.prepare 在内存中匹配清单、分配整目录和计算预检摘要。source_assignments 在 V4 的数据库中按需新增，不重写旧记录。规范化原图路径作为归属键，任务及新归属在一个事务内保存。批次保存目录配置、每项相对路径、划分和历史待审信息。
+- /api/samples 可叠加 job 和 quality=historical。/api/jobs?annotations_only=true 只列标注任务。导出 split_distribution 和 split_percent 均按不同原图计数。批次结果的隔离数为查询时状态。
+- 只有明确选择从头划分的已登记目录，才会在检查该目录时略过原训练清单中能按原图绝对路径确认属于该次重划的记录。当前库、参考集、补充清单与案例检查保留。
 
 ## 原始数据
 
@@ -34,10 +42,11 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 ## 接口及存储
 
-- POST /api/datasets/import 选择来源和清单。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
+- POST /api/datasets/import 继续处理内置格式与示例。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
 - 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
-- 本地模型 POST 接收 prompt 与 image_base64，返回 answers 对象或 text 中的 JSON。五项键为 T1 至 T5，值为字符串。外部服务仅在主动选择后调用。
+- [本地联合研判](local-models.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。批量研判按基础草稿、独立观察两阶段及综合四步保存。原图与灾种分别检查当前依据，跳过中途变化的记录。
+- POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
 - GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、benchmark_v1 和 benchmark_v2。旧 reviewed 请求走 v2 校验。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。
 - 工作区分为 database、cache、knowledge、annotations、exports、logs。测试用 checks 子目录与主库分开。空间校验比较来源编号、整图指纹、光学指纹、近似图像及地理范围。dHash 至多 2 位、pHash 至多 4 位、范围缓冲 0.002 度或中心距不超过 200 米会告警。只覆盖本次输入和配置的参考清单，不能代替独立区域的时间与地理核验。
 
@@ -62,6 +71,16 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 - backend/api/v4.py 扩展原有路由。原有单批次导出与纯文字卡片仍可使用，旧引用计算时忽略缺省空数组。
 - [知识工坊](knowledge-v4.md)由 knowledge_importer 负责目录与表格解析，rag_workshop 管理复核和引用，knowledge_pack 发布可迁移的知识包。前端组件为 KnowledgeMedia。
-- [工作集](cohorts.md)由 cohort_planner 生成固定名单，batch_runner 只补缺项，benchmark_exporter 发布，lineage 记录首次银标。前端组件为 Cohorts。
+- [工作集](cohorts.md)由 cohort_planner 生成固定名单，batch_runner 只补缺项，benchmark_exporter 发布，lineage 记录首次银标。前端组件为 Cohorts 和 CohortLibrary。
 - 首次由 V3 打开时自动将旧库、annotations 和 knowledge 备份到 workspace/backups。数据库保留原样本、操作历史和原始实例快照，刷新列表索引，新增 cohort_plans、cohort_members、silver_lineage 及任务处理结果。已有发布通过本地清单和文件校验后才补入历史。
 - 恢复时先停服务，另外保存完整工作区，再将备份中的旧库放进空工作区的 database 并还原对应资料目录。不要将新旧库的日志文件混用。保留外部原始文件和本地配置。
+
+## 工作集回收站
+
+- 启动脚本调用 scripts/start_studio.py。先占用本机端口并独占当前工作区的 jobs/studio.lock，再按需构建页面、启动服务。锁随进程退出而释放，无需手动删除文件。独立测试区可使用其他端口。
+- GET /api/settings 返回 cohort_api_version。当前版本为 2，覆盖名单创建时间、草稿数、修订号、删除预览及回收站。页面只按此值判断兼容性，升级不兼容的工作集接口时同步修改服务与页面的约定及对应测试。入口页、设置与工作集响应均禁止缓存。
+- 页面打开、重新联网或回到标签页时检查版本。版本不符时保留名单和输入，停用回收站及依赖工作集的操作。工作集写入前再次核对。失败时只在当前页面显示提示，只有创建、删除或恢复成功才通知其他页面更新。
+- 数据库版本 5。升级旧库前自动备份到 workspace/backups/before-v5-*。cohort_plans 保留原编号和抽样配方，deleted_at 为空时名称唯一。cohort_events 按名单和变更次数保存操作、时间和名称。cohort_members 始终保留。
+- GET /api/cohorts 只返回可用名单。GET /api/cohorts/trash 返回回收站摘要。GET /api/cohorts/{id}/delete-preview 返回草稿与核验数量、直接关联任务和引用关系。调用 DELETE /api/cohorts/{id}?fingerprint=预演摘要 时在同一写入事务内复查状态，过期时重新确认。
+- POST /api/cohorts/{id}/restore 接收回收站记录的 revision 与可选 name。恢复时保留原始成员，不重新抽样，冲突或重复操作均拒绝。批处理创建、恢复、重试、指定范围导出及名单引用会检查可用性。
+- 旧批次和已发布文件继续按原编号追溯。选择全库时仍依据样本状态判定资格。名单变更通过浏览器同源页面通知更新，服务端独立检查请求。详见[工作集回收站验收](cohort-trash.md)。

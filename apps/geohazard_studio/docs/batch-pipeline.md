@@ -2,6 +2,17 @@
 
 [返回软件首页](../README.md) · [上一节 · 操作手册](guide.md) · [下一节 · 本地模型](local-models.md)
 
+## 已有工作集批量研判
+
+在“批量任务”选“指定工作集”，勾选仅处理文字并选择本地双模型。详见[操作与显存管理](local-models.md)。按需填写[研判配方](../recipes/assessment.yaml)的工作集编号，在本目录执行以下命令。省略 provider 时使用本地事实模板。
+
+```bash
+python -m scripts.run_batch_pipeline preview recipes/assessment.yaml
+python -m scripts.run_batch_pipeline start recipes/assessment.yaml
+```
+
+预检显示当前符合条件的任务、人工保护、可复用及冲突数量。正式启动重新核对。启动前保存手上的编辑。生成期间可以人工修订，若页面提示版本变化请保留输入并刷新核对。暂停在当前请求结束后生效。程序中断后可继续，不会主动重发付款状态不明的请求。切换全量请明确选择“全量补标”。
+
 ## 先做一次离线试验
 
 在软件目录激活 Python 环境。下列命令使用三条本机路径，读取固定 24 例，不连接模型和地图服务。重复使用同一测试区时已完成的记录会保留。独立试验请换一个只含英文字母和数字的名称。
@@ -14,6 +25,12 @@ STUDIO_PORT=8766 bash scripts/start_studio.sh
 ```
 
 打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
+
+## V4.1 登记目录
+
+- 见[导入向导与数据划分](imports.md)。登记目录在数据源管理、导入向导和任务中心使用同一套配对和划分规则。只入库任务不生成文字，不进入标注批次的合并和导出下拉列表。
+- 批次列表记录暂停、失败和中断。恢复会继续处理未完成的项，重试默认只处理失败项。页面列出前 100 项详情，总数和批量重试覆盖全部失败项。
+- CLI 在配方中指定 catalog_only 为 true，datasets 项填 source 为 generic_dir、source_id 为登记编号、all_items 为 true。未显式限制总量时，登记目录仅入库的上限为 100 万张。显式上限不足会提示修改。运行命令见本页下方。
 
 ## V4 工作集
 

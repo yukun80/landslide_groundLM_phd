@@ -43,6 +43,7 @@ export function AnnotationAuditPane({
   edited,
   mark,
 }: Props) {
+  const finding = s.assessment?.proposal || s.assessment;
   const p = pathOf(s),
     current = geo?.facts,
     relation = current?.geo;
@@ -94,9 +95,12 @@ export function AnnotationAuditPane({
   return (
     <>
       {s.prompt_hash && (
-        <small title={s.prompt_template_id + " · " + s.prompt_hash}>
-          文字来源 · 模板第 {s.prompt_template_version} 版 ·{" "}
-          {s.prompt_hash.slice(0, 8)}
+        <small
+          className="draftSource"
+          title={s.prompt_template_id + " · " + s.prompt_hash}
+        >
+          文字来源 · {providers[s.provider] || s.provider} · 模板第{" "}
+          {s.prompt_template_version} 版 · {s.prompt_hash.slice(0, 8)}
         </small>
       )}
       {!!s.warnings.length && (
@@ -291,24 +295,91 @@ export function AnnotationAuditPane({
               />
               模拟服务 · 不发送真实请求
             </label>
-            {provider.endsWith("deepseek") && (
-              <small>{config.deepseek.join(" · ")} · 仅文字</small>
+            {provider === "deepseek_vision" ? (
+              <small>
+                DeepSeek Flash · 按量计费 · 单张入口累计上限{" "}
+                {config.interactive_limit || 0} 次
+              </small>
+            ) : (
+              provider === "dual_local" && (
+                <small>
+                  先分别看图，再由 Qwen 综合。
+                  {config.managed_models
+                    ? "按需加载，首次启动请耐心等待。"
+                    : "请先启动本机服务。"}
+                </small>
+              )
             )}
+            {s.manual_text && <small>将保留人工文字，生成对照建议。</small>}
             <button
               className="accent wide"
               disabled={
                 !!busy ||
+                (!simulate && !config.providers[provider]) ||
+                ["Approved", "Abstain", "Rejected"].includes(s.review.status) ||
                 ["excluded_invalid", "quarantined"].includes(s.triage_status)
               }
               onClick={refresh}
             >
               生成 T1–T5 草稿
             </button>
+            {finding?.views && (
+              <section className="readings">
+                <b>独立判读 · 仅供复核</b>
+                {Object.entries(finding.views).map(([key, v]) => (
+                  <details key={key}>
+                    <summary>
+                      {providers[key]} · {v.answer.判断}
+                    </summary>
+                    {Object.entries(v.answer).map(([title, text]) => (
+                      <p key={title}>
+                        <b>{title}　</b>
+                        {text}
+                      </p>
+                    ))}
+                  </details>
+                ))}
+                {!!finding.differences?.length && (
+                  <div className="note" role="alert">
+                    判读分歧或证据不足，请人工核验
+                    {finding.differences.map((v, i) => (
+                      <p key={i}>{v}</p>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+            {s.assessment?.proposal && (
+              <div className="readings">
+                <b>对照建议 · 已保留人工文字</b>
+                <button
+                  className="wide"
+                  disabled={!!busy || edited}
+                  onClick={() => {
+                    if (
+                      confirm("将当前文字替换为本次建议并保留历史，确认采用？")
+                    )
+                      run("采用建议", async () => {
+                        await api(p + "/adopt?version=" + s.version, "POST");
+                        await reload();
+                        notify("已采用建议，请核验");
+                      });
+                  }}
+                >
+                  采用建议
+                </button>
+              </div>
+            )}
             {tasks.map((title, i) => {
               const k = "T" + (i + 1);
               return (
                 <label key={k}>
                   {k} · {title}
+                  {finding?.answers?.[k] && (
+                    <span className="draftSuggestion">
+                      建议　{finding.answers[k]}
+                    </span>
+                  )}
                   <textarea
                     rows={i === 4 ? 6 : 3}
                     value={review.answers[k] || ""}

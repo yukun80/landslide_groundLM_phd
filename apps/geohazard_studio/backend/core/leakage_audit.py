@@ -50,11 +50,22 @@ def declare(declaration: SourceDeclaration) -> int:
     return len(ids)
 
 
+def rgb_path(record: dict) -> str:
+    return (
+        record.get("source_record", {}).get("png_paths", {}).get("rgb")
+        or record.get("paths", {}).get("RGB")
+        or record.get("rgb")
+        or record.get("path")
+        or ""
+    )
+
+
 def comparable(a: dict) -> dict:
     row = {
         k: a.get(k)
         for k in (
             "source",
+            "source_id",
             "split",
             "image_sha256",
             "optical_sha256",
@@ -72,9 +83,31 @@ def comparable(a: dict) -> dict:
 
 
 @lru_cache(maxsize=4)
-def training_manifest(path: str, mtime_ns: int) -> list[dict]:
+def training_manifest(path: str, mtime_ns: int, historical: bool = False) -> list[dict]:
     with Path(path).open() as lines:
-        return [comparable(json.loads(line)) for line in lines if line.strip()]
+        rows = []
+        for line in lines:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            item = comparable(record)
+            if historical:
+                src = record.get("source_record") or {}
+                item["training_keys"] = [
+                    str(k)
+                    for k in (
+                        record.get("id"),
+                        record.get("sample_id"),
+                        src.get("sample_key"),
+                        src.get("source_key"),
+                    )
+                    if k
+                ]
+                path_rgb = rgb_path(record)
+                if path_rgb and Path(path_rgb).is_absolute():
+                    item["historical_path"] = str(Path(path_rgb).resolve())
+            rows.append(item)
+        return rows
 
 
 def background(cases: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
@@ -87,7 +120,11 @@ def background(cases: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
         path = os.getenv(key, "")
         if path:
             if Path(path).is_file():
-                training.extend(training_manifest(path, Path(path).stat().st_mtime_ns))
+                training.extend(
+                    training_manifest(
+                        path, Path(path).stat().st_mtime_ns, key == "TRAIN_MANIFEST"
+                    )
+                )
             else:
                 missing.append(key)
     return benchmark, training, missing
@@ -155,11 +192,26 @@ class ReferenceIndex:
                 yield other, hits
 
 
-def audit_scope(ids: set[str] | None = None, cases: list[dict] | None = None) -> dict:
+def audit_scope(
+    ids: set[str] | None = None,
+    cases: list[dict] | None = None,
+    *,
+    strict_training: bool = False,
+) -> dict:
     if cases is None:
         cases = rag.load("cases")
     existing, training, missing = background(cases)
+    historical_keys = set()
+    if strict_training:
+        if not os.getenv("TRAIN_MANIFEST") or missing:
+            raise ValueError("请核对历史训练与补充清单")
+        historical_keys = {
+            k for record in training for k in record.get("training_keys", [])
+        }
     with db.connect() as con:
+        new_splits = dict(
+            con.execute("select path,source_id from source_assignments where fresh=1")
+        )
         workspace = [
             comparable(json.loads(row[0]))
             for row in con.execute(
@@ -174,6 +226,10 @@ def audit_scope(ids: set[str] | None = None, cases: list[dict] | None = None) ->
     declared = []
     for row in current:
         sid = row["id"]
+        if strict_training and row["split"] != "train":
+            key = Path(row.get("path") or row["source_sample_id"]).stem
+            if key in historical_keys:
+                risks[sid].append({"target": key, "checks": ["training_key"]})
         if not row.get("footprint"):
             if (
                 row.get("declaration", None)
@@ -185,6 +241,15 @@ def audit_scope(ids: set[str] | None = None, cases: list[dict] | None = None) ->
                 incomplete.append(sid)
         for index in [common, heldout] if row["split"] != "train" else [common]:
             for other, hits in index.matches(row):
+                # 只忽略同一次重新划分的原图在旧训练清单中的记录。
+                if (
+                    not strict_training
+                    and index is heldout
+                    and row.get("source_id")
+                    and new_splits.get(row["path"]) == row["source_id"]
+                    and new_splits.get(other.get("historical_path")) == row["source_id"]
+                ):
+                    continue
                 risks[sid].append({"target": other["source_sample_id"], "checks": hits})
     return {
         "leaks_found": sum(map(len, risks.values())),

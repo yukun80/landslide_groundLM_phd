@@ -8,7 +8,7 @@ export function MergePanel({ notify, go, config }: ToolProps) {
     [result, show] = useState<any>(),
     [busy, wait] = useState(false);
   useEffect(() => {
-    api("/jobs")
+    api("/jobs?annotations_only=true")
       .then(setJobs)
       .catch((e) => notify(String(e), true));
   }, []);

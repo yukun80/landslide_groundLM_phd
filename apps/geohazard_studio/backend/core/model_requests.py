@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from backend import db
+from backend.core import local_runtime
 from backend.core.raster_engine import optical, png
 from backend.schemas import SampleRecord
 from backend.settings import WORK, digest, offline, profile, write_json
@@ -82,6 +83,19 @@ def simulate(request: httpx.Request) -> httpx.Response:
             answer = {
                 "markdown_table": "| 地物 | 特征 |\n| --- | --- |\n| 坡脚 | 碎屑 |"
             }
+        elif prompt.startswith("独立判读"):
+            answer = {
+                "判断": "疑似",
+                "形态": "色调较浅，边界需要核对",
+                "疑点": "纹理不清",
+            }
+        elif prompt.startswith("联合研判"):
+            answer = {
+                "判断": "疑似",
+                "形态": "浅色不规则斑块",
+                "建议": "复查植被破坏情况",
+                "分歧": "",
+            }
         elif prompt.startswith("仅观察"):
             facts = json.loads(prompt.split("\n输入资料：")[-1])
             answer = {
@@ -128,7 +142,7 @@ def request_json(
     maximum: int = 0,
     context: str = "",
 ) -> tuple[dict, str, bool]:
-    paid = kind in ("deepseek", "gemini", "openai")
+    paid = kind in ("deepseek_vision", "deepseek", "gemini", "openai")
     if simulated:
         if not profile:
             raise ValueError("请在独立测试工作区使用模拟接口")
@@ -141,6 +155,15 @@ def request_json(
         raise ValueError("请设置服务地址")
     elif not paid and urlparse(url).hostname not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("本地模型仅可连接本机地址")
+    if kind == "deepseek_vision" and not simulated:
+        if offline():
+            raise ValueError("离线模式，不能上传影像")
+        if url != "https://api.deepseek.com/chat/completions":
+            raise ValueError("图像仅允许发送至 DeepSeek 官方地址")
+        if len(json.dumps(body).encode()) > 48 * 1024**2:
+            raise ValueError("DeepSeek 图片请求超过 48 MiB")
+    if kind in ("qwen", "xiaomi") and not simulated:
+        context += local_runtime.identity(kind)
     key = digest(json.dumps([kind, url, simulated, body, context], sort_keys=True))
     target = WORK / "cache" / f"response-{key}.json"
     if target.exists():
@@ -149,6 +172,8 @@ def request_json(
         with httpx.Client(transport=httpx.MockTransport(simulate)) as client:
             response = client.post(url, json=body)
     else:
+        if kind in ("qwen", "xiaomi"):
+            local_runtime.ensure(kind)
         if paid:
             if offline():
                 raise ValueError("离线模式，禁止付费服务")
@@ -162,6 +187,10 @@ def request_json(
                 break
             except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                 if attempt == 2:
+                    if not paid and kind in ("qwen", "xiaomi"):
+                        raise local_runtime.ServiceUnavailable(
+                            "本机模型服务连接失败，请检查配置后继续"
+                        ) from error
                     raise ValueError("连接模型服务失败") from error
                 time.sleep(2**attempt)
             except httpx.HTTPError as error:
