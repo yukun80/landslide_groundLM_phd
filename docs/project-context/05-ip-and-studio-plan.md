@@ -6,6 +6,7 @@
 
 |**研发阶段记录**|本机验证范围|
 |---|---|
+|[V1.0 掩膜精修与整组核对](../../apps/geohazard_studio/docs/acceptance-mask-refinement.md) · 2026-12-13|SAM-2 只生成可对照建议，逐图核对后开放批量文字。只试做 20 张训练图副本，正式千张名单未修改。尚未评定准确度。|
 |[正式 V1.0 修复与验证](../../apps/geohazard_studio/docs/repair-report-v1.md) · 2026-12-13|单张与批量起草共同保护人工文字，按实际图层复查导出。旧模型流程只读，基准导出集中到“导出与合并”，固定示例仅供独立测试。|
 |[正式 V1.0 架构回顾](../../apps/geohazard_studio/docs/architecture-review.md) · 2026-12-13|工作台已停机。只读核对正式库，隔离复现旧起草路径覆盖人工文字和旧校验脚本误报。仅列清理建议，未改应用业务逻辑。历史同名源码包为原型。|
 |[GeoHazard Studio V4.2](../../apps/geohazard_studio/docs/acceptance-report-v42.md) · 2026-12-13|本机双模型分阶段研判。所选工作集可只起草文字，人工修订保留对照，已核验跳过。云端界面只保留手动选择的 DeepSeek 读图。验证仅在副本上生成，不改变正式审核。|

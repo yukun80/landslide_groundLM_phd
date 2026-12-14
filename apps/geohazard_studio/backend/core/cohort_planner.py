@@ -339,6 +339,9 @@ def counts(con, cohort_id: str) -> dict:
         con.execute(
             """select count(*) total,
         count(*) filter(where json_extract(summary,'$.triage_status') in ('quarantined','excluded_invalid')) blocked,
+        count(*) filter(where json_extract(summary,'$.mask_state')='confirmed') mask_confirmed,
+        count(*) filter(where json_extract(summary,'$.mask_state') in ('high','medium','low','confirmed')) mask_ready,
+        count(*) filter(where json_extract(summary,'$.mask_state')!='blocked') mask_total,
         count(*) filter(where json_extract(summary,'$.completed_targets')>0 and stale=0) drafted,
         count(*) filter(where json_extract(summary,'$.reviewed_targets')>=max(1,json_array_length(summary,'$.hazard_types'))
          and stale=0 and json_extract(summary,'$.triage_status') not in ('quarantined','excluded_invalid')) reviewed

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from mask_helpers import confirm_pool
 from PIL import Image
 
 from backend import db
@@ -154,7 +155,10 @@ def test_dispositions_batch_export_readonly(tmp_path, monkeypatch):
         )
     )
     batch.run(job)
-    assert batch.status(job)["state"] == "completed", batch.status(job)["failed"]
+    assert batch.status(job)["state"] == "paused"
+    confirm_pool()
+    batch.run(job)
+    assert batch.status(job)["state"] == "completed", batch.failures(job)
     rows = {Path(s.key).stem: s for s in db.records(job)}
     for k, f in {
         "bad": "corrupted",
@@ -205,7 +209,10 @@ def test_multiclass_targets_independent(tmp_path):
         )
     )
     batch.run(job)
-    assert batch.status(job)["state"] == "completed", batch.status(job)["failed"]
+    assert batch.status(job)["state"] == "paused"
+    confirm_pool()
+    batch.run(job)
+    assert batch.status(job)["state"] == "completed", batch.failures(job)
     s = db.records(job)[0]
     assert db.page(1, 10, hazard="talus_slope")["total"] == 1
     assert [mask(v).sum() for v in variants(s)] == [70, 24]

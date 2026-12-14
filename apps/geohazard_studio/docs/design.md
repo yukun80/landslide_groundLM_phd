@@ -45,6 +45,7 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - POST /api/datasets/import 必须指定 source，首轮 demo 仅限独立测试区。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
 - 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
+- [精修与确认](mask-refinement.md)复用任务队列。GET /api/samples/{id}/refinement 获取已生成的建议，POST 同地址可精修整图或指定实例。POST /api/samples/{id}/confirm-mask 校验图像版本、掩膜修订号、建议摘要、选中编号和核对人。掩膜建议与原有点框候选分开保存，确认结果进入样本、审计和导出记录。
 - [本地联合研判](local-models.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。批量研判按基础草稿、独立观察两阶段及综合四步保存。原图与灾种分别检查当前依据，跳过中途变化的记录。
 - POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。POST /api/samples/{sid}/recheck 需指定 version，只允许将过期的人工文字校对为当前修订稿。两者均不授予通过状态。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
 - 单张和两种批量流程在请求前与落库前核对人工状态，写入时再比对版本。遇到人工保存、证据或来源变化，旧结果不能覆盖新内容。旧模型配方仍可查询，禁止新建、续跑和重试。
@@ -81,7 +82,7 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - 启动脚本调用 scripts/start_studio.py。先占用本机端口并独占当前工作区的 jobs/studio.lock，再按需构建页面、启动服务。锁随进程退出而释放，无需手动删除文件。独立测试区可使用其他端口。
 - GET /api/settings 返回 cohort_api_version。当前版本为 2，覆盖名单创建时间、草稿数、修订号、删除预览及回收站。页面只按此值判断兼容性，升级不兼容的工作集接口时同步修改服务与页面的约定及对应测试。入口页、设置与工作集响应均禁止缓存。
 - 页面打开、重新联网或回到标签页时检查版本。版本不符时保留名单和输入，停用回收站及依赖工作集的操作。工作集写入前再次核对。失败时只在当前页面显示提示，只有创建、删除或恢复成功才通知其他页面更新。
-- 数据库版本 5。升级旧库前自动备份到 workspace/backups/before-v5-*。cohort_plans 保留原编号和抽样配方，deleted_at 为空时名称唯一。cohort_events 按名单和变更次数保存操作、时间和名称。cohort_members 始终保留。
+- 数据库版本 6。从版本 5 升级时在 workspace/backups/before-v6-* 自动留档，仅更新列表摘要。更早版本沿用 before-v5-* 留档。cohort_plans 保留原编号和抽样配方，deleted_at 为空时名称唯一。cohort_events 按名单和变更次数保存操作、时间和名称。cohort_members 始终保留。
 - GET /api/cohorts 只返回可用名单。GET /api/cohorts/trash 返回回收站摘要。GET /api/cohorts/{id}/delete-preview 返回草稿与核验数量、直接关联任务和引用关系。调用 DELETE /api/cohorts/{id}?fingerprint=预演摘要 时在同一写入事务内复查状态，过期时重新确认。
 - POST /api/cohorts/{id}/restore 接收回收站记录的 revision 与可选 name。恢复时保留原始成员，不重新抽样，冲突或重复操作均拒绝。批处理创建、恢复、重试、指定范围导出及名单引用会检查可用性。
 - 旧批次和已发布文件继续按原编号追溯。选择全库时仍依据样本状态判定资格。名单变更通过浏览器同源页面通知更新，服务端独立检查请求。详见[工作集回收站验收](cohort-trash.md)。

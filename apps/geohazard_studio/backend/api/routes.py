@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend import db
-from backend.core import annotations, assessment, local_runtime
+from backend.core import annotations, assessment, local_runtime, mask_refinement
 from backend.core import batch_runner as batch
 from backend.core import osm_gis_engine as gis
 from backend.core import rag_workshop as rag
@@ -86,6 +86,7 @@ def settings() -> dict:
         },
         "deepseek": deepseek_model(),
         "assessment_version": 1,
+        "refinement_version": 1,
         "managed_models": local_runtime.managed(),
         "interactive_limit": int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
         "providers": {
@@ -132,7 +133,7 @@ def samples(
         "", "hard", "warning", "stale", "risk", "pending", "historical"
     ] = "",
     q: str = "",
-    sort: Literal["risk", "created"] = "risk",
+    sort: Literal["risk", "created", "mask"] = "risk",
     job: str = "",
     split: str = "",
     triage: str = "",
@@ -140,6 +141,7 @@ def samples(
     old_template: bool = False,
     cohort_id: str = "",
     drafting: str = "",
+    mask_filter: str = "",
 ) -> dict:
     return db.page(
         page,
@@ -158,12 +160,33 @@ def samples(
         old_template,
         cohort_id,
         drafting,
+        mask_filter,
     )
 
 
 @router.get("/samples/{sid}")
 def detail(sid: str) -> dict:
-    return db.get(sid).model_dump()
+    s = db.get(sid)
+    return {**s.model_dump(), "mask_state": db.mask_state(s)}
+
+
+@router.get("/samples/{sid}/refinement")
+def refinement(sid: str):
+    s = db.get(sid)
+    return {**mask_refinement.cached(s), "key": s.refinement.get("key", "")}
+
+
+@router.post("/samples/{sid}/refinement")
+def refine(sid: str, request: mask_refinement.Request):
+    s = model_sample(sid)
+    mask_refinement.generate(s, request)
+    return {**s.model_dump(), "mask_state": db.mask_state(s)}
+
+
+@router.post("/samples/{sid}/confirm-mask")
+def confirm_mask(sid: str, request: mask_refinement.Decision):
+    s = mask_refinement.confirm(db.get(sid), request)
+    return {**s.model_dump(), "mask_state": db.mask_state(s)}
 
 
 @router.get("/samples/{sid}/audit")
@@ -352,7 +375,7 @@ def jobs(annotations_only: bool = False) -> list[dict]:
         return [
             dict(row)
             for row in con.execute(
-                """select id,state,created from batch_jobs where (?=0 or coalesce(json_extract(recipe,'$.catalog_only'),0)=0)
+                """select id,state,created from batch_jobs where (?=0 or (coalesce(json_extract(recipe,'$.catalog_only'),0)=0 and coalesce(json_extract(recipe,'$.refinement_only'),0)=0))
                 order by created desc limit 100""",
                 (annotations_only,),
             )

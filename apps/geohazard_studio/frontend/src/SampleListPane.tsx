@@ -22,6 +22,7 @@ import {
   priorities,
   draftLabels,
 } from "./api";
+import { maskLabels } from "./RefinementPanel";
 import { CohortOptions, Cohort } from "./Cohorts";
 export const emptyFilters = {
   cohort_id: "",
@@ -31,6 +32,7 @@ export const emptyFilters = {
   triage: "",
   old_template: "false",
   drafting: "",
+  mask_filter: "",
   source: "",
   status: "",
   layer: "",
@@ -70,6 +72,7 @@ export function SampleListPane({
   reload: () => void;
   start: () => void;
 }) {
+  const cohort = cohorts.find((c) => c.cohort_id === filters.cohort_id);
   const { items, counts, page } = result,
     total = Object.values(result.sources).reduce((a, b) => a + b, 0),
     passed = counts.passed,
@@ -112,6 +115,19 @@ export function SampleListPane({
           </button>
         </div>
       </div>
+      {cohort && (
+        <div className="maskProgress">
+          <b>
+            掩膜确认 {cohort.mask_confirmed} / {cohort.mask_total}
+          </b>
+          <span>
+            已精修或确认 {cohort.mask_ready} 张 · 已有草稿 {cohort.drafted} 张
+          </span>
+          <button onClick={() => change("mask_filter", "pending")}>
+            继续核对掩膜
+          </button>
+        </div>
+      )}
       {filters.job && (
         <div className="actions jobFilter">
           仅查看任务 {filters.job} · {result.total} 张{" "}
@@ -211,6 +227,18 @@ export function SampleListPane({
           <option value="pending">尚未核验</option>
         </select>
         <select
+          aria-label="掩膜进度"
+          value={filters.mask_filter}
+          onChange={(e) => change("mask_filter", e.target.value)}
+        >
+          <option value="">掩膜进度</option>
+          {Object.entries(maskLabels).map(([key, v]) => (
+            <option key={key} value={key}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
           aria-label="研判进度"
           value={filters.drafting}
           onChange={(e) => change("drafting", e.target.value)}
@@ -228,6 +256,7 @@ export function SampleListPane({
           onChange={(e) => change("sort", e.target.value)}
         >
           <option value="risk">风险优先</option>
+          <option value="mask">掩膜风险优先</option>
           <option value="created">入库顺序</option>
         </select>
         <select
@@ -310,6 +339,7 @@ export function SampleListPane({
                 <small className={"risk r" + s.needs_review_priority}>
                   {priorities[s.needs_review_priority]}
                 </small>
+                {s.mask_state && <small>{maskLabels[s.mask_state]}</small>}
                 {s.drafting &&
                   (!s.stale ||
                     ["running", "suggested"].includes(s.drafting)) && (

@@ -352,6 +352,12 @@ def apply_edit(s: SampleRecord, edit: Edit, history: dict | None = None) -> None
                 objects.extend(new)
         else:
             raise ValueError("操作无效")
+    finish_edit(s, action)
+
+
+def finish_edit(s: SampleRecord, action: str) -> None:
+    s.refinement = {}
+    s.mask_confirmation = {}
     if action == "undo":
         s.undo.pop()
         s.redo.append(s.revision)

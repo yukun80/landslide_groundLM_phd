@@ -32,6 +32,10 @@ export type Finding = {
   answers?: Record<string, string>;
 };
 export type Sample = {
+  mask_state?: string;
+  refinement?: { key?: string; risk?: string };
+  mask_confirmation?: { revision?: number; reviewer?: string };
+  original_missing?: boolean;
   drafting?: string;
   assessment?: Finding & { proposal?: Finding };
   manual_text?: boolean;
@@ -91,6 +95,7 @@ export type Sample = {
 };
 export type Settings = {
   cohort_api_version?: number;
+  refinement_version?: number;
   assessment_version?: number;
   managed_models?: boolean;
   interactive_limit?: number;

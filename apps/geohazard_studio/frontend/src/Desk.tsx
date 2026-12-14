@@ -13,6 +13,7 @@ import {
   Settings,
   stale,
 } from "./api";
+import { RefinementPanel, Suggestion } from "./RefinementPanel";
 import { MultiSourceCanvas } from "./MultiSourceCanvas";
 import { InstanceListPanel } from "./InstanceListPanel";
 import { AnnotationAuditPane } from "./AnnotationAuditPane";
@@ -24,6 +25,7 @@ export type DeskProps = {
   config: Settings;
   notify: Notify;
   update: (s: Sample) => void;
+  nextMask: () => Promise<void>;
   setDirty: (v: boolean) => void;
 };
 export type Runner = (title: string, action: () => Promise<void>) => void;
@@ -38,6 +40,7 @@ export function Desk(props: DeskProps) {
   const [newLabel, label] = useState(s.hazard_type),
     [reason, note] = useState(""),
     [reviewer, sign] = useState(s.review.reviewer);
+  const [differences, overlay] = useState<Suggestion[]>([]);
   const [selected, pick] = useState<number>(),
     [hidden, hide] = useState<number[]>([]),
     [original, compare] = useState(false);
@@ -172,6 +175,7 @@ export function Desk(props: DeskProps) {
           edit,
           notify,
           setDraft,
+          differences,
           config,
         }}
       />
@@ -295,26 +299,47 @@ export function Desk(props: DeskProps) {
           )}
         {!!s.text_warning && <div className="note">{s.text_warning}</div>}
         {page === 1 && s.triage_status !== "excluded_invalid" && (
-          <InstanceListPanel
-            hazards={config.hazards}
-            newLabel={newLabel}
-            {...{
-              s,
-              selected,
-              pick,
-              hidden,
-              hide,
-              original,
-              compare,
-              edit,
-              busy,
-              candidate,
-              preview,
-              testProfile: config.test_profile,
-              simulate,
-              mock,
-            }}
-          />
+          <>
+            {config.refinement_version && (
+              <RefinementPanel
+                {...{
+                  s,
+                  selected,
+                  pick,
+                  update,
+                  notify,
+                  run,
+                  simulate,
+                  config,
+                  overlay,
+                }}
+                next={props.nextMask}
+                disabled={
+                  !!busy || edited || draft || !!(candidate && !s.candidate)
+                }
+              />
+            )}
+            <InstanceListPanel
+              hazards={config.hazards}
+              newLabel={newLabel}
+              {...{
+                s,
+                selected,
+                pick,
+                hidden,
+                hide,
+                original,
+                compare,
+                edit,
+                busy,
+                candidate,
+                preview,
+                testProfile: config.test_profile,
+                simulate,
+                mock,
+              }}
+            />
+          </>
         )}
         <AnnotationAuditPane
           {...props}

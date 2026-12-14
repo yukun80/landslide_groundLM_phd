@@ -14,7 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from backend import db
-from backend.core import assessment, local_runtime, source_plan
+from backend.core import assessment, local_runtime, mask_refinement, source_plan
 from backend.core import cohort_planner as cohorts
 from backend.core.adapters import SCENES, from_line, generic, ingest, scene
 from backend.core.annotations import access, blocked, observe, refresh, set_osm
@@ -121,6 +121,7 @@ class Recipe(BaseModel):
     cohort_id: str = ""
     catalog_only: bool = False
     assessment_only: bool = False
+    refinement_only: bool = False
     regenerate: bool = False
     confirm_upload: bool = False
     options: dict = {}
@@ -158,6 +159,22 @@ class Recipe(BaseModel):
             self.max_samples = 1000000
         if self.provider in ("dual_local", "deepseek_vision"):
             self.assessment_only = True
+        if self.refinement_only and (
+            self.scope_mode == "datasets"
+            or self.catalog_only
+            or self.assessment_only
+            or self.options
+            or self.source_options
+            or self.max_paid_calls
+            or self.confirm_upload
+            or self.provider != "local"
+            or self.regenerate
+            or self.rule_ids
+            or self.pause_before_text
+        ):
+            raise ValueError(
+                "精修仅限已入库的工作集或全量活跃图像，不接受文字、付费和自动替换选项"
+            )
         if self.assessment_only:
             if (
                 self.scope_mode == "datasets"
@@ -260,23 +277,56 @@ def existing_ids(recipe: Recipe) -> list[str]:
     return ids
 
 
-def preview_assessment(recipe: Recipe) -> dict:
-    if not recipe.assessment_only:
-        raise ValueError("预检仅适用于批量研判")
-    ids = existing_ids(recipe)
+def check_masks(recipe, ids):
     audit = audit_scope(set(ids), strict_training=cohorts.guarded(recipe.cohort_id))
     conflicts = set(audit["leaks"])
+    with db.connect() as con:
+        states = dict(
+            con.execute(
+                """select id,json_extract(summary,'$.mask_state') from catalog
+            where id in (select value from json_each(?))""",
+                (json.dumps(ids),),
+            )
+        )
+    missing = [
+        i
+        for i in ids
+        if i not in conflicts and states.get(i) not in ("confirmed", "blocked")
+    ]
+    return audit, missing
+
+
+def preview_assessment(recipe: Recipe) -> dict:
+    if recipe.catalog_only or recipe.scope_mode == "datasets":
+        raise ValueError("预检仅适用于已入库的图像")
+    ids = existing_ids(recipe)
+    audit, missing = check_masks(recipe, ids)
+    conflicts = set(audit["leaks"])
+    usable = [i for i in ids if i not in conflicts]
+    if recipe.refinement_only:
+        return {
+            **mask_refinement.preview(usable, recipe.simulate),
+            "total": len(ids),
+            "conflicts": len(conflicts),
+        }
     result = assessment.preview(
-        [i for i in ids if i not in conflicts],
+        usable,
         recipe.provider,
         recipe.regenerate,
         recipe.rule_ids,
     )
-    return {**result, "total": len(ids), "conflicts": len(conflicts)}
+    return {
+        **result,
+        "total": len(ids),
+        "conflicts": len(conflicts),
+        "pending_masks": len(missing),
+    }
 
 
 def create_job(recipe: Recipe) -> str:
     recipe = Recipe.model_validate(recipe)
+    if recipe.refinement_only:
+        mask_refinement.identity(recipe.simulate)
     if recipe.simulate and not profile:
         raise ValueError("请使用独立测试工作区运行模拟配方，避免影响正式审核")
     job = uuid.uuid4().hex[:16]
@@ -316,6 +366,12 @@ def create_job(recipe: Recipe) -> str:
             items.append((job, len(items), json.dumps({"dataset": i, **row})))
     if recipe.scope_mode != "datasets" or not recipe.datasets:
         ids = existing_ids(recipe)
+        if not recipe.refinement_only and not recipe.catalog_only:
+            _, missing = check_masks(recipe, ids)
+            if missing:
+                raise ValueError(
+                    f"还有 {len(missing)} 张掩膜未确认，请先在样本库核对整组掩膜"
+                )
         items = [(job, i, json.dumps({"sid": sid})) for i, sid in enumerate(ids)]
     if not items:
         raise ValueError("没有可用样本")
@@ -387,6 +443,8 @@ def propose(s: SampleRecord, d: Dataset, recipe: Recipe) -> None:
         or len(targets(s)) > 1
         or s.revision
         or s.reviewed_hash
+        or s.refinement
+        or db.mask_state(s) == "confirmed"
         or d.mask_policy != "candidate"
         or (s.mask_quality_score >= d.threshold and not s.original_missing)
     ):
@@ -703,7 +761,11 @@ def process(job: str, recipe: Recipe) -> None:
             change_state(job, "partial" if status(job)["failed"] else "completed")
             return
         stage = item["stage"]
-        if stage != last_stage and stage == (0 if recipe.assessment_only else 1):
+        if stage != last_stage and (
+            stage == (0 if recipe.assessment_only or recipe.refinement_only else 1)
+            or (stage == 3 and not recipe.assessment_only)
+            or (last_stage == -1 and recipe.assessment_only)
+        ):
             with db.connect() as con:
                 ids = {
                     r[0]
@@ -712,7 +774,22 @@ def process(job: str, recipe: Recipe) -> None:
                         (job,),
                     )
                 }
-            report = audit_scope(ids, strict_training=cohorts.guarded(recipe.cohort_id))
+            report, missing = check_masks(recipe, list(ids))
+            if stage == 3 and recipe.scope_mode == "datasets":
+                with db.connect() as con:
+                    waiting = {
+                        r[0]
+                        for r in con.execute(
+                            "select sid from batch_job_items where job=? and outcome='pending_review'",
+                            (job,),
+                        )
+                    }
+                missing = [sid for sid in missing if sid not in waiting]
+            if missing and (recipe.assessment_only or stage == 3):
+                change_state(
+                    job, "paused", f"还有 {len(missing)} 张掩膜未确认，请逐张核对后继续"
+                )
+                return
             write_json(WORK / "jobs" / f"{job}-audit.json", report)
             for sid in report["leaks"]:
                 if recipe.scope_mode != "datasets":
@@ -745,7 +822,10 @@ def process(job: str, recipe: Recipe) -> None:
         started = time.monotonic()
         outcome = ""
         try:
-            if recipe.assessment_only:
+            if recipe.refinement_only:
+                sid = item["sid"]
+                outcome = mask_refinement.step(db.get(sid), job, recipe.simulate)
+            elif recipe.assessment_only:
                 sid = item["sid"]
                 outcome = assessment.step(job, recipe, item)
             else:
@@ -761,6 +841,8 @@ def process(job: str, recipe: Recipe) -> None:
                         outcome = "blocked"
                     elif all(db.is_complete(entry, code) for code in targets(entry)):
                         outcome = "skipped_already_completed"
+                elif stage == 1 and pending_mask(db.get(sid)):
+                    outcome = "pending_review"
                 elif stage == 3:
                     entry = db.get(sid)
                     outcome = (
@@ -836,11 +918,31 @@ def run(
         lock.close()
         raise ValueError("单卡已有运行任务，请先暂停") from exc
     try:
-        if isinstance(job, Recipe):
+        new = isinstance(job, Recipe)
+        if new:
             job = create_job(job)
         info = status(job)
         # 在修改失败记录、预算或运行状态之前验证旧任务。
         recipe = Recipe.model_validate(info["recipe"])
+        if info["cohort_unavailable"]:
+            raise ValueError("工作集已移入回收站，请先恢复")
+        if (
+            not new
+            and recipe.scope_mode != "datasets"
+            and not (recipe.refinement_only or recipe.catalog_only)
+        ):
+            with db.connect() as con:
+                ids = [
+                    r[0]
+                    for r in con.execute(
+                        "select sid from batch_job_items where job=?", (job,)
+                    )
+                ]
+            _, missing = check_masks(recipe, ids)
+            if missing:
+                raise ValueError(f"还有 {len(missing)} 张掩膜未确认，请先核对后再继续")
+        if recipe.refinement_only and max_paid_calls:
+            raise ValueError("精修不使用付费额度")
         if (
             max_paid_calls is not None
             and not info["spent"] <= max_paid_calls <= 1000000

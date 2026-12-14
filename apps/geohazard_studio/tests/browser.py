@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 import httpx
+from mask_helpers import confirm_browser
 from playwright.sync_api import expect, sync_playwright
 
 profile = "accept" + uuid.uuid4().hex[:8]
@@ -172,6 +173,11 @@ def run(url: str) -> None:
             expect(page.get_by_text("已暂停", exact=True)).to_be_visible()
             shot("batch")
             page.wait_for_timeout(1400)
+            click("继续")
+            expect(page.get_by_text("掩膜未确认", exact=False)).to_be_visible(
+                timeout=300000
+            )
+            confirm_browser(client)
             click("继续")
             expect(page.get_by_text("已完成", exact=True)).to_be_visible(timeout=300000)
             seconds = time.perf_counter() - start

@@ -48,7 +48,11 @@ function App() {
   });
   const change = (key: keyof Filters, value: string) => {
     setResult((r) => ({ ...r, items: [] }));
-    filter((f) => ({ ...f, [key]: value }));
+    filter((f) => ({
+      ...f,
+      [key]: value,
+      ...(key === "mask_filter" && value ? { sort: "mask" } : {}),
+    }));
     turn(1);
   };
   const fetchPage = (num: number, f = filters) =>
@@ -58,6 +62,7 @@ function App() {
   const init = () => refresh((k) => k + 1);
   const cohortVersion = config ? (config.cohort_api_version ?? 0) : null;
   const assessmentVersion = config?.assessment_version;
+  const refinementVersion = config?.refinement_version;
   useEffect(() => {
     let live = true;
     async function reconnect() {
@@ -66,7 +71,8 @@ function App() {
         if (
           live &&
           ((settings.cohort_api_version ?? 0) !== cohortVersion ||
-            settings.assessment_version !== assessmentVersion)
+            settings.assessment_version !== assessmentVersion ||
+            settings.refinement_version !== refinementVersion)
         )
           init();
       } catch (e) {
@@ -80,7 +86,7 @@ function App() {
       window.removeEventListener("focus", reconnect);
       window.removeEventListener("online", reconnect);
     };
-  }, [cohortVersion, assessmentVersion]);
+  }, [cohortVersion, assessmentVersion, refinementVersion]);
   useEffect(() => {
     if (!("BroadcastChannel" in window)) return;
     const channel = new BroadcastChannel("studio-cohorts");
@@ -219,6 +225,19 @@ function App() {
       notify(String(e), true);
     }
   }
+  async function nextMask() {
+    const f = { ...filters, mask_filter: "pending", sort: "mask" };
+    const r = await fetchPage(1, f);
+    filter(f);
+    turn(1);
+    setResult(r);
+    if (r.items.length) await go(1, r.items[0], true);
+    else {
+      filter({ ...f, mask_filter: "" });
+      await go(0, undefined, true);
+      notify("当前筛选范围已核对完毕");
+    }
+  }
   function openJobs(id = "") {
     focusJob(id);
     init();
@@ -234,11 +253,16 @@ function App() {
     receipt(r);
     notify(receiptText(r), !!r.failed);
   }
-  function viewJob(id: string) {
+  function viewJob(id: string, masks = false, cohort_id = "") {
     if (dirty && !confirm("尚有未保存的修改，确认离开？")) return;
     draw(false);
     receipt(undefined);
-    filter({ ...emptyFilters, job: id });
+    filter({
+      ...emptyFilters,
+      job: id,
+      cohort_id,
+      ...(masks ? { sort: "mask", mask_filter: id ? "" : "pending" } : {}),
+    });
     turn(1);
     go(0, undefined, true);
   }
@@ -365,6 +389,7 @@ function App() {
               setPage={go}
               config={config!}
               notify={notify}
+              nextMask={nextMask}
               update={select}
               setDirty={setDirty}
             />

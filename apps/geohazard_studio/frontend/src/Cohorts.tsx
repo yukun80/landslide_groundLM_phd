@@ -17,6 +17,9 @@ export type Cohort = {
   total: number;
   revision: number;
   created: string;
+  mask_ready: number;
+  mask_confirmed: number;
+  mask_total: number;
   drafted: number;
   reviewed: number;
   blocked: number;

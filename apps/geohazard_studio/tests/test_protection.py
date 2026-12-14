@@ -7,6 +7,7 @@ import httpx
 import numpy as np
 import pytest
 import rasterio
+from mask_helpers import confirm_pool
 from PIL import Image
 from test_studio_v4 import sample_pool
 from test_studio_v42 import isolate, run  # noqa: F401 复用独立工作区夹具
@@ -59,6 +60,7 @@ def test_old_entry_never_overwrites(tmp_path, provider, status):
 def test_recheck_manual_after_mask(tmp_path, assessment_only):
     s = manual_sample(tmp_path)
     db.edit(s, Edit(action="clear", revision=s.revision))
+    confirm_pool()
     run(
         batch.Recipe(
             scope_mode="all_active", provider="local", assessment_only=assessment_only
@@ -159,6 +161,7 @@ def test_window_validity_and_statistics(tmp_path, synthetic, kind):
 
 def test_retired_recipe_readable_no_resume_or_spend(tmp_path):
     sample_pool(tmp_path, 2)
+    confirm_pool()
     job = batch.create_job(batch.Recipe(scope_mode="all_active", provider="qwen"))
     original = batch.status(job)["recipe"]
     for override in (

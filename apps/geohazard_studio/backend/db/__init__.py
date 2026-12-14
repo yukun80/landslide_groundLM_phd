@@ -31,7 +31,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 5:
+        if version > 6:
             raise ValueError("此工作区由更高版本创建")
         legacy = (
             not version
@@ -39,11 +39,15 @@ def init() -> None:
                 "select 1 from sqlite_master where name='samples'"
             ).fetchone()
         )
-        if legacy or version in (1, 2, 3, 4):
+        if legacy or version in (1, 2, 3, 4, 5):
             base = (
                 WORK
                 / "backups"
-                / datetime.now(UTC).strftime("before-v5-%Y%m%d-%H%M%S-%f")
+                / datetime.now(UTC).strftime(
+                    "before-v6-%Y%m%d-%H%M%S-%f"
+                    if version == 5
+                    else "before-v5-%Y%m%d-%H%M%S-%f"
+                )
             )
             base.mkdir(parents=True)
             backup = sqlite3.connect(base / DB.name)
@@ -148,7 +152,14 @@ def init() -> None:
             con.execute("""CREATE TABLE IF NOT EXISTS cohort_events(
                 cohort_id TEXT,revision INTEGER,changed TEXT,action TEXT,name TEXT,
                 PRIMARY KEY(cohort_id,revision))""")
-            con.execute("PRAGMA user_version=5")
+        if version < 6:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            for row in con.execute(
+                "SELECT record FROM samples WHERE id IN (SELECT id FROM catalog WHERE json_extract(summary,'$.mask_state') IS NULL)"
+            ):
+                index(con, SampleRecord.model_validate_json(row[0]))
+            con.execute("PRAGMA user_version=6")
 
 
 def active_cohort(con: sqlite3.Connection, cohort_id: str) -> sqlite3.Row:
@@ -256,6 +267,22 @@ def single_state(data):
     return "template" if data.get("text_pipeline_mode") == "template" else "ready"
 
 
+def mask_state(s: SampleRecord) -> str:
+    if s.triage_status in qc.BLOCKED or s.review.status == "Rejected":
+        return "blocked"
+    if (
+        s.mask_confirmation.get("revision") == s.revision
+        or s.triage_status in ("valid_negative", "abstain_quality")
+        or all(is_complete(s, c, True) for c in targets(s))
+    ):
+        return "confirmed"
+    if s.refinement:
+        return s.refinement["risk"]
+    if qc.pending_mask(s) or s.revision or s.candidate or not s.working_instances:
+        return "manual"
+    return "new"
+
+
 def index(con: sqlite3.Connection, s: SampleRecord) -> None:
     summary = s.model_dump(
         include={
@@ -292,6 +319,7 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "prompt_template_version",
         }
     )
+    summary["mask_state"] = mask_state(s)
     summary["drafting"] = draft_state(
         s.model_dump(
             include={
@@ -435,6 +463,8 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
                     (s.id, s.revision, snapshot(s)),
                 )
         index(con, s)
+        if action == "mask" and not s.mask_confirmation:
+            pause_text(con, s.id)
         con.execute(
             "INSERT INTO audit VALUES (?,?,?,?)",
             (
@@ -447,6 +477,16 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
             ),
         )
     return True
+
+
+def pause_text(con: sqlite3.Connection, sid: str):
+    con.execute(
+        """UPDATE batch_jobs SET state='paused',note='掩膜已变化，请重新核对后继续'
+        WHERE state='running' AND id IN (SELECT job FROM batch_job_items WHERE sid=?)
+        AND (json_extract(recipe,'$.assessment_only')=1 OR EXISTS
+        (SELECT 1 FROM batch_job_items WHERE job=batch_jobs.id AND stage=3))""",
+        (sid,),
+    )
 
 
 def edit(s: SampleRecord, change: Edit) -> SampleRecord:
@@ -523,6 +563,7 @@ def page(
     old_template: bool = False,
     cohort_id: str = "",
     drafting: str = "",
+    mask_filter: str = "",
 ) -> dict:
     clauses = []
     params = []
@@ -535,6 +576,14 @@ def page(
         params.append(cohort_id)
     in_progress = """id in (select i.sid from batch_job_items i join batch_jobs j on i.job=j.id
          where j.state='running' and json_extract(j.recipe,'$.assessment_only')=1 and i.stage<4 and i.error='')"""
+    state = "json_extract(summary,'$.mask_state')"
+    if mask_filter == "pending":
+        clauses.append(state + " NOT IN ('confirmed','blocked')")
+    elif mask_filter == "suggested":
+        clauses.append(state + " IN ('high','medium','low')")
+    elif mask_filter:
+        clauses.append(state + "=?")
+        params.append(mask_filter)
     if drafting == "running":
         clauses.append(in_progress)
     elif drafting:
@@ -579,6 +628,8 @@ def page(
         )
     where = " FROM catalog" + (" WHERE " + " AND ".join(clauses) if clauses else "")
     order = "priority,id" if sort == "risk" else "rowid"
+    if sort == "mask":
+        order = f"CASE {state} WHEN 'high' THEN 0 WHEN 'failed' THEN 1 WHEN 'manual' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 WHEN 'new' THEN 5 ELSE 6 END,priority,id"
     with connect() as con:
         if old_template:
             from backend.core.prompt_templates import outdated_filter
@@ -669,6 +720,8 @@ def decide_many(decision: qc.Decision) -> dict:
             ).rowcount:
                 raise ValueError("样本已变化，请刷新隔离区")
             index(con, s)
+            if before != s.triage_status:
+                pause_text(con, s.id)
             con.execute(
                 "insert into audit values(?,?,?,?)",
                 (

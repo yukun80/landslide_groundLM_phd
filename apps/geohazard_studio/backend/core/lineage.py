@@ -143,6 +143,7 @@ def metadata(s: SampleRecord, gold: bool) -> dict:
         "annotation_tier": tier,
         "mask_source": sorted({o.source for o in s.target_instances}) or ["empty"],
         "replaced_from_raw": s.replaced_from_raw,
+        "mask_confirmation": s.mask_confirmation,
         "mask_quality_score": s.mask_quality_score,
         "quality_flags": s.quality_flags,
         "osm_status": s.osm_status,

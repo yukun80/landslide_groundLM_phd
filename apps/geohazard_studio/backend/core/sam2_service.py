@@ -29,7 +29,7 @@ class Segmentation:
 
                 torch.cuda.empty_cache()
 
-    def encode(self, sample: SampleRecord) -> dict:
+    def encode(self, sample: SampleRecord, *, persist: bool = True) -> dict:
         with self.lock:
             start = time.perf_counter()
             path = Path(os.getenv("SAM2_CHECKPOINT", ""))
@@ -74,9 +74,10 @@ class Segmentation:
                         source = "disk"
                     else:
                         predictor.set_image(optical(sample))
-                        temp = file.with_suffix(".tmp")
-                        torch.save(predictor._features, temp)
-                        temp.replace(file)
+                        if persist:
+                            temp = file.with_suffix(".tmp")
+                            torch.save(predictor._features, temp)
+                            temp.replace(file)
                         source = "new"
                 self.recent[key] = predictor
                 if self.device == "cuda":
@@ -87,7 +88,14 @@ class Segmentation:
                 "encode_ms": round(1000 * (time.perf_counter() - start), 2),
             }
 
-    def predict(self, sample: SampleRecord, prompt: Prompt) -> dict:
+    def predict(
+        self,
+        sample: SampleRecord,
+        prompt: Prompt,
+        *,
+        for_refinement: bool = False,
+        prior: np.ndarray | None = None,
+    ) -> dict:
         if not prompt.points and not prompt.box:
             raise ValueError("请先点选或框选")
         if any(
@@ -101,7 +109,11 @@ class Segmentation:
             if not (0 <= x < u <= sample.width and 0 <= y < v <= sample.height):
                 raise ValueError("框选范围无效")
         with self.lock:
-            meta = self.encode(sample)
+            meta = (
+                self.encode(sample, persist=False)
+                if for_refinement
+                else self.encode(sample)
+            )
             import torch
 
             start = time.perf_counter()
@@ -112,8 +124,11 @@ class Segmentation:
                     point_coords=points[:, :2] if points.size else None,
                     point_labels=points[:, 2].astype(int) if points.size else None,
                     box=np.asarray(prompt.box) if prompt.box else None,
+                    mask_input=prior,
                     multimask_output=True,
                 )
+            if for_refinement:
+                return {"masks": (masks > 0), "scores": scores}
             i = int(scores.argmax())
             duration = round(1000 * (time.perf_counter() - start), 2)
             binary = ((masks[i] > 0) & observed(sample)).astype(np.uint8) * 255

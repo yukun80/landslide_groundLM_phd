@@ -35,7 +35,7 @@ export function BatchJobDrawer({
   viewJob,
 }: {
   initialJob: string;
-  viewJob: (id: string) => void;
+  viewJob: (id: string, masks?: boolean, cohort_id?: string) => void;
   config: Settings;
   notify: Notify;
   close: () => void;
@@ -53,7 +53,7 @@ export function BatchJobDrawer({
   const [list, set] = useState([{ ...initial }]);
   const [pauseBeforeText, switchStage] = useState(false);
   const [mode, choose] = useState("local");
-  const [assess, setAssess] = useState(true),
+  const [task, setTask] = useState("text"),
     [regenerate, setRegenerate] = useState(false);
   const previewBox = useRef<HTMLDivElement>(null);
   const progressBox = useRef<HTMLElement>(null);
@@ -64,6 +64,7 @@ export function BatchJobDrawer({
     targets: number;
     conflicts: number;
     counts: Record<string, number>;
+    pending_masks?: number;
   }>();
   const [limit, cap] = useState(24),
     [budget, allow] = useState(0),
@@ -80,8 +81,11 @@ export function BatchJobDrawer({
   const directories = scope === "datasets",
     check = scope === "check";
   const catalog = check || (directories && only);
+  const assess = task === "text";
+  const refine = !directories && !check && task === "mask";
   const useAssessment = !directories && !check && assess;
-  const upload = mode === "deepseek_vision" && !simulate && !catalog;
+  const needsPreview = !custom && !directories && !check;
+  const upload = mode === "deepseek_vision" && !simulate && !catalog && !refine;
   const formatted = JSON.stringify(
     {
       datasets: directories
@@ -99,26 +103,28 @@ export function BatchJobDrawer({
       scope_mode: check ? "datasets" : scope,
       catalog_only: catalog,
       cohort_id: scope === "cohort" ? cid : "",
+      refinement_only: refine,
       assessment_only: useAssessment,
       regenerate: useAssessment && regenerate,
       confirm_upload: false,
       options:
-        directories || check || useAssessment
+        directories || check || useAssessment || refine
           ? {}
           : {
               enable_osm: list[0].enable_osm,
               mask_policy: list[0].mask_policy,
               auto_replace_low_quality: list[0].auto_replace_low_quality,
             },
-      provider: mode,
+      provider: refine ? "local" : mode,
       max_samples: directories ? (only ? 1000000 : limit) : undefined,
       max_paid_calls: upload ? budget : 0,
-      pause_before_text: pauseBeforeText,
+      pause_before_text: !refine && pauseBeforeText,
       simulate: catalog ? false : simulate,
     },
     null,
     2,
   );
+  const ready = estimate?.recipe === formatted;
   useEffect(() => setEstimate(undefined), [formatted, custom]);
   useEffect(() => {
     // 历史任务可能在预检之后才加载，撑高上方内容。
@@ -353,20 +359,36 @@ export function BatchJobDrawer({
                   )}
                   {!directories && !check && (
                     <div className="readings">
-                      <label className="inline">
-                        <input
-                          type="checkbox"
-                          checked={assess}
+                      {!config.refinement_version && (
+                        <small className="danger">
+                          请重启工作台并刷新页面后再预检。
+                        </small>
+                      )}
+                      <label>
+                        任务类型
+                        <select
+                          value={task}
                           onChange={(e) => {
-                            setAssess(e.target.checked);
+                            setTask(e.target.value);
                             choose(
-                              e.target.checked ? preferred(config) : "local",
+                              e.target.value === "text"
+                                ? preferred(config)
+                                : "local",
                             );
                           }}
-                        />
-                        批量研判 · 只处理文字
+                        >
+                          <option value="mask">SAM-2 批量精修原始掩膜</option>
+                          <option value="text">批量研判 · 只处理文字</option>
+                          <option value="pipeline">
+                            统计与文字 · 原批处理
+                          </option>
+                        </select>
                       </label>
-                      {assess ? (
+                      {refine ? (
+                        <small>
+                          仅在本机生成建议，逐图核对后再批量起草。保留原图、掩膜与已有文字。
+                        </small>
+                      ) : assess ? (
                         <>
                           <small>
                             自动补齐基础草稿，保留已有掩码。人工修订只给建议，已核验的跳过。
@@ -389,6 +411,7 @@ export function BatchJobDrawer({
                   )}
                   {!check &&
                     !useAssessment &&
+                    !refine &&
                     (directories ? list : [list[0]]).map((d, i) => (
                       <section key={i}>
                         {directories && (
@@ -601,7 +624,46 @@ export function BatchJobDrawer({
                       添加目录
                     </button>
                   )}
-                  {catalog ? (
+                  {refine ? (
+                    <div className="readings">
+                      <label className="inline">
+                        <input
+                          type="checkbox"
+                          disabled={!config.test_profile}
+                          checked={simulate}
+                          onChange={(e) => mock(e.target.checked)}
+                        />
+                        模拟精修（仅隔离测试）
+                      </label>
+                      {!config.sam && !simulate && (
+                        <small>未配置本机 SAM-2 权重</small>
+                      )}
+                      <button
+                        disabled={
+                          busy ||
+                          !config.refinement_version ||
+                          (!config.sam && !simulate) ||
+                          (scope === "cohort" && !cid)
+                        }
+                        onClick={preflight}
+                      >
+                        {checking ? "正在检查…" : "预检精修任务"}
+                      </button>
+                      {estimate && ready && (
+                        <div className="preview" role="status" ref={previewBox}>
+                          共 {estimate.total} 张 · 待精修{" "}
+                          {estimate.counts.refine || 0} 张 / {estimate.targets}{" "}
+                          个实例
+                          <br />
+                          复用 {estimate.counts.reused || 0} 张 · 已确认{" "}
+                          {estimate.counts.confirmed || 0} 张 · 人工处理{" "}
+                          {estimate.counts.manual || 0} 张<br />
+                          已拦截 {estimate.counts.blocked || 0} 张 ·
+                          重复或空间冲突 {estimate.conflicts} 张
+                        </div>
+                      )}
+                    </div>
+                  ) : catalog ? (
                     <p>
                       仅检查图像和标注质量，按所选范围入库，不消耗模型额度。
                     </p>
@@ -658,7 +720,7 @@ export function BatchJobDrawer({
                           </label>
                         )}
                       </div>
-                      {useAssessment && (
+                      {needsPreview && (
                         <div className="readings">
                           {mode === "dual_local" && (
                             <small>
@@ -678,6 +740,23 @@ export function BatchJobDrawer({
                               role="status"
                               ref={previewBox}
                             >
+                              {!!estimate.pending_masks && (
+                                <p className="danger">
+                                  还有 {estimate.pending_masks}{" "}
+                                  张掩膜待确认。请先选择精修任务或回样本库逐张核对。
+                                  <button
+                                    onClick={() =>
+                                      viewJob(
+                                        "",
+                                        true,
+                                        scope === "cohort" ? cid : "",
+                                      )
+                                    }
+                                  >
+                                    查看待确认掩膜
+                                  </button>
+                                </p>
+                              )}
                               {estimate.total} 张 · {estimate.targets}{" "}
                               个灾种任务
                               <br />
@@ -728,7 +807,12 @@ export function BatchJobDrawer({
             disabled={
               busy ||
               blocked ||
+              (needsPreview &&
+                (!ready ||
+                  !!estimate?.pending_masks ||
+                  !config.refinement_version)) ||
               (!custom &&
+                !refine &&
                 !catalog &&
                 ((!simulate && !config.providers[mode]) ||
                   (upload && budget < 1) ||

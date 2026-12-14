@@ -198,6 +198,13 @@ def export_package(
     scope: dict | None = None,
     unit_ids: set[str] | None = None,
 ) -> dict:
+    if job:
+        with db.connect() as con:
+            if con.execute(
+                "select 1 from batch_jobs where id=? and json_extract(recipe,'$.refinement_only')=1",
+                (job,),
+            ).fetchone():
+                raise ValueError("精修批次只有掩膜建议，请核对后从工作集或文字批次导出")
     if not samples:
         raise ValueError("无样本可供导出")
     if scope is None:

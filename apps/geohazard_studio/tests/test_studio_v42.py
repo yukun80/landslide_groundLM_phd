@@ -4,6 +4,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from mask_helpers import confirm_pool
 from test_studio_v4 import sample_pool
 
 from backend import db
@@ -96,6 +97,7 @@ def test_template_upgrade_cohort_stages_and_manual_protection(tmp_path, monkeypa
     )
     before = assessment.preview(batch.existing_ids(spec), spec.provider)
     assert before["counts"] == {"verified": 1, "improve": 3, "protect": 1}
+    confirm_pool()
     result = run(spec)
     assert (
         result["outcomes"]["suggested"] == 1
@@ -117,6 +119,7 @@ def test_template_upgrade_cohort_stages_and_manual_protection(tmp_path, monkeypa
     fresh = db.get(template.id)
     db.edit(fresh, Edit(action="clear", revision=fresh.revision))
     assert db.page(1, 10, drafting="stale")["total"] == 1
+    confirm_pool()
     assert run(recipe())["processed"] == 1
     assert len(stages) == 15
 
@@ -124,6 +127,7 @@ def test_template_upgrade_cohort_stages_and_manual_protection(tmp_path, monkeypa
 def test_resume_keeps_first_answer_and_detects_edits(tmp_path, monkeypatch):
     samples = sample_pool(tmp_path)
     spec = recipe()
+    confirm_pool()
     job = batch.create_job(spec)
     orig = joint_vision.independent
     calls = []
@@ -152,6 +156,9 @@ def test_resume_keeps_first_answer_and_detects_edits(tmp_path, monkeypatch):
             orig(s, f, k, *args) if k == "qwen" else pytest.fail("重复观察")
         ),
     )
+    with pytest.raises(ValueError, match="未确认"):
+        run(job)
+    confirm_pool()
     result = run(job)
     assert result["outcomes"]["changed"] == 1
     assert db.get(s.id).derived["annotations"].stale
@@ -259,6 +266,7 @@ def test_gpu_cooldown_pauses_entire_job_and_resumes(tmp_path, monkeypatch):
         raise local_runtime.ServiceUnavailable("显存不足")
 
     monkeypatch.setattr(joint_vision, "independent", busy)
+    confirm_pool()
     job = batch.run(recipe())
     assert batch.status(job)["state"] == "paused"
     assert not batch.failures(job) and attempts == [1]
@@ -289,6 +297,7 @@ def test_stale_suggestion_and_human_only_edits(tmp_path):
     amended = {**s.review.answers, "T5": "人工核对，仍需确认位置"}
     annotations.review(s, Review(status="Edit", answers=amended))
     assert assessment.decision(s, "dual_local") == "protect"
+    confirm_pool()
     run(recipe())
     after = db.get(s.id)
     assert after.review.answers == amended and after.assessment["proposal"]
@@ -297,6 +306,7 @@ def test_stale_suggestion_and_human_only_edits(tmp_path):
     assert not after.assessment and after.manual_text
     with pytest.raises(ValueError):
         assessment.adopt(after, after.version)
+    confirm_pool()
     run(recipe())
     after = db.get(s.id)
     assert after.assessment["proposal"] and after.review.answers == amended

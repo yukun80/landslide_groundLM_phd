@@ -307,6 +307,8 @@ export function CohortLibrary({
             <div className="preview" key={c.cohort_id}>
               <b>{c.name}</b>
               <p>
+                掩膜确认 {c.mask_confirmed} / {c.mask_total} · 已有草稿{" "}
+                {c.drafted} 张<br />
                 已核验 {c.reviewed} / {c.total} 张 · 待分流或排除 {c.blocked} 张
               </p>
               <small>

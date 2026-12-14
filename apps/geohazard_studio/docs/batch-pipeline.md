@@ -4,7 +4,7 @@
 
 ## 已有工作集批量研判
 
-在“批量任务”选“指定工作集”，勾选仅处理文字并选择本地双模型。详见[操作与显存管理](local-models.md)。按需填写[研判配方](../recipes/assessment.yaml)的工作集编号，在本目录执行以下命令。省略 provider 时使用本地事实模板。
+在“批量任务”选“指定工作集”，先[逐张确认掩膜](mask-refinement.md)，再选仅处理文字和本地双模型。详见[操作与显存管理](local-models.md)。按需填写[研判配方](../recipes/assessment.yaml)的工作集编号，在本目录执行以下命令。省略 provider 时使用本地事实模板。
 
 ```bash
 python -m scripts.run_batch_pipeline preview recipes/assessment.yaml
@@ -24,7 +24,7 @@ python -m scripts.run_batch_pipeline start recipes/acceptance_offline.yaml
 STUDIO_PORT=8766 bash scripts/start_studio.sh
 ```
 
-打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
+若批次在起草前暂停，在样本库按任务编号核对掩膜，再从批量任务继续。打开 [测试工作台](http://127.0.0.1:8766)。测试区的文件位于 workspace/checks/demo24，所有审批均标记为软件测试。返回正式工作区前在终端执行 unset STUDIO_TEST_PROFILE。主库拒绝模拟请求。
 
 首轮 12 张示例只在独立测试区的导入向导中提供。配置好三个原始目录后也可以单独运行下方命令。程序只处理清单中的原图，跳过待分流和排除项。
 
@@ -61,7 +61,7 @@ STUDIO_TEST_PROFILE=demo12 STUDIO_OFFLINE=1 python -m scripts.check_demo
 |B 候选|mask_policy 可取 keep、required 或 candidate。candidate 在缺掩码或得分低于 threshold（默认 0.6）时调用分割服务。refine_sam2 可追加框选精修。|
 |B 替换|默认只存候选。auto_replace_low_quality 需主动开启，候选占比在 0.05%～85% 且置信度不低于 0.7 才可替换。已编辑或已核验的工作层跳过自动替换。|
 |C 统计|浮点高程、形变按各自有效区处理。无坐标记录 skipped_no_crs，有坐标且 enable_osm 关闭记录 disabled_by_config。默认不开启 OSM。|
-|D 文字|目录可选 local、qwen 或 xiaomi。双模型和 DeepSeek 读图需先入库，再按工作集或全量做文字研判。只使用已复核且适用的规则，用 rule_ids 指定时最多 12 条。自动起草不替代人工审核。|
+|D 文字|进入文字阶段前，仍需核对的掩膜会令批次暂停。目录可选 local、qwen 或 xiaomi。双模型和 DeepSeek 读图需先入库，再按工作集或全量做文字研判。只使用已复核且适用的规则，用 rule_ids 指定时最多 12 条。自动起草不替代人工审核。|
 
 所有来源先完成同一阶段，再进入下一阶段。每个工作区一次只运行一个批次，单项串行。使用不同模型时选“文字生成前自动暂停”或设 pause_before_text 为 true，停止分割服务、启动视觉服务后继续。独立进程和多个测试区不共享显存调度器。
 

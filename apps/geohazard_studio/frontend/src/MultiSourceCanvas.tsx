@@ -50,6 +50,7 @@ type Props = {
   pick: (v?: number) => void;
   hidden: number[];
   original: boolean;
+  differences: import("./RefinementPanel").Suggestion[];
   candidate?: Candidate;
   preview: (v?: Candidate) => void;
   edit: (a: EditAction) => void;
@@ -149,6 +150,7 @@ export function MultiSourceCanvas({
   pick,
   hidden,
   original,
+  differences,
   candidate,
   preview,
   edit,
@@ -258,6 +260,22 @@ export function MultiSourceCanvas({
               for (const [x, y] of ring)
                 c.fillRect(x - 2 / ratio, y - 2 / ratio, 4 / ratio, 4 / ratio);
         }
+        const proposal = differences.find(
+          (row) => row.instance_id === obj.instance_id,
+        )?.proposal;
+        if (proposal && !vertex) {
+          const proposed = polygon(proposal.polygon);
+          c.save();
+          const changes = new Path2D(path);
+          changes.addPath(proposed);
+          c.clip(changes, "evenodd");
+          c.globalAlpha = 0.87;
+          c.fillStyle = color("selected");
+          c.fill(proposed, "evenodd");
+          c.fillStyle = color("debris_flow");
+          c.fill(path, "evenodd");
+          c.restore();
+        }
         const [x, y] = obj.bbox;
         c.font = "bold " + 13 / ratio + "px sans-serif";
         c.lineWidth = 3 / ratio;
@@ -322,6 +340,7 @@ export function MultiSourceCanvas({
     vertex,
     tool,
     s,
+    differences,
     candidate,
   ]);
   function reset() {

@@ -1,0 +1,77 @@
+.maskPanel {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.maskPanel h3 {
+  margin: 0;
+}
+.maskPanel .actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.maskPanel button {
+  font-size: 13px;
+  padding: 8px;
+}
+.maskRows {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  max-height: 168px;
+  overflow: auto;
+}
+.maskRows > div {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+}
+.maskRows > div + div {
+  border-top: 1px solid var(--line);
+}
+.maskRows .picked {
+  background: var(--faint);
+}
+.maskRows button {
+  flex: 1;
+  display: block;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 400;
+}
+.maskRows button:hover {
+  color: var(--primary);
+}
+.maskRows small {
+  display: block;
+}
+.diffKey {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.diffKey i {
+  height: 10px;
+  width: 10px;
+  border-radius: 3px;
+  background: var(--landslide);
+}
+.diffKey i:nth-child(2) {
+  background: var(--selected);
+}
+.diffKey i:nth-child(3) {
+  background: var(--debris_flow);
+}
+.maskProgress {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 12px 0;
+  color: var(--sidebar);
+  font-size: 14px;
+}

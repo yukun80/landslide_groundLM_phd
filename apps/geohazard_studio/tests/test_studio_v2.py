@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pytest
+from mask_helpers import confirm_pool
 from PIL import Image
 
 from backend import db
@@ -358,6 +359,7 @@ def test_pause_retry_failed_only(rgb, tmp_path, monkeypatch):
     monkeypatch.setattr(batch, "step", paused)
     batch.run(job)
     assert batch.status(job)["state"] == "paused"
+    confirm_pool()
     batch.run(job)
     state = batch.status(job)
     assert state["state"] == "partial" and state["failed"][0]["seq"] == 1
@@ -372,6 +374,7 @@ def test_pause_retry_failed_only(rgb, tmp_path, monkeypatch):
 
 def test_budget_resume_no_double_charge(rgb, tmp_path, monkeypatch):
     db.save(rgb, "import", {})
+    confirm_pool()
     job = batch.create_job(
         batch.Recipe(
             scope_mode="all_active", provider="deepseek_vision", confirm_upload=True
@@ -444,6 +447,7 @@ def test_pause_for_model_switch_and_offline_guard(rgb, tmp_path, monkeypatch):
     assert batch.status(job)["state"] == "paused" and batch.status(job)["progress"] == {
         3: 1
     }
+    confirm_pool()
     batch.run(job)
     assert batch.status(job)["state"] == "completed"
     assert db.page(1, 40)["counts"]["pending"] == 1

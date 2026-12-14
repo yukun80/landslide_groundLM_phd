@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+from mask_helpers import confirm_browser
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
@@ -141,6 +142,7 @@ def exercise(root, url):
             click("本页全选")
             click("批量转为有效负样本")
             expect(page.locator(".triageGrid section")).to_have_count(0)
+            confirm_browser(client)
             click("批量任务")
             page.get_by_label("适配器").select_option(label="高山调查")
             page.get_by_label("文字生成方式").select_option("qwen")

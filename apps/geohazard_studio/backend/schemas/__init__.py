@@ -138,6 +138,8 @@ class SampleRecord(BaseModel):
     redo: list[int] = []
     derived: dict[str, Derived] = {}
     candidate: str = ""
+    refinement: dict = {}
+    mask_confirmation: dict = {}
     phash: str = ""
     mask_quality_score: float = 1
     quality_flags: list[str] = []

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+from mask_helpers import confirm_browser
 from PIL import Image, ImageDraw
 from playwright.sync_api import expect, sync_playwright
 
@@ -227,6 +228,10 @@ def exercise(root, url):
                 assert preview["total"] == 3 and preview["targets"] == 4
                 expect(page.locator(".readings .preview")).to_be_in_viewport(ratio=0.98)
                 shot("assessment-preview")
+            else:
+                assert (
+                    request("预检研判任务", "/api/jobs/preview")["pending_masks"] == 0
+                )
             job = request("启动批处理", "/api/jobs")["id"]
             for _ in range(200):
                 result = client.get("/api/jobs/" + job).raise_for_status().json()
@@ -334,6 +339,42 @@ def exercise(root, url):
             click("查看成员")
             expect(label("筛选工作集")).to_have_value(cid)
             expect(page.locator(".tile")).to_have_count(3)
+            click("批量任务")
+            label("批处理范围").select_option("cohort")
+            label("批处理工作集").select_option(cid)
+            assert request("预检研判任务", "/api/jobs/preview")["pending_masks"] == 3
+            expect(page.get_by_role("button", name="启动批处理")).to_be_disabled()
+            click("查看待确认掩膜")
+            expect(label("掩膜进度")).to_have_value("pending")
+            expect(label("筛选工作集")).to_have_value(cid)
+            click("批量任务")
+            label("批处理范围").select_option("cohort")
+            label("批处理工作集").select_option(cid)
+            label("任务类型").select_option("mask")
+            assert request("预检精修任务", "/api/jobs/preview")["targets"] == 4
+            shot("refine-preview")
+            request("启动批处理", "/api/jobs")
+            expect(
+                page.locator(".drawerBody").get_by_text("已完成", exact=True)
+            ).to_be_visible(timeout=25000)
+            click("关闭批量任务")
+            click("继续核对掩膜")
+            expect(label("掩膜进度")).to_have_value("pending")
+            expect(page.locator(".tile")).to_have_count(3)
+            page.locator(".tile").first.click()
+            expect(label("查看精修差异")).to_be_checked()
+            label("掩膜核对人").fill("自动化测试")
+            label("确认掩膜后进入下一张待核对图").check()
+            click("选择整图建议")
+            shot("refine-review")
+            page.get_by_role("button", name="项并确认整图").click()
+            expect(page.locator(".crumb")).to_contain_text("1 / 2")
+            request("保留当前掩膜并确认", "/confirm-mask")
+            expect(page.locator(".crumb")).to_contain_text("1 / 1")
+            request("保留当前掩膜并确认", "/confirm-mask")
+            expect(page.locator(".maskProgress")).to_contain_text("掩膜确认 3 / 3")
+            label("掩膜进度").select_option("")
+            expect(page.locator(".tile")).to_have_count(3)
             first = launch("cohort", cid)
             assert first["processed"] == 3
             page.locator(".tile").first.click()
@@ -359,6 +400,7 @@ def exercise(root, url):
             small = request("确认导出", "/api/exports")
             assert small["images"] == 3 and small["samples"] == 4
             approve()
+            confirm_browser(client)
             second = launch("all_active")
             assert second["processed"] == 3 and second["skipped_already_completed"] == 3
             label("发布范围").select_option("all_active")
@@ -389,7 +431,7 @@ def exercise(root, url):
             other.get_by_label("批处理范围").select_option("cohort")
             other.get_by_label("批处理工作集").select_option(cid)
             click("删除工作集")
-            expect(page.get_by_role("dialog")).to_contain_text("关联批量任务 1 次")
+            expect(page.get_by_role("dialog")).to_contain_text("关联批量任务 2 次")
             click("取消")
             click("删除工作集")
             shot("delete-mobile")

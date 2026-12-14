@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from mask_helpers import confirm_pool
 from PIL import Image
 
 from backend import db
@@ -125,6 +126,8 @@ def test_1000_images_100_target_and_reuse(tmp_path, monkeypatch):
         db.save(s, "draft", {})
 
     monkeypatch.setattr(batch, "source_signature", mock_source)
+    monkeypatch.setattr("backend.core.mask_refinement.source_signature", mock_source)
+    confirm_pool()
     monkeypatch.setattr(batch, "refresh", simulate)
     monkeypatch.setattr(batch, "observe", observe)
     monkeypatch.setattr(batch, "segment", lambda *a: pytest.fail("触发额外分割"))
@@ -188,6 +191,7 @@ def test_multihazard_and_durable_first_silver(tmp_path, monkeypatch):
         return real(s, *args)
 
     monkeypatch.setattr(batch, "refresh", trace)
+    confirm_pool()
     job = run(scope_mode="all_active")
     assert a.unit_id not in calls and a.id + "--talus_slope" in calls
     assert len(calls) == 3 and db.get(a.id).prompt_hash == first_hash
@@ -264,7 +268,9 @@ def test_multihazard_and_durable_first_silver(tmp_path, monkeypatch):
         scoped(ScopedExport(mode="benchmark_v2"))
 
 
-def test_knowledge_roundtrip(tmp_path):
+def test_knowledge_roundtrip(tmp_path, monkeypatch):
+    # 手工录入降级测试不应尝试启动用户已配置的本地服务。
+    monkeypatch.delenv("QWEN_BASE_URL", raising=False)
     from scripts.verify_knowledge import verify
 
     book = tmp_path / "book"
@@ -345,7 +351,7 @@ def test_knowledge_roundtrip(tmp_path):
             .json()["verified"]
             is False
         )
-        ki.asset(table, "tables").rename(tmp_path / "lost.png")
+        shutil.move(ki.asset(table, "tables"), tmp_path / "lost.png")
         with pytest.raises(ValueError, match="附件"):
             pack.publish("official")
 
@@ -587,7 +593,9 @@ def test_trash_restores_only_list_and_keeps_references():
 def test_trash_rechecks_jobs_and_prevents_mutating_retries():
     populate(12)
     cid = lock_plan("正在执行", 3)
-    recipe = batch.Recipe(scope_mode="cohort", cohort_id=cid, provider="local")
+    recipe = batch.Recipe(
+        scope_mode="cohort", cohort_id=cid, refinement_only=True, simulate=True
+    )
     with db.connect() as con:
         old = cp.deletion_impact(con, cid)
     job = batch.create_job(recipe)
@@ -625,6 +633,7 @@ def test_archived_pilot_keeps_first_silver_and_current_quality(tmp_path):
     main = cp.create(spec, cp.select(spec)[0]["fingerprint"])["cohort_id"]
     sub = spec.model_copy(update={"name": "试做", "within_cohort": main})
     pilot = cp.create(sub, cp.select(sub)[0]["fingerprint"])["cohort_id"]
+    confirm_pool()
     run(scope_mode="cohort", cohort_id=pilot)
     out = scoped(ScopedExport(export_scope="cohort", cohort_id=pilot))
     archive = WORK / "exports" / (out["id"] + ".zip")

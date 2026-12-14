@@ -141,6 +141,8 @@ def decide(s: SampleRecord, decision: Decision) -> None:
     if status == s.triage_status:
         s.quality_reason = decision.reason
         return
+    s.refinement = {}
+    s.mask_confirmation = {}
     invalidate_all(s)
     if status == "excluded_invalid":
         s.derived.pop("rag_case_sync", None)

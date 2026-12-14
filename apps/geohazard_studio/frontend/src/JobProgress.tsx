@@ -14,6 +14,7 @@ export type Job = {
     max_paid_calls: number;
     catalog_only: boolean;
     assessment_only?: boolean;
+    refinement_only?: boolean;
     provider?: string;
     datasets: { directory?: { name: string }; source: string }[];
   };
@@ -48,7 +49,7 @@ export function JobProgress({
   busy: boolean;
   offline: boolean;
   send: (action: string) => void;
-  viewJob: (id: string) => void;
+  viewJob: (id: string, masks?: boolean) => void;
 }) {
   const outdated = !!job.recipe.cohort_id && !compatible;
   const blocked = outdated || !!job.retired_provider;
@@ -64,7 +65,27 @@ export function JobProgress({
       <div className="track">
         <div style={{ width: (job.done * 100) / job.total + "%" }} />
       </div>
-      {job.recipe.catalog_only ? (
+      {job.recipe.refinement_only ? (
+        <div className="readings">
+          <b>SAM-2 精修 · 仅生成建议</b>
+          <span>
+            高风险 {job.outcomes.high || 0} · 中风险 {job.outcomes.medium || 0}{" "}
+            · 低风险 {job.outcomes.low || 0}
+          </span>
+          <span>
+            复用 {job.outcomes.reused || 0} · 已确认{" "}
+            {job.outcomes.confirmed || 0} · 人工处理 {job.outcomes.manual || 0}{" "}
+            · 拦截 {(job.outcomes.blocked || 0) + (job.outcomes.conflict || 0)}{" "}
+            · 失败 {job.failure_count}
+          </span>
+          <button
+            disabled={!job.done && !job.failure_count}
+            onClick={() => viewJob(job.id, true)}
+          >
+            查看精修结果
+          </button>
+        </div>
+      ) : job.recipe.catalog_only ? (
         <div className="sourceSummary">
           <b>
             {job.recipe.datasets.length ? "仅入库质检" : "补查旧样本"} ·
@@ -129,6 +150,9 @@ export function JobProgress({
         </>
       )}
       {job.note && <p className="danger">{job.note}</p>}
+      {job.note?.includes("掩膜") && (
+        <button onClick={() => viewJob(job.id, true)}>核对本批掩膜</button>
+      )}
       {job.cohort_unavailable && (
         <p className="note">
           上方任务关联的旧工作集已移除，历史进度已保留。
