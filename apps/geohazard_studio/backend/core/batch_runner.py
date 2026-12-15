@@ -14,8 +14,14 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from backend import db
-from backend.core import assessment, local_runtime, mask_refinement, source_plan
+from backend.core import (
+    assessment,
+    local_runtime,
+    mask_refinement,
+    source_plan,
+)
 from backend.core import cohort_planner as cohorts
+from backend.core import refinement_review as review
 from backend.core.adapters import SCENES, from_line, generic, ingest, scene
 from backend.core.annotations import access, blocked, observe, refresh, set_osm
 from backend.core.hazard_taxonomy import require
@@ -122,6 +128,12 @@ class Recipe(BaseModel):
     catalog_only: bool = False
     assessment_only: bool = False
     refinement_only: bool = False
+    review_scope: review.Scope | None = None
+    preview_key: str = ""
+    page_key: str = ""
+    scope_stamp: str = ""
+    confirmation: bool = False
+    reviewer: str = Field("", max_length=80)
     regenerate: bool = False
     confirm_upload: bool = False
     options: dict = {}
@@ -138,6 +150,12 @@ class Recipe(BaseModel):
 
     @model_validator(mode="after")
     def scope(self, info: ValidationInfo):
+        if self.review_scope and not self.refinement_only:
+            raise ValueError("来源筛选仅限精修，文字任务须核对整组")
+        if not self.review_scope and (
+            self.preview_key or self.page_key or self.scope_stamp or self.confirmation
+        ):
+            raise ValueError("缺少按来源精修的范围")
         if (
             self.scope_mode == "datasets"
             and not self.datasets
@@ -259,6 +277,10 @@ def inputs(d: Dataset, limit: int) -> list[dict]:
 
 
 def existing_ids(recipe: Recipe) -> list[str]:
+    if recipe.review_scope:
+        with db.connect() as con:
+            con.execute("begin")
+            return list(review.resolve(con, recipe)[0])
     if recipe.scope_mode == "cohort":
         ids = cohorts.member_ids(recipe.cohort_id)
     elif recipe.catalog_only:
@@ -279,6 +301,12 @@ def existing_ids(recipe: Recipe) -> list[str]:
 
 def check_masks(recipe, ids):
     audit = audit_scope(set(ids), strict_training=cohorts.guarded(recipe.cohort_id))
+    if recipe.review_scope:
+        for sid in review.membership_conflicts(recipe, ids):
+            audit["leaks"].setdefault(sid, []).append(
+                {"target": sid, "checks": ["source_or_split"]}
+            )
+        audit["leaks_found"] = sum(map(len, audit["leaks"].values()))
     conflicts = set(audit["leaks"])
     with db.connect() as con:
         states = dict(
@@ -291,7 +319,8 @@ def check_masks(recipe, ids):
     missing = [
         i
         for i in ids
-        if i not in conflicts and states.get(i) not in ("confirmed", "blocked")
+        if (recipe.scope_mode != "datasets" or i not in conflicts)
+        and states.get(i) not in ("confirmed", "blocked")
     ]
     return audit, missing
 
@@ -302,6 +331,8 @@ def preview_assessment(recipe: Recipe) -> dict:
     ids = existing_ids(recipe)
     audit, missing = check_masks(recipe, ids)
     conflicts = set(audit["leaks"])
+    if recipe.review_scope:
+        return review.preview(recipe, ids, conflicts)
     usable = [i for i in ids if i not in conflicts]
     if recipe.refinement_only:
         return {
@@ -323,13 +354,15 @@ def preview_assessment(recipe: Recipe) -> dict:
     }
 
 
-def create_job(recipe: Recipe) -> str:
+def create_job(recipe: Recipe, *, ticket: str = "") -> str:
     recipe = Recipe.model_validate(recipe)
-    if recipe.refinement_only:
+    if recipe.confirmation and not ticket:
+        raise ValueError("确认任务只能来自已预览的决定")
+    if recipe.refinement_only and not ticket:
         mask_refinement.identity(recipe.simulate)
     if recipe.simulate and not profile:
         raise ValueError("请使用独立测试工作区运行模拟配方，避免影响正式审核")
-    job = uuid.uuid4().hex[:16]
+    job = ticket or uuid.uuid4().hex[:16]
     items = []
     plans = []
     for i, d in enumerate(recipe.datasets):
@@ -364,7 +397,19 @@ def create_job(recipe: Recipe) -> str:
             selected = inputs(d, remaining)
         for row in selected:
             items.append((job, len(items), json.dumps({"dataset": i, **row})))
-    if recipe.scope_mode != "datasets" or not recipe.datasets:
+    if recipe.review_scope:
+        if ticket:
+            choice = review.choice(ticket)
+            if choice.recipe != recipe:
+                raise ValueError("确认范围与预览不一致")
+            recipe = recipe.model_copy(update={"confirmation": True})
+            items = [
+                (job, i, json.dumps(r, ensure_ascii=False))
+                for i, r in enumerate(choice.rows.values())
+            ]
+        elif not recipe.preview_key:
+            raise ValueError("请先预检按来源精修的范围")
+    elif recipe.scope_mode != "datasets" or not recipe.datasets:
         ids = existing_ids(recipe)
         if not recipe.refinement_only and not recipe.catalog_only:
             _, missing = check_masks(recipe, ids)
@@ -373,12 +418,21 @@ def create_job(recipe: Recipe) -> str:
                     f"还有 {len(missing)} 张掩膜未确认，请先在样本库核对整组掩膜"
                 )
         items = [(job, i, json.dumps({"sid": sid})) for i, sid in enumerate(ids)]
-    if not items:
+    if not items and not recipe.review_scope:
         raise ValueError("没有可用样本")
     with db.connect() as con:
         con.execute("begin immediate")
         if recipe.cohort_id:
             db.active_cohort(con, recipe.cohort_id)
+        if recipe.review_scope:
+            if ticket:
+                if review.guard(con, recipe) != recipe.scope_stamp or not items:
+                    raise ValueError("工作集或来源已变化，请重新预检")
+            else:
+                items = [
+                    (job, i, json.dumps(r))
+                    for i, r in enumerate(review.generation(con, recipe))
+                ]
         for d, rows in plans:
             if d.source_id:
                 record = con.execute(
@@ -646,6 +700,39 @@ def step(job: str, recipe: Recipe, item: sqlite3.Row) -> str:
     return s.id
 
 
+def items_page(job, state, page, size):
+    condition = {
+        "all": "1",
+        "accepted": "outcome='accepted'",
+        "failed": "error!=''",
+        "skipped": "stage=4 and outcome!='accepted' and error=''",
+        "pending": "stage<4 and error=''",
+    }[state]
+    with db.connect() as con:
+        con.execute("begin")
+        if not con.execute("select 1 from batch_jobs where id=?", (job,)).fetchone():
+            raise ValueError("批次不存在")
+        source = " from batch_job_items where job=? and " + condition
+        total = con.execute("select count(*)" + source, (job,)).fetchone()[0]
+        rows = con.execute(
+            """select seq,sid,stage,error,outcome,json_extract(input,'$.name') name,
+            json_extract(input,'$.risk') risk,json_extract(input,'$.after_version') after_version,
+            json_extract(input,'$.after_revision') after_revision,
+            json_extract(input,'$.decision') decision,json_extract(input,'$.accept') selected_instances,
+            json_extract(input,'$.selected_labels') selected_labels,
+            json_extract(input,'$.total') instance_count"""
+            + source
+            + " order by seq limit ? offset ?",
+            (job, size, (page - 1) * size),
+        )
+        return {
+            "items": [dict(r) for r in rows],
+            "total": total,
+            "page": page,
+            "page_size": size,
+        }
+
+
 def failures(job: str) -> list[int]:
     with db.connect() as con:
         return [
@@ -657,7 +744,7 @@ def failures(job: str) -> list[int]:
         ]
 
 
-def status(job: str) -> dict:
+def status(job: str, *, compact=False) -> dict:
     with db.connect() as con:
         row = con.execute("select * from batch_jobs where id=?", (job,)).fetchone()
         if not row:
@@ -689,6 +776,11 @@ def status(job: str) -> dict:
                 (job,),
             )
         )
+        if info["recipe"].get("confirmation"):
+            info["retained"] = con.execute(
+                "select count(*) from batch_job_items where job=? and outcome='accepted' and json_extract(input,'$.decision')='keep'",
+                (job,),
+            ).fetchone()[0]
         info["skipped_already_completed"] = info["outcomes"].get(
             "skipped_already_completed", 0
         )
@@ -714,10 +806,14 @@ def status(job: str) -> dict:
             info["catalog"]["duplicates"] = (
                 info["catalog"]["total"] - info["catalog"]["added"]
             )
+        if compact:
+            if info["recipe"].get("review_scope"):
+                info["recipe"]["review_scope"].pop("selected_ids", None)
+            return info
         info["failed"] = [
             dict(r)
             for r in con.execute(
-                "select seq,sid,stage,error from batch_job_items where job=? and error!='' limit 100",
+                "select seq,sid,stage,error from batch_job_items where job=? and error!='' order by seq limit 100",
                 (job,),
             )
         ]
@@ -742,8 +838,22 @@ def change_state(job: str, state: str, note: str = "") -> None:
             raise ValueError("批次不存在")
 
 
-def process(job: str, recipe: Recipe) -> None:
+def process(job: str, recipe: Recipe, retry=None) -> None:
     last_stage = -1
+    if recipe.review_scope:
+        with db.connect() as con:
+            current, _ = review.resolve(con, recipe, allow_empty=True)
+            con.executemany(
+                """update batch_job_items set stage=4,outcome='changed'
+              where job=? and seq=? and stage<4 and error=''""",
+                [
+                    (job, seq)
+                    for seq, sid in con.execute(
+                        "select seq,sid from batch_job_items where job=?", (job,)
+                    )
+                    if sid not in current and (retry is None or seq in retry)
+                ],
+            )
     while True:
         with db.connect() as con:
             if (
@@ -754,11 +864,25 @@ def process(job: str, recipe: Recipe) -> None:
             ):
                 return
             item = con.execute(
-                "select * from batch_job_items where job=? and stage<4 and error='' order by stage,seq limit 1",
-                (job,),
+                "select * from batch_job_items where job=? and stage<4 and error=''"
+                + (
+                    " and seq in (select value from json_each(?))"
+                    if retry is not None
+                    else ""
+                )
+                + " order by stage,seq limit 1",
+                (job, json.dumps(retry)) if retry is not None else (job,),
             ).fetchone()
         if not item:
-            change_state(job, "partial" if status(job)["failed"] else "completed")
+            info = status(job, compact=True)
+            change_state(
+                job,
+                "partial"
+                if info["failure_count"]
+                else "paused"
+                if info["done"] < info["total"]
+                else "completed",
+            )
             return
         stage = item["stage"]
         if stage != last_stage and (
@@ -795,8 +919,15 @@ def process(job: str, recipe: Recipe) -> None:
                 if recipe.scope_mode != "datasets":
                     with db.connect() as con:
                         con.execute(
-                            "update batch_job_items set outcome='conflict',stage=4 where job=? and sid=? and stage<4",
-                            (job, sid),
+                            "update batch_job_items set outcome='conflict',stage=4 where job=? and sid=? and stage<4 and error=''"
+                            + (
+                                " and seq in (select value from json_each(?))"
+                                if retry is not None
+                                else ""
+                            ),
+                            (job, sid, json.dumps(retry))
+                            if retry is not None
+                            else (job, sid),
                         )
                     continue
                 s = db.get(sid)
@@ -824,7 +955,26 @@ def process(job: str, recipe: Recipe) -> None:
         try:
             if recipe.refinement_only:
                 sid = item["sid"]
-                outcome = mask_refinement.step(db.get(sid), job, recipe.simulate)
+                if recipe.confirmation:
+                    outcome = review.apply_decision(job, recipe, item)
+                elif recipe.review_scope:
+                    s = db.get(sid)
+                    live = review.inspect_sample(s)
+                    plan = json.loads(item["input"])
+                    if live["state"] not in review.GENERATE:
+                        outcome = (
+                            "reused"
+                            if live["state"] in ("ready", "unchanged")
+                            else live["state"]
+                        )
+                    elif plan["state"] not in review.GENERATE or (
+                        s.version != plan["version"] and live["state"] != "failed"
+                    ):
+                        outcome = "changed"
+                    else:
+                        outcome = mask_refinement.step(s, job, recipe.simulate)
+                else:
+                    outcome = mask_refinement.step(db.get(sid), job, recipe.simulate)
             elif recipe.assessment_only:
                 sid = item["sid"]
                 outcome = assessment.step(job, recipe, item)
@@ -910,6 +1060,8 @@ def run(
     retry: list[int] | None = None,
     background: bool = False,
     max_paid_calls: int | None = None,
+    *,
+    ticket: str = "",
 ) -> str:
     lock = (WORK / "jobs" / "worker.lock").open("a")
     try:
@@ -920,10 +1072,14 @@ def run(
     try:
         new = isinstance(job, Recipe)
         if new:
-            job = create_job(job)
+            job = create_job(job, ticket=ticket)
         info = status(job)
         # 在修改失败记录、预算或运行状态之前验证旧任务。
         recipe = Recipe.model_validate(info["recipe"])
+        if recipe.review_scope:
+            with db.connect() as con:
+                if review.guard(con, recipe) != recipe.scope_stamp:
+                    raise ValueError("原工作集或来源变化，请重新预检")
         if info["cohort_unavailable"]:
             raise ValueError("工作集已移入回收站，请先恢复")
         if (
@@ -960,6 +1116,15 @@ def run(
                     (json.dumps(info["recipe"]), job),
                 )
             if retry is not None:
+                failed = {
+                    r[0]
+                    for r in con.execute(
+                        "select seq from batch_job_items where job=? and error!=''",
+                        (job,),
+                    )
+                }
+                if not retry or not set(retry) <= failed:
+                    raise ValueError("失败项已变化，请刷新")
                 con.executemany(
                     "update batch_job_items set error='' where job=? and seq=?",
                     [(job, i) for i in retry],
@@ -977,7 +1142,7 @@ def run(
             # 保持一个空闲连接，避免每次提交后关闭 WAL 并重复写回整个文件。
             with db.connect() as anchor, local_runtime.session():
                 anchor.execute("select 1 from batch_jobs limit 1").fetchall()
-                process(job, recipe)
+                process(job, recipe, retry)
         except Exception as exc:
             change_state(job, "interrupted", str(exc)[:400])
             raise

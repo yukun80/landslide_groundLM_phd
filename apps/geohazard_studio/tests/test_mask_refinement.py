@@ -243,3 +243,154 @@ def test_refinement_pause_resume_and_no_paid_options(tmp_path, monkeypatch):
     assert batch.status(batch.run(job))["state"] == "completed"
     assert len(set(seen)) == len(seen) == 3
     assert not batch.status(job)["spent"]
+
+
+def observe_fields(s):
+    return s.model_dump(
+        include={"version", "revision", "mask_revision_hash", "hazard_type"}
+    )
+
+
+def test_two_observations_reopen_preserve_text_and_confirmation(tmp_path, monkeypatch):
+    from backend.settings import digest
+
+    s = sample_pool(tmp_path, 2)[1]
+    file_digests = {name: file_hash(Path(name)) for name in s.paths.values()}
+    with TestClient(app) as client:
+        url = f"/api/samples/{s.id}"
+
+        def post(s):
+            res = client.post(url + "/observations", json=observe_fields(s))
+            assert res.status_code == 200, res.text
+            saved = db.get(s.id)
+            report = res.json()
+            assert report["facts"]["mask_pixels"] == sum(
+                o.area_px for o in saved.working_instances
+            )
+            assert (
+                digest(client.get(url + "/som").content)
+                == saved.derived["som_preview"].key
+            )
+            assert client.get(url).json()["derived"] == report["sample"]["derived"]
+            return saved
+
+        assert not s.derived
+        s = post(s)
+        assert (
+            set(s.derived) == {"atomic_facts", "som_preview"} and not s.review.answers
+        )
+        ann.refresh(s)
+        s.derived["rag_case_sync"] = ann.ref(s, "test")
+        s.derived["rag_case_sync"].stale = True
+        db.save(s, "fixture", {})
+        refine.confirm(s, choose(s))
+        previous = s.model_copy(deep=True)
+
+        def never(*args, **kwargs):
+            pytest.fail("观测更新不得调用分割、起草或外部地图")
+
+        monkeypatch.setattr(ann, "draft", never)
+        monkeypatch.setattr(ann.gis, "fetch", never)
+        monkeypatch.setattr(refine, "suggest", never)
+        monkeypatch.setattr(ann, "refresh", never)
+        assert post(s) == previous
+        assert ann.current(s, "annotations") and not ann.current(s, "rag_case_sync")
+        s.derived.pop("som_preview")
+        db.save(s, "missing", {})
+        s = post(s)
+        assert (
+            s.review == previous.review
+            and s.mask_confirmation == previous.mask_confirmation
+        )
+        assert not ann.current(s, "annotations") and ann.current(s, "som_preview")
+        assert post(s) == s
+        for action in ("clear", "undo", "redo"):
+            db.edit(s, Edit(revision=s.revision, action=action))
+            assert (
+                client.post(
+                    url + "/observations", json=observe_fields(previous)
+                ).status_code
+                == 422
+            )
+            assert not ann.current(db.get(s.id), "atomic_facts")
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    ann,
+                    "panel",
+                    lambda *a, **kw: (_ for _ in ()).throw(OSError("编号图生成失败")),
+                )
+                assert (
+                    client.post(
+                        url + "/observations", json=observe_fields(s)
+                    ).status_code
+                    == 422
+                )
+                assert db.get(s.id) == s
+            saved = post(s)
+            assert (
+                saved.revision == s.revision
+                and not ann.current(saved, "annotations")
+                and not ann.current(saved, "rag_case_sync")
+            )
+            assert (
+                saved.review.answers == previous.review.answers and post(saved) == saved
+            )
+            s = saved
+    assert file_digests == {name: file_hash(Path(name)) for name in s.paths.values()}
+
+
+def test_refresh_changed_hazard_only_and_race(tmp_path, monkeypatch):
+    from backend.core.instance_engine import activate
+
+    s = sample_pool(tmp_path, 1)[0]
+    ann.refresh(s)
+    first = s.model_copy(deep=True)
+    activate(s, "talus_slope")
+    ann.refresh(s)
+    db.edit(
+        s,
+        Edit(
+            revision=0,
+            action="update",
+            instance_id=2,
+            polygon=[[[(32, 22), (40, 23), (38, 28), (32, 22)]]],
+        ),
+    )
+    assert not ann.current(s, "annotations")
+    old = observe_fields(s)
+    with pytest.raises(ValueError):
+        ann.update_observations(s, **{**old, "hazard_type": "landslide"})
+    actual = ann.panel
+
+    def concurrent(*args, **kwargs):
+        fresh = db.get(s.id)
+        db.edit(fresh, Edit(revision=fresh.revision, action="undo"))
+        return actual(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ann, "panel", concurrent)
+        with pytest.raises(ValueError, match="更新"):
+            ann.update_observations(s, **old)
+    saved = db.get(s.id)
+    assert not ann.current(saved, "som_preview")
+    ann.update_observations(saved, **observe_fields(saved))
+    activate(saved, first.hazard_type)
+    assert saved.derived == first.derived and saved.review == first.review
+
+
+def test_withdraw_keep_does_not_rewind_prior_hand_edit(tmp_path):
+    s = sample_pool(tmp_path, 1)[0]
+    s = db.edit(s, Edit(revision=s.revision, action="delete", instance_id=2))
+    ann.refresh(s)
+    original = s.model_copy(deep=True)
+    refine.confirm(s, choose(s))
+    with pytest.raises(ValueError):
+        refine.withdraw_keep(db.get(s.id), original.version)
+    withdrawn = refine.withdraw_keep(db.get(s.id), s.version)
+    assert withdrawn.revision == original.revision
+    assert withdrawn.working_instances == original.working_instances
+    assert withdrawn.review == original.review and withdrawn.derived == original.derived
+    assert not withdrawn.mask_confirmation
+    assert db.mask_state(withdrawn) == "manual"
+    with pytest.raises(ValueError):
+        refine.withdraw_keep(db.get(s.id), withdrawn.version)

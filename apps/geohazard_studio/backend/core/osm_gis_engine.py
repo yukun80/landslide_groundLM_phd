@@ -15,6 +15,7 @@ from pyproj import CRS, Transformer
 from shapely.geometry import LineString, Polygon, mapping, shape
 from shapely.ops import transform
 
+from backend.core import numbering
 from backend.core.instance_engine import extract
 from backend.core.raster_engine import (
     instance_pixels,
@@ -273,7 +274,9 @@ def facts(sample: SampleRecord) -> AtomicFacts:
     binary = mask(sample) & observed(sample)
     rows = []
     instances = (
-        sample.target_instances if sample.mask_revision_hash else extract(binary, "raw")
+        numbering.targets(sample)
+        if sample.mask_revision_hash
+        else extract(binary, "raw")
     )
     for obj in instances:
         left, top, right, bottom = obj.bbox

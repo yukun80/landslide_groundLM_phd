@@ -241,3 +241,84 @@ def test_demo_requires_separate_matching_server(tmp_path, monkeypatch):
     monkeypatch.delenv("GDCLD_ROOT", raising=False)
     with pytest.raises(ValueError, match="GDCLD_ROOT"):
         adapters.ingest(ImportRequest(source="demo"))
+
+
+def test_operator_for_writes_only_and_preserve_declaration(tmp_path):
+    from backend.core import leakage_audit
+    from backend.core.adapters import generic
+    from backend.core.quality_triage import Decision
+    from backend.schemas import SourceDeclaration
+
+    s = manual_sample(tmp_path, "Approved")
+    s.derived["rag_case_sync"] = ann.ref(s, "case")
+    db.save(s, "test_rag", {})
+    old = s.declaration
+    assert old and old.reviewer == "离线验收"
+    before = db.audit(s.id)
+    for name in ("", "   ", "新署名"):
+        leakage_audit.declare(old.model_copy(update={"reviewer": name}))
+        assert db.get(s.id) == s and db.audit(s.id) == before
+    record = generic.register(
+        generic.Source(
+            name=s.source,
+            root=str(tmp_path),
+            mask_pattern="mask/{name}",
+            declaration=old,
+        )
+    )
+    edited = generic.lookup(record["id"])
+    edited.declaration.reviewer = ""
+    edited.thresholds.min_blur = 9
+    generic.register(edited, record["id"])
+    assert generic.lookup(record["id"]).declaration == old and db.get(s.id) == s
+    with pytest.raises(ValueError):
+        SourceDeclaration.model_validate({**old.model_dump(), "confirmed": False})
+    with pytest.raises(ValueError):
+        SourceDeclaration.model_validate({**old.model_dump(), "evidence": "  "})
+    leakage_audit.declare(
+        old.model_copy(update={"reviewer": "   ", "evidence": "复核新的隔离依据"})
+    )
+    changed = db.get(s.id)
+    assert changed.review.status == "Edit" and not changed.reviewed_hash
+    assert changed.declaration.reviewer == "本机用户" and not ann.current(
+        changed, "rag_case_sync"
+    )
+    with pytest.raises(ValueError):
+        Decision(ids=[s.id], status="excluded_invalid", reason=" ")
+    with pytest.raises(ValueError, match="灾害实例"):
+        db.decide_many(Decision(ids=[s.id], status="valid_negative", reason="保留"))
+    for status in ("excluded_invalid", "active"):
+        db.decide_many(Decision(ids=[s.id], status=status, reason="排查", reviewer=" "))
+        assert db.audit(s.id)[-1]["detail"]["reviewer"] == "本机用户"
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        (None, "本机用户"),
+        ("", "本机用户"),
+        ("  ", "本机用户"),
+        ("旧调用者", "旧调用者"),
+    ],
+)
+def test_manual_identity_and_keep(tmp_path, name, expected):
+    from backend.core import mask_refinement as mr
+
+    s = sample_pool(tmp_path, 2)[1]
+    assert not db.get(s.id).review.reviewer
+    ann.refresh(s)
+    assert not db.get(s.id).review.reviewer
+    who = {"reviewer": name} if name is not None else {}
+    with pytest.raises(ValueError):
+        Review(status="Abstain", **who)
+    ann.review(s, Review(status="Edit", answers=s.review.answers, **who))
+    assert db.get(s.id).review.reviewer == expected
+    mr.confirm(s, mr.Decision(version=s.version, revision=0, **who))
+    assert s.revision == 0 and db.get(s.id).mask_confirmation["reviewer"] == expected
+    db.edit(
+        s,
+        Edit(
+            action="clear", revision=0, **({"editor": name} if name is not None else {})
+        ),
+    )
+    assert db.audit(s.id)[-1]["detail"]["editor"] == expected

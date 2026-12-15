@@ -14,7 +14,7 @@ from backend import db
 from backend.core import annotations as ann
 from backend.core import batch_runner as batch
 from backend.core import leakage_audit as leakage
-from backend.core import lineage
+from backend.core import lineage, numbering
 from backend.core import llm_providers as llm
 from backend.core import model_requests as model
 from backend.core import rag_workshop as rag
@@ -156,6 +156,7 @@ def test_readonly_crud_cascade_and_reopen(rgb):
 
 def test_vertex_triangle_fusion_labels_and_empty(rgb):
     db.save(rgb, "import", {})
+    old_ids = {o.instance_id for o in rgb.working_instances}
     change(rgb, "clear")
     assert {k for k, d in rgb.derived.items() if d.stale} == {
         "atomic_facts",
@@ -164,7 +165,13 @@ def test_vertex_triangle_fusion_labels_and_empty(rgb):
     }
     change(rgb, "append", polygon=[[[(0, 0), (6, 0), (0, 6)]]])
     assert mask(rgb).any()
-    change(rgb, "update", instance_id=1, polygon=[[[(0, 0), (5, 0), (5, 5), (0, 5)]]])
+    new_id = rgb.working_instances[0].instance_id
+    assert new_id not in old_ids and numbering.mapping(rgb) == {1: new_id}
+    with pytest.raises(ValueError, match="请先选择实例"):
+        change(rgb, "delete", instance_id=min(old_ids))
+    change(
+        rgb, "update", instance_id=new_id, polygon=[[[(0, 0), (5, 0), (5, 5), (0, 5)]]]
+    )
     assert mask(rgb).sum() == 25
 
     def key(n):
@@ -172,10 +179,10 @@ def test_vertex_triangle_fusion_labels_and_empty(rgb):
         b[:n, :n] = 255
         return store_candidate(rgb, base64.b64encode(png(b)).decode(), "sam2", 0.86)
 
-    change(rgb, "union", instance_id=1, candidate=key(7))
-    change(rgb, "subtract", instance_id=1, candidate=key(2))
+    change(rgb, "union", instance_id=new_id, candidate=key(7))
+    change(rgb, "subtract", instance_id=new_id, candidate=key(2))
     assert mask(rgb).sum() == 45
-    change(rgb, "update", instance_id=1, label="hard_negative")
+    change(rgb, "update", instance_id=new_id, label="hard_negative")
     assert not mask(rgb).any() and rgb.working_instances[0].area_px == 45
     with pytest.raises(ValueError, match="候选为空"):
         change(rgb, "replace", candidate=key(0))

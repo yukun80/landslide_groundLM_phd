@@ -1,6 +1,7 @@
 import json
 
 from backend import db
+from backend.core import numbering
 from backend.core.annotations import current
 from backend.core.instance_engine import source_signature
 from backend.core.leakage_audit import audit_scope
@@ -94,6 +95,7 @@ def selection(
                 not card
                 or not card.get("route_reviewed")
                 or card.get("based_on_mask_hash") != s.mask_revision_hash
+                or not numbering.case_matches(s, card)
                 or card.get("revision") != s.basis_revision
             ):
                 raise ValueError("案例同步已过期")
@@ -111,6 +113,9 @@ def verify_derived(s: SampleRecord, f: AtomicFacts) -> None:
         "som_preview"
     ].key != digest(panel(s)):
         raise ValueError(f"{s.key} 统计或编号图与审核时不符")
+    numbering.verify_answers(s)
+    if [obj["id"] for obj in f.instances] != list(numbering.mapping(s)):
+        raise ValueError("导出实例与图上编号不一致")
     check_grounding(s.review.answers, f)
 
 
@@ -143,7 +148,16 @@ def metadata(s: SampleRecord, gold: bool) -> dict:
         "annotation_tier": tier,
         "mask_source": sorted({o.source for o in s.target_instances}) or ["empty"],
         "replaced_from_raw": s.replaced_from_raw,
-        "mask_confirmation": s.mask_confirmation,
+        "mask_confirmation": {
+            **s.mask_confirmation,
+            "instances": [
+                n
+                for n, internal in numbering.mapping(s).items()
+                if internal in s.mask_confirmation.get("instances", [])
+            ],
+        }
+        if s.mask_confirmation
+        else {},
         "mask_quality_score": s.mask_quality_score,
         "quality_flags": s.quality_flags,
         "osm_status": s.osm_status,
@@ -168,6 +182,7 @@ def metadata(s: SampleRecord, gold: bool) -> dict:
 def capture(s: SampleRecord, history: list[dict]) -> dict:
     return {
         "hash": s.mask_revision_hash,
+        "instance_numbering": numbering.mapping(s),
         "image_id": s.id,
         "optical_sha256": s.optical_sha256,
         "hazard_type": s.hazard_type,

@@ -17,7 +17,7 @@ from backend.core import source_plan
 from backend.core.adapters import create
 from backend.core.hazard_taxonomy import require
 from backend.core.quality_triage import Thresholds
-from backend.schemas import SampleRecord, SourceDeclaration
+from backend.schemas import SampleRecord, SourceDeclaration, operator_name
 from backend.settings import within
 
 SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".jp2"}
@@ -79,6 +79,20 @@ class Source(BaseModel):
             raise ValueError("面积阈值顺序错误")
         return self
 
+    def declaration_scope(self):
+        return (
+            self.name,
+            self.root,
+            self.rgb_glob,
+            self.split,
+            self.split_mode,
+            self.split_manifest,
+            self.preserve_train,
+            self.ratios,
+            self.seed,
+            self.review_manifest,
+        )
+
     def base(self) -> Path:
         p = Path(self.root).expanduser().resolve()
         if not p.is_dir():
@@ -112,6 +126,16 @@ def register(source: Source, identifier: str = "") -> dict:
             "select 1 from sources where name=? and id!=?", (source.name, identifier)
         ).fetchone():
             raise ValueError("数据源名称重复")
+        if source.declaration:
+            previous = lookup(identifier) if identifier else None
+            if (
+                previous
+                and source.declaration.same_basis(previous.declaration)
+                and source.declaration_scope() == previous.declaration_scope()
+            ):
+                source.declaration = previous.declaration
+            else:
+                source.declaration.reviewer = operator_name(source.declaration.reviewer)
         if identifier:
             if not con.execute(
                 "update sources set name=?,record=? where id=?",

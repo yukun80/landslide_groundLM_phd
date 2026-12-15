@@ -9,7 +9,16 @@ import {
   BookPlus,
   History,
 } from "lucide-react";
-import { Review, api, pathOf, labels, stale, statuses, providers } from "./api";
+import {
+  Review,
+  api,
+  observationPath,
+  pathOf,
+  labels,
+  stale,
+  statuses,
+  providers,
+} from "./api";
 import type { DeskProps, Runner } from "./Desk";
 type Props = DeskProps & {
   run: Runner;
@@ -21,6 +30,7 @@ type Props = DeskProps & {
   simulate: boolean;
   mock: (v: boolean) => void;
   refresh: () => void;
+  drawing: boolean;
   edited: boolean;
   mark: (v: boolean) => void;
 };
@@ -40,6 +50,7 @@ export function AnnotationAuditPane({
   simulate,
   mock,
   refresh,
+  drawing,
   edited,
   mark,
 }: Props) {
@@ -56,17 +67,31 @@ export function AnnotationAuditPane({
   }
   useEffect(() => {
     if (!edited) write(s.review);
+    let live = true;
     api(p + "/audit")
-      .then(history)
+      .then((events) => {
+        if (live) history(events);
+      })
       .catch((e) => notify(String(e), true));
+    return () => {
+      live = false;
+    };
   }, [s.version, edited]);
   function saveReview() {
+    if (drawing) {
+      notify("请先保存或取消绘制和候选", true);
+      return;
+    }
+    if (review.status === "Abstain" && !review.abstention_type) {
+      notify("请选择拒答分类", true);
+      return;
+    }
     run("保存审核", async () => {
       update(
         await api(p + "/review", "PUT", {
           revision: s.revision,
           version: s.version,
-          review,
+          review: { ...review, reviewer: undefined },
         }),
       );
       mark(false);
@@ -74,13 +99,15 @@ export function AnnotationAuditPane({
     });
   }
   useEffect(() => {
+    if (page !== 2) return;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") popup(false);
-      if (busy) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
-        saveReview();
+        if (!busy) saveReview();
+        return;
       }
+      if (busy || drawing) return;
       if (
         !["INPUT", "TEXTAREA", "SELECT"].includes(
           (e.target as HTMLElement).tagName,
@@ -94,7 +121,7 @@ export function AnnotationAuditPane({
   });
   return (
     <>
-      {s.prompt_hash && (
+      {page === 2 && s.prompt_hash && (
         <small
           className="draftSource"
           title={s.prompt_template_id + " · " + s.prompt_hash}
@@ -179,20 +206,42 @@ export function AnnotationAuditPane({
                 <summary>来源级区域声明</summary>
                 <form
                   className="declaration"
+                  onChange={(event) => {
+                    const box =
+                      event.currentTarget.querySelector<HTMLInputElement>(
+                        'input[type="checkbox"]',
+                      );
+                    if (box && event.nativeEvent.target !== box)
+                      box.checked = false;
+                  }}
                   onSubmit={(e) => {
                     e.preventDefault();
+                    const form = e.currentTarget;
                     const data = Object.fromEntries(
                       new FormData(e.currentTarget),
                     );
                     run("保存来源声明", async () => {
-                      const result = await api("/declarations", "POST", {
-                        ...data,
-                        source: s.source,
-                        split: s.split,
-                        confirmed: true,
-                      });
+                      const result = await api(
+                        "/declarations?source_id=" +
+                          encodeURIComponent(s.source_id || ""),
+                        "POST",
+                        {
+                          ...data,
+                          source: s.source,
+                          split: s.split,
+                          confirmed: true,
+                        },
+                      );
+                      const box = form.querySelector<HTMLInputElement>(
+                        'input[type="checkbox"]',
+                      );
+                      if (box) box.checked = false;
                       await reload();
-                      notify("已登记 " + result.count + " 例，仍需逐例核验");
+                      notify(
+                        "已核对 " +
+                          result.count +
+                          " 例的声明，依据变化的样本需复核",
+                      );
                     });
                   }}
                 >
@@ -202,7 +251,10 @@ export function AnnotationAuditPane({
                   </p>
                   <label>
                     编号前缀
-                    <input name="prefix" defaultValue={s.key} />
+                    <input
+                      name="prefix"
+                      defaultValue={s.declaration?.prefix ?? s.key}
+                    />
                   </label>
                   <label>
                     来源区域
@@ -214,17 +266,17 @@ export function AnnotationAuditPane({
                   </label>
                   <label>
                     隔离证明依据
-                    <textarea required name="evidence" />
-                  </label>
-                  <label>
-                    确认人
-                    <input required name="reviewer" />
+                    <textarea
+                      required
+                      name="evidence"
+                      defaultValue={s.declaration?.evidence}
+                    />
                   </label>
                   <label className="inline">
                     <input type="checkbox" required />
                     确认来源区域已核实并与其他划分隔离
                   </label>
-                  <button disabled={!!busy} className="wide">
+                  <button disabled={!!busy || edited} className="wide">
                     保存区域声明
                   </button>
                 </form>
@@ -349,6 +401,23 @@ export function AnnotationAuditPane({
                 )}
               </section>
             )}
+            {stale(s).includes("annotations") &&
+              s.answer_numbers &&
+              Object.keys(s.answer_numbers).length > 0 && (
+                <details className="numberCheck">
+                  <summary>旧文字编号对照 · 请按轮廓复核</summary>
+                  <small>
+                    请对照新图逐项核对。号码相同，边界也可能已变化。
+                  </small>
+                  <div>
+                    {Object.entries(s.answer_numbers).map(([no, id]) => (
+                      <span key={no}>
+                        旧 #{no} → <b>{s.instance_labels[id] || "已移除"}</b>
+                      </span>
+                    ))}
+                  </div>
+                </details>
+              )}
             {s.manual_text && stale(s).includes("annotations") && (
               <button
                 className="wide"
@@ -357,13 +426,15 @@ export function AnnotationAuditPane({
                 onClick={() => {
                   if (
                     confirm(
-                      "已逐项对照当前标注校对 T1–T5？沿用后仍需提交核验。",
+                      "已对照当前编号图逐项校对 T1–T5，确认每个号码都指向正确区域？沿用后仍需提交核验。",
                     )
                   )
                     run("重新校对", async () => {
                       update(
                         await api<DeskProps["s"]>(
-                          p + "/recheck?version=" + s.version,
+                          p +
+                            "/recheck?confirmed_numbers=true&version=" +
+                            s.version,
                           "POST",
                         ),
                       );
@@ -419,119 +490,119 @@ export function AnnotationAuditPane({
               );
             })}
           </section>
+          <section>
+            <h3>
+              <Check />
+              人工审核
+            </h3>
+            <label>
+              场景
+              <select
+                disabled={!!busy}
+                value={review.scene}
+                onChange={(e) => change({ scene: e.target.value })}
+              >
+                {[
+                  "regular",
+                  "hidden_conflict",
+                  "negative_confusion",
+                  "evidence_insufficient",
+                ].map((k) => (
+                  <option key={k} value={k}>
+                    {labels[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              审核状态 · 数字键 1–5
+              <select
+                aria-label="审核选择"
+                disabled={!!busy}
+                value={review.status}
+                onChange={(e) => change({ status: e.target.value })}
+              >
+                {statuses.map((k, i) => (
+                  <option key={k} value={k}>
+                    {i + 1} · {labels[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {review.status === "Abstain" && (
+              <select
+                aria-label="拒答原因"
+                disabled={!!busy}
+                value={review.abstention_type || ""}
+                onChange={(e) =>
+                  change({ abstention_type: e.target.value || null })
+                }
+              >
+                <option value="">选择拒答原因</option>
+                <option value="quality_occlusion">质量 / 遮挡</option>
+                <option value="modality_overreach">缺少观测</option>
+              </select>
+            )}
+            <label className="inline">
+              <input
+                type="checkbox"
+                disabled={!!busy}
+                checked={review.hard}
+                onChange={(e) => change({ hard: e.target.checked })}
+              />
+              标为难例
+            </label>
+            {s.review.reviewer && <small>上次审核 · {s.review.reviewer}</small>}
+            <textarea
+              aria-label="审核备注"
+              placeholder="审核备注或证据位置"
+              disabled={!!busy}
+              value={review.notes}
+              onChange={(e) => change({ notes: e.target.value })}
+            />
+            <button
+              className="wide primary"
+              disabled={
+                !!busy ||
+                drawing ||
+                (review.status === "Abstain" && !review.abstention_type)
+              }
+              onClick={() => saveReview()}
+            >
+              <Save />
+              保存审核
+            </button>
+            <button
+              className="wide"
+              disabled={edited || !!busy}
+              onClick={() =>
+                run("检查入库条件", async () => {
+                  await api(
+                    "/knowledge/cases/C-" +
+                      s.id +
+                      (s.hazard_type === "landslide"
+                        ? ""
+                        : "-" + s.hazard_type),
+                    "PUT",
+                    {
+                      sample_id: s.id,
+                      required_modalities: s.available_modalities,
+                      case_type: review.abstention_type || review.scene,
+                      summary_text: review.answers.T5 || review.notes,
+                    },
+                  );
+                  await reload();
+                  notify("已收录案例");
+                })
+              }
+            >
+              <BookPlus />
+              {s.derived.rag_case_sync ? "更新知识案例" : "收录为知识案例"}
+            </button>
+          </section>
         </>
       )}
       <section>
-        <h3>
-          <Check />
-          人工审核
-        </h3>
-        <label>
-          场景
-          <select
-            disabled={!!busy}
-            value={review.scene}
-            onChange={(e) => change({ scene: e.target.value })}
-          >
-            {[
-              "regular",
-              "hidden_conflict",
-              "negative_confusion",
-              "evidence_insufficient",
-            ].map((k) => (
-              <option key={k} value={k}>
-                {labels[k]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          审核状态 · 数字键 1–5
-          <select
-            aria-label="审核选择"
-            disabled={!!busy}
-            value={review.status}
-            onChange={(e) => change({ status: e.target.value })}
-          >
-            {statuses.map((k, i) => (
-              <option key={k} value={k}>
-                {i + 1} · {labels[k]}
-              </option>
-            ))}
-          </select>
-        </label>
-        {review.status === "Abstain" && (
-          <select
-            aria-label="拒答原因"
-            disabled={!!busy}
-            value={review.abstention_type || ""}
-            onChange={(e) =>
-              change({ abstention_type: e.target.value || null })
-            }
-          >
-            <option value="">选择拒答原因</option>
-            <option value="quality_occlusion">质量 / 遮挡</option>
-            <option value="modality_overreach">缺少观测</option>
-          </select>
-        )}
-        <label className="inline">
-          <input
-            type="checkbox"
-            disabled={!!busy}
-            checked={review.hard}
-            onChange={(e) => change({ hard: e.target.checked })}
-          />
-          标为难例
-        </label>
-        <input
-          aria-label="审核人"
-          placeholder="审核人"
-          disabled={!!busy}
-          value={review.reviewer}
-          onChange={(e) => change({ reviewer: e.target.value })}
-        />
-        <textarea
-          aria-label="审核备注"
-          placeholder="审核备注或证据位置"
-          disabled={!!busy}
-          value={review.notes}
-          onChange={(e) => change({ notes: e.target.value })}
-        />
-        <button
-          className="wide primary"
-          disabled={!!busy}
-          onClick={() => saveReview()}
-        >
-          <Save />
-          保存审核
-        </button>
-        {page === 2 && (
-          <button
-            className="wide"
-            disabled={edited || !!busy}
-            onClick={() =>
-              run("检查入库条件", async () => {
-                await api(
-                  "/knowledge/cases/C-" +
-                    s.id +
-                    (s.hazard_type === "landslide" ? "" : "-" + s.hazard_type),
-                  "PUT",
-                  {
-                    sample_id: s.id,
-                    required_modalities: s.available_modalities,
-                    case_type: review.abstention_type || review.scene,
-                    summary_text: review.answers.T5 || review.notes,
-                  },
-                );
-                await reload();
-                notify("已收录案例");
-              })
-            }
-          >
-            <BookPlus />
-            {s.derived.rag_case_sync ? "更新知识案例" : "收录为知识案例"}
-          </button>
-        )}
         <details>
           <summary>
             <History size={15} /> 操作记录 · {events.length}
@@ -542,9 +613,13 @@ export function AnnotationAuditPane({
       {som && (
         <div className="backdrop" onClick={() => popup(false)}>
           <img
+            onError={() => {
+              popup(false);
+              notify("编号图加载失败，请刷新并核对当前图像与灾种", true);
+            }}
             className="som"
             alt="编号提示图"
-            src={"/api" + p + "/som?v=" + s.revision}
+            src={"/api" + observationPath(s, "som")}
           />
         </div>
       )}

@@ -9,10 +9,11 @@ from pathlib import Path
 from pyproj import Geod
 
 from backend import db
+from backend.core import numbering
 from backend.core.instance_engine import activate
 from backend.core.knowledge_importer import normalized
 from backend.core.quality_triage import eligible
-from backend.schemas import Card, Derived, SampleRecord
+from backend.schemas import Card, Derived, SampleRecord, operator_name
 from backend.settings import WORK, digest, write_json
 
 LOCK = threading.RLock()
@@ -242,11 +243,21 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                         )
                     ):
                         raise ValueError("存在过期内容，请刷新并复核")
+                    numbering.verify_answers(sample)
+                    if card.get("based_on_mask_hash") and not numbering.case_matches(
+                        sample, card
+                    ):
+                        raise ValueError("案例编号已改变，请在研判页核对后更新案例")
+                    ids = numbering.mapping(sample)
+                    numbering.check_references(
+                        str(card.get("summary_text", "")), set(ids)
+                    )
                     original = signature(sample)
                     original.update(
                         sample_id=sample.id,
                         hazard_type=sample.hazard_type,
                         based_on_mask_hash=sample.mask_revision_hash,
+                        instance_numbering=ids,
                         revision=sample.basis_revision,
                     )
                     original["available_modalities"] = sample.available_modalities
@@ -309,6 +320,7 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
                 "rag_case_sync",
                 {
                     "case_id": identifier,
+                    "editor": operator_name(),
                     "based_on_mask_hash": sample.mask_revision_hash,
                 },
             )
@@ -316,7 +328,9 @@ def edit(kind: str, identifier: str, card: dict | None) -> dict:
             sample = db.get(old["sample_id"])
             activate(sample, old.get("hazard_type", "landslide"))
             sample.derived.pop("rag_case_sync", None)
-            db.save(sample, "rag_remove", {"case_id": identifier})
+            db.save(
+                sample, "rag_remove", {"case_id": identifier, "editor": operator_name()}
+            )
         return {"count": len(items)}
 
 

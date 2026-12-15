@@ -2,6 +2,14 @@
 
 [返回软件首页](../README.md) · [上一节 · 本地模型](local-models.md) · [下一节 · V2 验收](acceptance-report-v2.md)
 
+## 图内编号与稳定引用
+
+- 同一张图上，编辑、撤销、精修缓存和采纳都用 working_instances 的 instance_id。新增和替换从历史最大值之后分配。旧库没有上限记录时，仅在该图首次追加或替换时查其历史。原版本、历史快照、几何摘要均不改写。
+- numbering.py 按当前实例列表和灾种生成显示号，单图详情返回 instance_labels 与 label_points。画布和编号图用同一块多边形内部的点。请求 gis 和 som 可带 v 和 hazard，旧版本或错灾种须重载。
+- 旧库未标明编号方式时，按每个灾种已有的文字有效性保留旧号。普通刷新不会转换有效图文。observations 的 renumber=true 只允许可写且确有跳号的旧记录。切换不改掩膜、不重置掩膜确认，旧文字和案例须复核。
+- 文字保存时用 answer_numbers 保存当时序号与实例的对应。沿用过期原文时，明确引用的号码要在当前图上存在，人工核对后再传 confirmed_numbers=true。历史样本没有可靠记录时不反推旧号。
+- 对外的实例文件、统计、条件分割、精修确认清单均使用本灾种图上号码。instance_numbering 记录本版图上号码到内部编号的对应，审计记录保留当时选择。案例和版本化导出均复核编号。[实测记录](acceptance-numbering.md)
+
 ## 独立结构
 
 ```text
@@ -42,10 +50,14 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 ## 接口及存储
 
-- POST /api/datasets/import 必须指定 source，首轮 demo 仅限独立测试区。GET /api/samples 接受 page、page_size（1～100，默认 40）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources，详情另取。
+- POST /api/datasets/import 必须指定 source，首轮 demo 仅限独立测试区。GET /api/samples 接受 page、page_size（1～500，旧请求默认 40，页面初次 100）、source、split、layer、quality、status、area、q、job 和 sort=risk 或 created。返回 items、total、counts 和 sources。按登记标识筛选传 source_key，使用 source_groups 的 key。旧来源回退到来源名，详情另取。
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
 - 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
-- [精修与确认](mask-refinement.md)复用任务队列。GET /api/samples/{id}/refinement 获取已生成的建议，POST 同地址可精修整图或指定实例。POST /api/samples/{id}/confirm-mask 校验图像版本、掩膜修订号、建议摘要、选中编号和核对人。掩膜建议与原有点框候选分开保存，确认结果进入样本、审计和导出记录。
+- [精修与确认](mask-refinement.md)复用任务队列。GET /api/samples/{id}/refinement 获取已生成的建议，POST 同地址可精修整图或指定实例。POST /api/samples/{id}/confirm-mask 校验图像版本、掩膜修订号、建议摘要、选中编号，人工写入缺省署名为本机用户。掩膜建议与原有点框候选分开保存，确认结果进入样本、审计和导出记录。
+- 精修接口第 3 版。POST /api/mask-queue 按样本库的范围和排序返回编号和掩膜状态，浏览时以原顺序和当前范围的交集为准。单图确认从来源页带 preview_key 复核范围。
+- 当页保留传 keep_ids 和 page_key，采用传 ids，互斥且限本页。跨页 all_eligible 只取筛选内可采用项。保留写确认记录，不生成掩膜版本。POST /api/samples/{id}/withdraw-keep 按 version、最近操作和文件核对，撤回确认不撤销边界。
+- 按来源预检复用 /api/jobs/preview。POST /api/refinements/{token}/page 按分类、风险和暂跳名单返回顺序与当页凭据。原 GET /api/refinements/{token} 仍可分页取摘要。GET /api/refinements/{token}/{sid}/image 按需取缩略图或局部图。POST /api/refinements/{token}/summary 固定选择。POST /api/refinements/confirm 只接收这份汇总的凭据，逐图走原确认流程，成功明细与标注同次写入。撤销前匹配提交后的版本。
+- POST /api/samples/{id}/observations 只更新所选灾种的观测和编号图。相同结果重复核查不改记录。依据改变会保留旧答案和复核提示。refresh 和 draft 保留原文字能力。
 - [本地联合研判](local-models.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。批量研判按基础草稿、独立观察两阶段及综合四步保存。原图与灾种分别检查当前依据，跳过中途变化的记录。
 - POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。POST /api/samples/{sid}/recheck 需指定 version，只允许将过期的人工文字校对为当前修订稿。两者均不授予通过状态。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
 - 单张和两种批量流程在请求前与落库前核对人工状态，写入时再比对版本。遇到人工保存、证据或来源变化，旧结果不能覆盖新内容。旧模型配方仍可查询，禁止新建、续跑和重试。
@@ -56,7 +68,10 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 
 - source_mask_path 只读，缺源标注时可为空。导入时按八连通区域提取，保留孔洞和多块轮廓。minimum_area_px 只过滤初始工作层。working_instances 以像素角点表示，结束点与起点相同。
 - 每个实例保存 instance_id、label、source、polygon、bbox、area_px、confidence、replaced_from_raw。按当前灾种对同类实例并集取有效区，单个实例面积相加可能重复。
-- POST /api/samples/{id}/instances 带 revision 与 action。可选 append、update、union、subtract、delete、clear、replace、restore、undo、redo。候选限同样本同版。旧 PUT mask 在工作层执行替换或清空。
+- POST /api/samples/{id}/instances 带 revision 与 action。可选 append、update、union、subtract、delete、delete_many、clear、replace、restore、undo、redo。候选限同样本同版。旧 PUT mask 在工作层执行替换或清空。
+- 新版点框 POST /api/sam2/predict 另传 version、revision、fragment_min_area_px。工作台按图像像素数乘 100 / 1024²，四舍五入，限制到 2–100。关闭时传 1。按有效区内八连通的前景像素计数，保留达到门槛或含前景点的区域。原始候选始终可用于补充和扣减。
+- 变更门槛通过 POST /api/samples/{id}/candidate/preview 回传 candidate、version、revision、fragment_min_area_px，重新计算预览。append 和 replace 提交同一候选、门槛和 preview_hash，服务端重算并拒绝内容不符或全空的结果。旧调用不带过滤参数时按旧规则处理旧候选。
+- delete_many 提交 instance_ids，逐一核对内部编号，整组只写一个版本。与新候选采用共用来源、版本、任务和审核保护。记录实际受影响灾种、删除前的图上号码、面积或过滤统计。普通点选、隐藏和排序不参与决定。
 - 原始快照保存在 revisions 的 -1 版，工作层从 0 版开始。撤销和恢复也产生新版本。对旧库升级时保留可读的原标注和当前修改，旧有 PNG 仍在 annotations。无法证明来源的旧审核需要复核。
 - SQLite 采用 WAL 和 15 秒写等待。编辑、版本栈、列表索引及审计同笔提交，旧写入通过 version 拒绝。模型或地图请求不持有长写事务。
 - mask_revision_hash 同时包含实例及来源信息。派生内容绑定 based_on_mask_hash 和对应灾种的有效版号，撤销回同一形状也需复核。统计、图、规则、案例及对应 v1 清单在导出时再次核对。

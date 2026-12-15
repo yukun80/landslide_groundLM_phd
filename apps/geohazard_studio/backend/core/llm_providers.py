@@ -4,6 +4,7 @@ import os
 import re
 from typing import get_args
 
+from backend.core import numbering
 from backend.core import prompt_templates as prompts
 from backend.core import rag_workshop as rag
 from backend.core.hazard_taxonomy import require
@@ -128,9 +129,7 @@ def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
             r"(经度|纬度|东经|北纬|经纬度).{0,8}\d", text
         ):
             raise ValueError("缺少地理坐标")
-        for number in re.findall(r"(?:编号|实例|#)\s*#?(\d+)", text):
-            if int(number) not in {o["id"] for o in f.instances}:
-                raise ValueError("文字引用了不存在的灾害实例")
+        numbering.check_references(text, {o["id"] for o in f.instances})
 
 
 def deepseek_model() -> tuple[str, str]:

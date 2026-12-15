@@ -5,9 +5,9 @@ from PIL import Image
 from pydantic import BaseModel
 
 from backend import db
+from backend.core import annotations, intake
 from backend.core import batch_runner as batch
 from backend.core import hazard_taxonomy as hazards
-from backend.core import intake
 from backend.core import prompt_templates as prompts
 from backend.core import quality_triage as qc
 from backend.core import rag_workshop as rag
@@ -159,7 +159,7 @@ def switch(sid: str, code: str, version: int):
         raise ValueError("样本已变化或没有该灾种的实例")
     activate(s, code)
     db.save(s, "target", {"code": code})
-    return s.model_dump()
+    return annotations.presentation(s)
 
 
 @router.get("/hazards")

@@ -209,6 +209,8 @@ def prepare(source, rows: list[dict]) -> dict:
         if row["history"] and row.get("split"):
             history_counts[row["split"]] += 1
     payload = source.model_dump(mode="json")
+    if payload.get("declaration"):
+        payload["declaration"].pop("reviewer", None)
     payload["root"] = str(base)
     return {
         "splits": dict(assigned),

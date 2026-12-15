@@ -1,18 +1,25 @@
+import {
+  LazyImage,
+  Paging,
+  usePageSize,
+  SourceGroup,
+  sourceName,
+} from "./Paging";
 import { useState, useEffect } from "react";
 import { ShieldAlert } from "lucide-react";
 import { api, Sample, disposition, flagNames, labels } from "./api";
 import type { ToolProps } from "./StudioTools";
 export function Quarantine({ notify, go, config }: ToolProps) {
+  const [perPage, resize] = usePageSize("quarantine");
   const [history, onlyHistory] = useState(false);
   const [status, filter] = useState("quarantined"),
     [src, source] = useState(""),
     [items, show] = useState<Sample[]>([]),
-    [sources, setSources] = useState<string[]>([]),
+    [sources, setSources] = useState<SourceGroup[]>([]),
     [num, turn] = useState(1),
     [total, size] = useState(0),
     [selected, pick] = useState<string[]>([]),
     [tick, reload] = useState(0),
-    [reviewer, sign] = useState(""),
     [reason, note] = useState(""),
     [busy, wait] = useState(false);
   useEffect(() => {
@@ -20,39 +27,49 @@ export function Quarantine({ notify, go, config }: ToolProps) {
     pick([]);
     show([]);
     api(
-      "/samples?sort=risk&page_size=24&page=" +
+      "/samples?sort=risk&page_size=" +
+        perPage +
+        "&page=" +
         num +
         "&triage=" +
         status +
-        "&source=" +
+        "&source_key=" +
         encodeURIComponent(src) +
         (history ? "&quality=historical" : ""),
     )
       .then((r) => {
         if (live) {
+          const last = Math.max(1, Math.ceil(r.total / perPage));
+          if (num > last) {
+            turn(last);
+            return;
+          }
           size(r.total);
           show(r.items);
-          setSources(Object.keys(r.sources));
+          setSources(r.source_groups);
         }
       })
       .catch((e) => notify(String(e), true));
     return () => {
       live = false;
     };
-  }, [num, src, status, tick, history]);
+  }, [num, src, status, tick, history, perPage]);
   async function decide(next: string) {
     wait(true);
     try {
       const res = await api("/triage", "POST", {
         status: next,
-        reviewer,
         reason: reason || disposition[next],
         ids: selected,
-        versions: Object.fromEntries(items.map((s) => [s.id, s.version])),
+        versions: Object.fromEntries(
+          items
+            .filter((s) => selected.includes(s.id))
+            .map((s) => [s.id, s.version]),
+        ),
       });
       note("");
       notify(res.count + " 张已转为" + disposition[next]);
-      turn(1);
+      pick([]);
       reload(tick + 1);
     } catch (e) {
       notify(String(e), true);
@@ -63,6 +80,18 @@ export function Quarantine({ notify, go, config }: ToolProps) {
   return (
     <>
       <section>
+        <Paging
+          page={num}
+          size={perPage}
+          total={total}
+          turn={turn}
+          resize={(n) => {
+            pick([]);
+            turn(1);
+            resize(n);
+          }}
+          selected={selected.length}
+        />
         <div className="actions">
           <select
             aria-label="处置状态"
@@ -88,7 +117,9 @@ export function Quarantine({ notify, go, config }: ToolProps) {
           >
             <option value="">全部来源</option>
             {sources.map((v) => (
-              <option key={v}>{v}</option>
+              <option key={v.key} value={v.key}>
+                {sourceName(v, sources)}
+              </option>
             ))}
           </select>
           <label className="inline">
@@ -115,11 +146,6 @@ export function Quarantine({ notify, go, config }: ToolProps) {
             已选 {selected.length} / 共 {total} 张
           </b>
           <input
-            placeholder="处理人"
-            value={reviewer}
-            onChange={(e) => sign(e.target.value)}
-          />
-          <input
             list="reasons"
             placeholder="填写或选择原因"
             value={reason}
@@ -127,7 +153,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
           />
           <datalist id="reasons">
             {Object.values(flagNames).map((v) => (
-              <option key={v}>{v}</option>
+              <option key={v} value={v} />
             ))}
           </datalist>
         </div>
@@ -141,12 +167,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
             <button
               className={i === 0 ? "danger" : ""}
               key={k}
-              disabled={
-                !selected.length ||
-                busy ||
-                !reviewer.trim() ||
-                (!i && !reason.trim())
-              }
+              disabled={!selected.length || busy || (!i && !reason.trim())}
               onClick={() => decide(k)}
             >
               {
@@ -160,9 +181,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
             </button>
           ))}
         </div>
-        <small>
-          填入处理人后可批量处置。排除须提供原因，原文件始终保留。有效负样本须没有正例。
-        </small>
+        <small>排除须提供原因，原文件始终保留。有效负样本须没有正例。</small>
       </section>
       <div className="triageGrid">
         {items.map((s) => (
@@ -175,8 +194,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
                 {s.quality_metrics.readable === false ? (
                   <ShieldAlert />
                 ) : (
-                  <img
-                    loading="lazy"
+                  <LazyImage
                     src={"/api/samples/" + s.id + "/thumbnail"}
                     alt={s.key}
                   />
@@ -235,15 +253,7 @@ export function Quarantine({ notify, go, config }: ToolProps) {
         ))}
       </div>
       {!items.length && <p className="empty">当前范围没有符合条件的图像</p>}
-      <div className="actions">
-        <button disabled={num === 1} onClick={() => turn(num - 1)}>
-          上一页
-        </button>
-        第 {num} 页
-        <button disabled={num * 24 >= total} onClick={() => turn(num + 1)}>
-          下一页
-        </button>
-      </div>
+      <Paging page={num} size={perPage} total={total} turn={turn} />
     </>
   );
 }

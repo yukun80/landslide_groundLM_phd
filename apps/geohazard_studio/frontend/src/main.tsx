@@ -1,4 +1,14 @@
-import { useEffect, useState } from "react";
+import {
+  lastQueue,
+  membership,
+  MaskQueue,
+  progress,
+  remember,
+} from "./maskQueue";
+import { usePageSize } from "./Paging";
+import { SourceReview, ReviewEntry, ReceiptItem } from "./SourceReview";
+import "./styles/solo.css";
+import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   MountainSnow,
@@ -35,6 +45,18 @@ function App() {
     [lastImport, receipt] = useState<Receipt>(),
     [editId, edit] = useState(""),
     [toast, setToast] = useState({ text: "", error: false });
+  const [size, resize] = usePageSize("library");
+  const [queue, setQueue] = useState<MaskQueue>();
+  const [saving, setSaving] = useState(false);
+  const last = page === 0 ? lastQueue() : undefined;
+  const [entry, reviewSource] = useState<ReviewEntry>();
+  const [undoReceipt, linkUndo] = useState<ReceiptItem & { sid: string }>();
+  const navigation = useRef(0);
+  // 重访暂跳列表时，区分此前跳过与本轮仍想稍后处理的图片。
+  const deferred = useRef(new Set<string>());
+  useEffect(() => {
+    deferred.current.clear();
+  }, [queue]);
   const [filters, filter] = useState(emptyFilters),
     [number, turn] = useState(1),
     [tick, refresh] = useState(0),
@@ -46,17 +68,28 @@ function App() {
     counts: { total: 0, passed: 0 },
     total: 0,
   });
+  // 工作台跨页与列表翻页同步清空旧卡片，避免回到列表时沿用上一页的编号和选择。
+  function libraryPage(n: number) {
+    setResult((r) => ({ ...r, page: n, items: [] }));
+    turn(n);
+  }
   const change = (key: keyof Filters, value: string) => {
-    setResult((r) => ({ ...r, items: [] }));
     filter((f) => ({
       ...f,
       [key]: value,
       ...(key === "mask_filter" && value ? { sort: "mask" } : {}),
     }));
-    turn(1);
+    libraryPage(1);
   };
   const fetchPage = (num: number, f = filters) =>
-    api<Page>("/samples?page=" + num + "&" + new URLSearchParams(f));
+    api<Page>(
+      "/samples?page=" +
+        num +
+        "&page_size=" +
+        size +
+        "&" +
+        new URLSearchParams({ ...f, source: "", source_key: f.source }),
+    );
   const [dirty, setDirty] = useState(false);
   const notify = (text: string, error = false) => setToast({ text, error });
   const init = () => refresh((k) => k + 1);
@@ -100,6 +133,7 @@ function App() {
   );
   useEffect(() => {
     if (!lostCohort) return;
+    if (entry) return;
     if (page === 1 || page === 2) {
       notify("此工作集已移除。当前标注仍可保存，请返回样本库重新选择。", true);
     } else {
@@ -132,7 +166,13 @@ function App() {
     const timer = setTimeout(() => {
       fetchPage(number)
         .then((r) => {
-          if (active) setResult(r);
+          if (!active) return;
+          const last = Math.max(1, Math.ceil(r.total / size));
+          if (number > last) {
+            libraryPage(last);
+            return;
+          }
+          setResult(r);
         })
         .catch((e) => notify(String(e), true));
     }, 120);
@@ -140,7 +180,7 @@ function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [filters, number, tick, loadedTick, lostCohort]);
+  }, [filters, number, tick, loadedTick, lostCohort, size]);
   useEffect(() => {
     const id = setTimeout(() => setToast({ text: "", error: false }), 5500);
     return () => clearTimeout(id);
@@ -152,9 +192,57 @@ function App() {
     window.addEventListener("beforeunload", leave);
     return () => window.removeEventListener("beforeunload", leave);
   }, [dirty]);
-  const index = result.items.findIndex((i) => i.id === sample?.id);
+  const index = sample && queue ? queue.order.indexOf(sample.id) : -1;
+  useEffect(() => {
+    if (
+      !sample ||
+      entry ||
+      queue ||
+      undoReceipt ||
+      config?.refinement_version !== 3
+    )
+      return;
+    let live = true;
+    const base = { filters, ids: [] };
+    membership(base)
+      .then((list) => {
+        if (live && list.has(sample.id))
+          setQueue({
+            ...base,
+            order: [...list.keys()],
+            title: "样本库",
+            group: "",
+            risk: "",
+          });
+      })
+      .catch((e) => {
+        if (live) notify(String(e), true);
+      });
+    return () => {
+      live = false;
+    };
+  }, [
+    sample?.id,
+    filters,
+    entry,
+    queue,
+    undoReceipt,
+    config?.refinement_version,
+  ]);
+  useEffect(() => {
+    if (sample && queue && index >= 0) remember(queue, sample.id);
+  }, [sample?.id, queue]);
+
   async function go(p: number, s?: Sample, confirmed = false) {
+    if (saving && !confirmed) {
+      notify("请等待当前操作完成", true);
+      return;
+    }
     if (p !== 4) edit("");
+    if (page === 9 && !s && (p === 1 || p === 2)) {
+      notify("请从一张差异图进入单图细修");
+      return;
+    }
     const next = s || sample || result.items[0];
     if (
       !confirmed &&
@@ -163,6 +251,7 @@ function App() {
       !confirm("尚有未保存的修改，确认离开？")
     )
       return;
+    const request = ++navigation.current;
     try {
       if (p === 1 || p === 2) {
         if (!next) {
@@ -174,13 +263,18 @@ function App() {
           return;
         }
         if (!sample || sample.id !== next.id || page === 0 || page >= 3) {
-          select(await api<Sample>("/samples/" + next.id));
+          const fresh = await api<Sample>("/samples/" + next.id);
+          if (request !== navigation.current) return;
+          select(fresh);
           setDirty(false);
         }
       } else {
         setDirty(false);
         init();
         select(undefined);
+        setQueue(undefined);
+        if (p !== 9) reviewSource(undefined);
+        linkUndo(undefined);
       }
       setToast({ text: "", error: false });
       setPage(p);
@@ -188,6 +282,38 @@ function App() {
     } catch (e) {
       notify(String(e), true);
     }
+  }
+  function openSource(
+    ids: string[] = [],
+    cohort?: string,
+    task?: string,
+    source?: string,
+  ) {
+    if (dirty) {
+      notify("请先保存或取消编辑", true);
+      return;
+    }
+    if (config?.refinement_version !== 3) {
+      notify("请先重启后台再使用按来源精修", true);
+      return;
+    }
+    draw(false);
+    const scope = task
+      ? {
+          ...emptyFilters,
+          job: task,
+          cohort_id: cohort || "*",
+          source: source || "",
+        }
+      : { ...filters, cohort_id: cohort ?? filters.cohort_id };
+    const keys = new Set(
+      result.items
+        .filter((i) => ids.includes(i.id))
+        .map((i) => (i.source_id ? "id:" + i.source_id : "name:" + i.source)),
+    );
+    if (keys.size === 1) scope.source = Array.from(keys)[0];
+    reviewSource({ filters: scope, ids, nonce: Date.now() });
+    go(9);
   }
   async function startReview() {
     const f = { ...filters, quality: "pending", sort: "risk" };
@@ -205,37 +331,79 @@ function App() {
       notify(String(e), true);
     }
   }
-  async function step(delta: number) {
-    if (dirty && !confirm("放弃未保存的修改？")) return;
-    const pos = index + delta;
-    if (result.items[pos]) {
-      go(page, result.items[pos], true);
+  async function move(action: "advance" | "skip" | number) {
+    if (!queue || !sample || index < 0) return;
+    if (action !== "advance" && (dirty || saving)) {
+      notify("请先完成或取消当前操作", true);
       return;
     }
-    const n = number + delta;
+    const seq = ++navigation.current;
     try {
-      const r = await fetchPage(n);
-      const item = delta === 1 ? r.items[0] : r.items.at(-1);
-      if (item) {
-        turn(n);
-        setResult(r);
-        go(page, item, true);
+      const members = await membership(queue);
+      if (seq !== navigation.current) return;
+      const { order } = queue;
+      const skipped = new Set(
+        progress(queue).skipped.filter(
+          (id) => members.has(id) && members.get(id) !== "confirmed",
+        ),
+      );
+      let id: string | undefined;
+      if (typeof action === "number") {
+        id = order[index + action];
+        if (!id) return;
+        if (!members.has(id)) {
+          const previous = await api<Sample>("/samples/" + id);
+          if (seq !== navigation.current) return;
+          if (previous.mask_state !== "confirmed")
+            throw Error("图片范围已变化，请返回列表重新核对");
+        }
+      } else {
+        if (action === "skip") {
+          skipped.add(sample.id);
+          deferred.current.add(sample.id);
+        } else {
+          skipped.delete(sample.id);
+          deferred.current.delete(sample.id);
+        }
+        const pending = order.filter(
+          (sid) =>
+            members.has(sid) &&
+            !["blocked", "confirmed"].includes(members.get(sid)!),
+        );
+        const options = new Set(
+          pending.filter(
+            (sid) =>
+              !(queue.group === "skipped" ? deferred.current : skipped).has(
+                sid,
+              ),
+          ),
+        );
+        id = [...order.slice(index + 1), ...order.slice(0, index)].find((sid) =>
+          options.has(sid),
+        );
+        remember(queue, id || sample.id, [...skipped]);
+        if (!id) {
+          await go(entry ? 9 : 0, undefined, true);
+          notify(
+            pending.length
+              ? "本轮已结束，仍有 " +
+                  pending.length +
+                  " 张待核对，含暂时跳过的图片。"
+              : "当前范围核对完毕",
+          );
+          return;
+        }
       }
+      if (!entry) {
+        const position = [...members.keys()].indexOf(id);
+        if (position >= 0) libraryPage(Math.floor(position / size) + 1);
+      }
+      await go(page, { id } as Sample, true);
     } catch (e) {
-      notify(String(e), true);
-    }
-  }
-  async function nextMask() {
-    const f = { ...filters, mask_filter: "pending", sort: "mask" };
-    const r = await fetchPage(1, f);
-    filter(f);
-    turn(1);
-    setResult(r);
-    if (r.items.length) await go(1, r.items[0], true);
-    else {
-      filter({ ...f, mask_filter: "" });
-      await go(0, undefined, true);
-      notify("当前筛选范围已核对完毕");
+      notify(
+        (action === "advance" ? "本图已确认，未能切换。" : "") + String(e),
+        true,
+      );
     }
   }
   function openJobs(id = "") {
@@ -263,7 +431,7 @@ function App() {
       cohort_id,
       ...(masks ? { sort: "mask", mask_filter: id ? "" : "pending" } : {}),
     });
-    turn(1);
+    libraryPage(1);
     go(0, undefined, true);
   }
   return (
@@ -305,7 +473,26 @@ function App() {
         </div>
       </header>
       {(page === 0 || page >= 3) && <ToolNav page={page} go={go} />}
-      {page >= 4 ? (
+      {config && entry && (
+        <div hidden={page !== 9}>
+          <SourceReview
+            key={entry.nonce}
+            entry={entry}
+            active={page === 9}
+            config={config}
+            notify={notify}
+            reload={init}
+            exit={() => go(0)}
+            showJob={openJobs}
+            open={(sid, scope) => {
+              setQueue(scope);
+              linkUndo(undefined);
+              go(1, { id: sid } as Sample);
+            }}
+          />
+        </div>
+      )}
+      {page === 9 ? null : page >= 4 ? (
         config && (
           <StudioTools
             page={page}
@@ -315,7 +502,7 @@ function App() {
             reload={init}
             reviewCohort={(id) => {
               filter({ ...emptyFilters, cohort_id: id });
-              turn(1);
+              libraryPage(1);
               go(0);
             }}
             go={go}
@@ -334,13 +521,42 @@ function App() {
               <button onClick={() => receipt(undefined)}>收起</button>
             </div>
           )}
+          {last && config?.refinement_version === 3 && (
+            <div className="actions resumeQueue">
+              <button
+                onClick={() => {
+                  reviewSource({ ...last, nonce: Date.now() });
+                  go(9);
+                }}
+              >
+                继续上次核对 · {last.title}
+              </button>
+              <small>
+                {last.filters.cohort_id === "*"
+                  ? "全库活跃样本"
+                  : config.cohorts.find(
+                      (c) => c.cohort_id === last.filters.cohort_id,
+                    )?.name || "原工作集已移除"}{" "}
+                · 返回原筛选范围
+              </small>
+            </div>
+          )}
           <SampleListPane
             cohorts={config?.cohorts || []}
             hazards={config?.hazards || {}}
             result={result}
             filters={filters}
             change={change}
-            turn={turn}
+            size={size}
+            refine={(ids) => openSource(ids)}
+            resize={(n) => {
+              resize(n);
+              libraryPage(1);
+            }}
+            turn={(n) => {
+              libraryPage(n);
+              window.scrollTo(0, 0);
+            }}
             open={(s) => go(1, s)}
             show={() => show(true)}
             reload={init}
@@ -355,32 +571,94 @@ function App() {
         sample && (
           <>
             <div className="crumb">
-              <button onClick={() => go(0)}>样本库</button>
+              <button onClick={() => go(entry ? 9 : 0)}>
+                {entry ? "返回来源精修" : "样本库"}
+              </button>
+              {undoReceipt?.sid === sample.id && (
+                <button
+                  className="danger"
+                  disabled={
+                    dirty || sample.version !== undoReceipt.after_version
+                  }
+                  title={
+                    sample.version !== undoReceipt.after_version
+                      ? "有后续操作，无法撤销本批决定"
+                      : ""
+                  }
+                  onClick={async () => {
+                    if (
+                      !confirm(
+                        "撤回本批对这张图的决定，仅采用建议时回退掩膜。继续吗？",
+                      )
+                    )
+                      return;
+                    try {
+                      const saved = await api<Sample>(
+                        "/jobs/" +
+                          undoReceipt.job +
+                          "/items/" +
+                          undoReceipt.seq +
+                          "/undo",
+                        "POST",
+                      );
+                      select((cur) => (cur?.id === saved.id ? saved : cur));
+                      linkUndo(undefined);
+                      notify("已撤销本批精修，请重新核对");
+                    } catch (e) {
+                      notify(String(e), true);
+                    }
+                  }}
+                >
+                  {undoReceipt.decision === "keep"
+                    ? "撤回本批确认"
+                    : "撤销本批精修"}
+                </button>
+              )}
               <ChevronRight />
               <b>{sample.source}</b>
               <span title={sample.key}>{name(sample)}</span>
-              <span className={"status " + sample.review.status}>
-                {labels[sample.review.status]}
-              </span>
-              <div className="row">
-                <button
-                  title="上一例"
-                  disabled={lostCohort || (index <= 0 && number === 1)}
-                  onClick={() => step(-1)}
-                >
-                  <ChevronLeft />
-                </button>
-                {(number - 1) * 40 + index + 1} / {result.total}
-                <button
-                  title="下一例"
-                  disabled={
-                    lostCohort || (number - 1) * 40 + index + 1 >= result.total
+              {page === 1 ? (
+                <span
+                  className={
+                    "status " +
+                    (sample.mask_state === "confirmed" ? "Approved" : "Pending")
                   }
-                  onClick={() => step(1)}
                 >
-                  <ChevronRight />
-                </button>
-              </div>
+                  {sample.mask_state === "confirmed"
+                    ? "掩膜已确认"
+                    : sample.mask_state === "blocked"
+                      ? "掩膜已拦截"
+                      : "掩膜待核对"}
+                </span>
+              ) : (
+                <span className={"status " + sample.review.status}>
+                  {labels[sample.review.status]}
+                </span>
+              )}
+              {queue && index >= 0 && (
+                <div className="row">
+                  {entry && <small>{queue.title}</small>}
+                  <button
+                    title="上一例"
+                    disabled={saving || index === 0}
+                    onClick={() => move(-1)}
+                  >
+                    <ChevronLeft />
+                    上一张
+                  </button>
+                  <span title={queue.title}>
+                    {index + 1} / {queue.order.length}
+                  </span>
+                  <button
+                    title="下一例"
+                    disabled={saving || index + 1 >= queue.order.length}
+                    onClick={() => move(1)}
+                  >
+                    下一张
+                    <ChevronRight />
+                  </button>
+                </div>
+              )}
             </div>
             <Desk
               key={sample.id + "-" + sample.hazard_type}
@@ -389,9 +667,23 @@ function App() {
               setPage={go}
               config={config!}
               notify={notify}
-              nextMask={nextMask}
-              update={select}
-              setDirty={setDirty}
+              nextMask={queue && index >= 0 ? move : undefined}
+              previewKey={queue?.token}
+              setSaving={(value) => {
+                if (value) navigation.current++;
+                setSaving(value);
+              }}
+              update={(fresh) =>
+                select((cur) =>
+                  cur?.id === fresh.id && cur.version <= fresh.version
+                    ? fresh
+                    : cur,
+                )
+              }
+              setDirty={(value) => {
+                if (value) navigation.current++;
+                setDirty(value);
+              }}
             />
           </>
         )
@@ -399,6 +691,22 @@ function App() {
       {drawer && config && (
         <BatchJobDrawer
           initialJob={jobId}
+          currentCohort={
+            (entry?.filters.cohort_id === "*"
+              ? ""
+              : entry?.filters.cohort_id) ?? filters.cohort_id
+          }
+          openSource={(cid, task, source) => openSource([], cid, task, source)}
+          openItem={(sid, item) => {
+            if (dirty) {
+              notify("请先保存编辑", true);
+              return;
+            }
+            draw(false);
+            setQueue(undefined);
+            linkUndo(item ? { ...item, sid } : undefined);
+            go(1, { id: sid } as Sample);
+          }}
           viewJob={viewJob}
           config={config}
           notify={notify}

@@ -1,9 +1,14 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+import { Paging, usePageSize } from "./Paging";
+import type { ReceiptItem } from "./SourceReview";
 import { Play, Pause, RotateCcw } from "lucide-react";
 import { cohortUpdate } from "./api";
 export type Job = {
   id: string;
   state: string;
   done: number;
+  retained?: number;
   cohort_unavailable?: boolean;
   retired_provider?: boolean;
   total: number;
@@ -15,6 +20,8 @@ export type Job = {
     catalog_only: boolean;
     assessment_only?: boolean;
     refinement_only?: boolean;
+    confirmation?: boolean;
+    review_scope?: { source_key: string };
     provider?: string;
     datasets: { directory?: { name: string }; source: string }[];
   };
@@ -43,12 +50,16 @@ export function JobProgress({
   offline,
   send,
   viewJob,
+  openItem,
+  openSource,
 }: {
   job: Job;
   compatible: boolean;
   busy: boolean;
   offline: boolean;
   send: (action: string) => void;
+  openItem: (id: string, item: ReceiptItem) => void;
+  openSource: (cid?: string, job?: string, source?: string) => void;
   viewJob: (id: string, masks?: boolean) => void;
 }) {
   const outdated = !!job.recipe.cohort_id && !compatible;
@@ -65,7 +76,21 @@ export function JobProgress({
       <div className="track">
         <div style={{ width: (job.done * 100) / job.total + "%" }} />
       </div>
-      {job.recipe.refinement_only ? (
+      {job.recipe.confirmation ? (
+        <div className="readings">
+          <b>
+            按来源确认 · 成功 {job.outcomes.accepted || 0} 张（采用{" "}
+            {(job.outcomes.accepted || 0) - (job.retained || 0)}，保留{" "}
+            {job.retained || 0}）
+          </b>
+          <span>
+            跳过 {job.done - (job.outcomes.accepted || 0)} 张 · 失败{" "}
+            {job.failure_count} 张 · 待处理{" "}
+            {job.total - job.done - job.failure_count} 张
+          </span>
+          <small>已完成的记录保持不变，当前可操作数量请重新预检。</small>
+        </div>
+      ) : job.recipe.refinement_only ? (
         <div className="readings">
           <b>SAM-2 精修 · 仅生成建议</b>
           <span>
@@ -149,6 +174,20 @@ export function JobProgress({
           )}
         </>
       )}
+      {job.recipe.refinement_only && (
+        <button
+          disabled={!!job.cohort_unavailable || job.state === "running"}
+          onClick={() =>
+            openSource(
+              job.recipe.cohort_id,
+              job.id,
+              job.recipe.review_scope?.source_key,
+            )
+          }
+        >
+          按本任务来源继续核对
+        </button>
+      )}
       {job.note && <p className="danger">{job.note}</p>}
       {job.note?.includes("掩膜") && (
         <button onClick={() => viewJob(job.id, true)}>核对本批掩膜</button>
@@ -219,35 +258,174 @@ export function JobProgress({
             blocked ||
             job.cohort_unavailable ||
             job.state === "running" ||
-            !job.failed.length
+            !job.failure_count
           }
           onClick={() => send("retry")}
         >
           <RotateCcw />
-          重试失败项
+          重试全部 {job.failure_count} 条失败项
         </button>
       </div>
-      {job.failure_count > job.failed.length && (
-        <small>这里只显示前 100 条。重试失败项会处理全部失败记录。</small>
-      )}
-      {job.failed.map((f) => (
-        <div key={f.seq} className="row note">
-          <span>
-            序号 {f.seq} · {f.error}
-          </span>
-          <button
-            disabled={
-              busy ||
+      {(job.failure_count > 0 || job.recipe.confirmation) && (
+        <JobItems
+          key={job.id}
+          job={job}
+          openItem={openItem}
+          blocked={
+            !!(
               blocked ||
+              busy ||
               job.cohort_unavailable ||
               job.state === "running"
-            }
-            onClick={() => send("retry?seq=" + f.seq)}
+            )
+          }
+          send={send}
+        />
+      )}
+    </>
+  );
+}
+
+type Item = ReceiptItem & {
+  sid: string;
+  outcome: string;
+  name?: string;
+  risk?: string;
+  selected_instances?: string;
+  selected_labels?: string;
+  instance_count?: number;
+  error: string;
+  stage: number;
+};
+const reasons: Record<string, string> = {
+  accepted: "已采用",
+  conflict: "来源或划分冲突",
+  changed: "版本或范围已变化",
+  skip_blocked: "源文件或状态异常",
+  skip_broken: "缓存不可用",
+  skip_conflict: "实例冲突",
+  skip_manual: "需单图处理",
+  skip_confirmed: "已确认",
+  skip_unchanged: "无变化",
+  skip_partial: "需补跑",
+};
+function JobItems({
+  job,
+  blocked,
+  send,
+  openItem,
+}: {
+  job: Job;
+  blocked: boolean;
+  send: (s: string) => void;
+  openItem: (id: string, item: ReceiptItem) => void;
+}) {
+  const [state, pick] = useState(job.recipe.confirmation ? "all" : "failed");
+  const [page, turn] = useState(1),
+    [size, resize] = usePageSize("jobItems");
+  const [items, show] = useState<Item[]>([]),
+    [total, count] = useState(0),
+    [error, report] = useState("");
+  useEffect(() => {
+    let live = true;
+    show([]);
+    report("");
+    api(
+      "/jobs/" +
+        job.id +
+        "/items?state=" +
+        state +
+        "&page=" +
+        page +
+        "&page_size=" +
+        size,
+    )
+      .then((res) => {
+        if (!live) return;
+        const last = Math.max(1, Math.ceil(res.total / size));
+        if (page > last) {
+          turn(last);
+          return;
+        }
+        show(res.items);
+        count(res.total);
+      })
+      .catch((e) => {
+        if (live) report(String(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [page, state, size, job.id, job.done, job.failure_count, job.state]);
+  const pager = { page, size, total, turn, unit: "条" };
+  return (
+    <div className="receiptRows">
+      {job.recipe.confirmation ? (
+        <label>
+          确认明细
+          <select
+            value={state}
+            onChange={(e) => {
+              turn(1);
+              pick(e.target.value);
+            }}
           >
-            重试此项
-          </button>
+            <option value="all">所有图片</option>
+            <option value="accepted">已成功</option>
+            <option value="failed">失败</option>
+            <option value="skipped">跳过</option>
+            <option value="pending">待处理</option>
+          </select>
+        </label>
+      ) : (
+        <b>失败明细</b>
+      )}
+      <Paging
+        {...pager}
+        resize={(n) => {
+          resize(n);
+          turn(1);
+        }}
+      />
+      {error && <p className="danger">{error}</p>}
+      {items.map((i) => (
+        <div className="note actions" key={i.seq}>
+          <span>
+            第 {i.seq + 1} 项 · {i.name || i.sid} ·{" "}
+            {i.error ||
+              (i.decision === "keep" && i.outcome === "accepted"
+                ? "已保留当前掩膜"
+                : reasons[i.outcome]) ||
+              i.outcome ||
+              "待处理"}
+            {i.risk === "high" && <b className="danger"> · 高风险</b>}
+            {i.decision !== "keep" && i.selected_instances && (
+              <small>
+                {" "}
+                ·{" "}
+                {i.selected_labels
+                  ? "所选实例 " + i.selected_labels
+                  : "历史内部编号 " + i.selected_instances}{" "}
+                / 共 {i.instance_count} 个
+              </small>
+            )}
+          </span>
+          {i.error && (
+            <button
+              disabled={blocked}
+              onClick={() => send("retry?seq=" + i.seq)}
+            >
+              仅重试此项
+            </button>
+          )}
+          {i.outcome === "accepted" && (
+            <button onClick={() => openItem(i.sid, { ...i, job: job.id })}>
+              查看单图与撤销
+            </button>
+          )}
         </div>
       ))}
-    </>
+      {total > size && <Paging {...pager} />}
+    </div>
   );
 }

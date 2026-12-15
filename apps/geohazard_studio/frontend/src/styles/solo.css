@@ -1,0 +1,420 @@
+.pageTools,
+.reviewBar,
+.sourceCounts,
+.selectionBar,
+.receiptRows,
+.observations {
+  font-size: 13px;
+}
+.reviewBar,
+.sourceCounts,
+.selectionBar,
+.receiptRows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+.reviewBar {
+  justify-content: space-between;
+  margin: 14px 0;
+}
+.pageTools {
+  color: var(--muted);
+  gap: 10px;
+}
+.pageTools select {
+  width: auto;
+}
+.pageTools button,
+.pageTools select,
+.reviewBar button,
+.diffCard button,
+.selectionBar button {
+  font-size: 13px;
+  padding: 7px 12px;
+}
+.gallery + .pageTools,
+.triageGrid ~ .pageTools,
+.diffGrid + .pageTools {
+  justify-content: center;
+  padding: 24px 0 36px;
+}
+.pickTile {
+  position: relative;
+  min-width: 0;
+}
+.pickTile > .tile {
+  width: 100%;
+  height: 100%;
+}
+.pickTile > input {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  z-index: 1;
+  width: 19px;
+  height: 19px;
+  cursor: pointer;
+  accent-color: var(--primary);
+}
+.pickTile:has(> input:checked) .tile,
+.diffCard.picked {
+  outline: 2px solid var(--primary);
+  background: var(--faint);
+}
+.observations {
+  display: grid;
+  gap: 5px;
+}
+.observations button {
+  color: var(--hover);
+  background: var(--faint);
+  border-color: var(--accent);
+}
+.observations small {
+  line-height: 1.5;
+  text-align: center;
+}
+.numberCheck > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 150px;
+  overflow: auto;
+  margin-top: 8px;
+}
+.numberCheck span {
+  padding: 4px 7px;
+  background: var(--subtle);
+  border-radius: 5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.numberCheck b {
+  color: var(--ink);
+}
+.instances .instance {
+  flex-shrink: 0;
+}
+.instance.marked {
+  background: var(--faint);
+  border-color: var(--accent);
+}
+.instance > input[type="checkbox"] {
+  margin: 0 0 0 9px;
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.instancePick small {
+  white-space: normal;
+  text-align: right;
+}
+.fragmentControls,
+.markedInstances {
+  display: grid;
+  gap: 7px;
+  border: 1px solid var(--line);
+  padding: 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  background: var(--background);
+}
+.fragmentRow,
+.fragmentStats,
+.fragmentViews,
+.pickInstances {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+}
+.fragmentRow .inline {
+  gap: 4px;
+  font-size: 12px;
+}
+.fragmentRow input[type="number"] {
+  width: 69px;
+}
+.fragmentRow select,
+.fragmentRow input[type="number"],
+.fragmentControls button,
+.pickInstances button {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.fragmentRow select {
+  width: auto;
+}
+.fragmentViews button,
+.pickInstances button {
+  flex: 1;
+}
+.fragmentStats b,
+.markedInstances b {
+  color: var(--hover);
+}
+.fragmentStats span,
+.fragmentControls small,
+.markedInstances small {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.fragmentViews button[aria-pressed="true"],
+.pickInstances button:first-child:not(:disabled),
+.markedInstances {
+  background: var(--faint);
+  color: var(--hover);
+  border-color: var(--accent);
+}
+.instanceTools .fragmentWarning {
+  color: var(--warning);
+  background: var(--warm);
+  padding: 6px;
+  border-radius: 4px;
+}
+.markedInstances {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+@media (max-width: 1280px) {
+  .fragmentControls {
+    padding: 7px;
+  }
+  .fragmentRow input[type="number"] {
+    width: 56px;
+  }
+  .fragmentControls button,
+  .pickInstances button {
+    padding: 6px 4px;
+  }
+  .fragmentRow {
+    gap: 4px;
+  }
+}
+.sourceReview {
+  margin-top: 26px;
+}
+.sourceReview p {
+  margin: 0;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.sourceReview select {
+  max-width: min(385px, 78vw);
+}
+.sourceCounts span {
+  padding: 6px 10px;
+  background: var(--subtle);
+  border-radius: 6px;
+}
+.selectionBar {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 13px 16px;
+  margin: 16px 0;
+  background: var(--surface);
+  justify-content: space-between;
+  scroll-margin-top: 90px;
+}
+.selectionBar .diffKey {
+  width: 100%;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.diffGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 365px), 1fr));
+  gap: 18px;
+}
+.diffCard {
+  padding: 15px;
+  min-width: 0;
+  gap: 9px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  box-shadow: 0 3px 9px var(--line);
+}
+.diffCard label {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  cursor: pointer;
+}
+.diffCard label strong {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.diffCard label input {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+}
+.diffCard .diffPair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: var(--nav);
+  border-radius: 7px;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.diffPair img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  min-width: 0;
+}
+.diffCard .actions {
+  margin-top: auto;
+}
+.diffCard summary {
+  cursor: pointer;
+  color: var(--primary);
+}
+.diffCard .riskText {
+  font-size: 12px;
+  color: var(--muted);
+  max-height: 84px;
+  overflow: auto;
+}
+.diffZoom,
+.decision {
+  max-height: 94dvh;
+  max-width: 95vw;
+  overflow: auto;
+  box-shadow: var(--shadow);
+}
+.decision {
+  width: 550px;
+}
+.diffZoom img {
+  max-width: 86vw;
+  width: min(78vh, 960px);
+  height: 72vh;
+  object-fit: contain;
+  background: var(--nav);
+  image-rendering: pixelated;
+}
+.receiptRows {
+  width: 100%;
+  overflow-wrap: anywhere;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.receiptRows .note {
+  margin: 0;
+}
+.receiptRows .note span {
+  flex: 1;
+  min-width: 130px;
+}
+@media (max-width: 760px) {
+  .sourceReview h1 {
+    font-size: 22px;
+  }
+  .diffGrid {
+    gap: 12px;
+  }
+  .selectionBar {
+    padding: 10px;
+  }
+  .selectionBar .actions button {
+    white-space: normal;
+  }
+  .diffZoom,
+  .decision {
+    padding: 13px;
+  }
+  .reviewBar,
+  .pageTools {
+    gap: 7px;
+  }
+}
+
+.queueTabs {
+  margin: 12px 0;
+}
+.queueTabs button,
+.maskFooter button {
+  font-size: 13px;
+  padding: 8px 10px;
+}
+.sourceReview button[aria-pressed="true"] {
+  background: var(--faint);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+.maskFooter:not(:empty) {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: grid;
+  gap: 7px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -4px 14px var(--line);
+  padding: 10px;
+}
+.maskFooter small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.maskFooter button {
+  flex: 1 0 auto;
+}
+.maskFooter .actions {
+  gap: 5px;
+}
+.crumb .row {
+  flex-shrink: 0;
+}
+.crumb .row button {
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .crumb:has(.row) {
+    height: auto;
+    min-height: 56px;
+    flex-wrap: wrap;
+  }
+  .crumb .row {
+    margin-left: auto;
+  }
+}
+
+.sourceCounts label.inline {
+  white-space: nowrap;
+}
+.sourceCounts label.inline select {
+  width: auto;
+}
+.resumeQueue {
+  margin: 14px 0;
+}
+.resumeQueue small {
+  color: var(--muted);
+}
+.decision {
+  overflow-wrap: anywhere;
+}
+.diffCard [aria-pressed="true"] {
+  font-weight: 700;
+}
+@media (min-width: 960px) and (min-height: 760px) {
+  .sourceReview .selectionBar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    box-shadow: var(--shadow);
+  }
+}

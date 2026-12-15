@@ -1018,7 +1018,7 @@ aside > .note {
   background: transparent;
   padding: 8px;
 }
-.instance button:first-child {
+.instance .instancePick {
   flex: 1;
   justify-content: start;
 }

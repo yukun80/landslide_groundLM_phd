@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import { api, pathOf, Sample, Instance, Notify, Settings } from "./api";
 import type { Runner } from "./Desk";
@@ -37,6 +38,8 @@ export function RefinementPanel({
   simulate,
   overlay,
   next,
+  footer,
+  previewKey,
 }: {
   s: Sample;
   selected?: number;
@@ -48,24 +51,17 @@ export function RefinementPanel({
   disabled: boolean;
   simulate: boolean;
   overlay: (rows: Suggestion[]) => void;
-  next: () => Promise<void>;
+  previewKey?: string;
+  next?: (action: "advance" | "skip") => Promise<void>;
+  footer: HTMLDivElement | null;
 }) {
   const [rows, setRows] = useState<Suggestion[]>([]);
   const [checked, check] = useState<number[]>([]);
   const [show, compare] = useState(true);
   const [loading, wait] = useState(false);
-  const [reviewer, sign] = useState(
-    () => sessionStorage.getItem("maskReviewer") || s.review.reviewer,
-  );
-  const [advance, auto] = useState(
-    () => sessionStorage.getItem("maskAdvance") === "yes",
-  );
   const key = s.refinement?.key || "";
   const url = pathOf(s);
-  const confirmed =
-    s.mask_confirmation?.revision === s.revision ||
-    s.mask_state === "confirmed" ||
-    ["valid_negative", "abstain_quality"].includes(s.triage_status);
+  const confirmed = s.mask_state === "confirmed";
   useEffect(() => {
     let active = true;
     check([]);
@@ -102,13 +98,35 @@ export function RefinementPanel({
     return (
       <section className="maskPanel">
         <b>掩膜已确认</b>
+        {s.mask_confirmation?.reviewer && (
+          <small>核对记录 · {s.mask_confirmation.reviewer}</small>
+        )}
         <small>更改标注后需重新核对。</small>
+        {s.mask_confirmation?.decision === "keep" && (
+          <button
+            disabled={disabled}
+            onClick={() => {
+              if (confirm("撤回本次确认，保留已保存的边界。继续吗？"))
+                run("撤回确认", async () => {
+                  update(
+                    await api<Sample>(
+                      url + "/withdraw-keep?version=" + s.version,
+                      "POST",
+                    ),
+                  );
+                  notify("已撤回确认，边界保持不变");
+                });
+            }}
+          >
+            撤回保留确认
+          </button>
+        )}
       </section>
     );
   if (s.triage_status !== "active" || s.review.status === "Rejected")
     return null;
   const available = rows.filter((r) => r.proposal).map((r) => r.instance_id);
-  const locked = loading || disabled;
+  const locked = loading || disabled || !!s.candidate;
   const canRun =
     !locked && !!s.working_instances.length && (config.sam || simulate);
   const change = { version: s.version, revision: s.revision };
@@ -124,22 +142,26 @@ export function RefinementPanel({
       notify("建议已保存，核对后再决定是否采用");
     });
   }
-  function confirmMask(accept: number[]) {
+  function confirmMask(accept: number[], advance = false) {
     run("确认掩膜", async () => {
-      const result = await api<Sample>(url + "/confirm-mask", "POST", {
-        ...change,
-        reviewer,
-        key,
-        accept,
-      });
-      sessionStorage.setItem("maskReviewer", reviewer.trim());
+      const result = await api<Sample>(
+        url +
+          "/confirm-mask" +
+          (previewKey ? "?preview_key=" + previewKey : ""),
+        "POST",
+        {
+          ...change,
+          key,
+          accept,
+        },
+      );
       update(result);
       notify(
         accept.length
           ? "已采用所选建议并确认整图，旧文字需复核"
           : "已保留当前标注并确认整图",
       );
-      if (advance) await next();
+      if (advance && next) await next("advance");
     });
   }
   return (
@@ -189,7 +211,10 @@ export function RefinementPanel({
               >
                 <input
                   type="checkbox"
-                  aria-label={"采用实例 " + row.instance_id}
+                  aria-label={
+                    "采用实例 " +
+                    s.instance_labels[row.instance_id]?.replace("#", "")
+                  }
                   disabled={!row.proposal || locked}
                   checked={checked.includes(row.instance_id)}
                   onChange={(e) =>
@@ -202,7 +227,8 @@ export function RefinementPanel({
                 />
                 <button onClick={() => pick(row.instance_id)}>
                   <b>
-                    #{row.instance_id} · {maskLabels[row.risk]}
+                    {s.instance_labels[row.instance_id]} ·{" "}
+                    {maskLabels[row.risk]}
                   </b>{" "}
                   {row.reason}
                   {row.after != null && (
@@ -230,50 +256,50 @@ export function RefinementPanel({
           </div>
         </>
       )}
-      <label>
-        掩膜核对人
-        <input
-          value={reviewer}
-          onChange={(e) => sign(e.target.value)}
-          placeholder="姓名或工号"
-          maxLength={80}
-        />
-      </label>
-      <label className="inline">
-        <input
-          type="checkbox"
-          checked={advance}
-          onChange={(e) => {
-            auto(e.target.checked);
-            sessionStorage.setItem(
-              "maskAdvance",
-              e.target.checked ? "yes" : "no",
-            );
-          }}
-        />
-        确认掩膜后进入下一张待核对图
-      </label>
-      {!!available.length && (
-        <button
-          className="primary"
-          disabled={locked || !reviewer.trim() || !checked.length}
-          onClick={() => confirmMask(checked)}
-        >
-          采用所选 {checked.length} 项并确认整图
-        </button>
-      )}
-      <button
-        disabled={
-          locked ||
-          !reviewer.trim() ||
-          !!checked.length ||
-          !!(s.original_missing && !s.working_instances.length)
-        }
-        onClick={() => confirmMask([])}
-      >
-        保留当前掩膜并确认
-      </button>
-      {disabled && <small>请先保存或取消当前编辑。</small>}
+      {footer &&
+        createPortal(
+          <>
+            {s.candidate ? (
+              <small>请先采用或取消候选，候选不会自动写入。</small>
+            ) : disabled ? (
+              <small>请先完成或取消当前操作。</small>
+            ) : !s.working_instances.length ? (
+              <small>无有效实例，请先补标或完成异常处置。</small>
+            ) : (
+              <small>
+                {checked.length
+                  ? "将采用所选 " + checked.length + " 项，其余保留"
+                  : "保留当前已保存的掩膜，不审核文字"}
+              </small>
+            )}
+            <div className="actions">
+              {next && (
+                <button
+                  disabled={disabled || loading || !!s.candidate}
+                  onClick={() => next("skip")}
+                >
+                  暂时跳过
+                </button>
+              )}
+              <button
+                disabled={locked || !s.working_instances.length}
+                onClick={() => confirmMask(checked)}
+              >
+                仅确认
+              </button>
+              {next && (
+                <button
+                  className="primary"
+                  disabled={locked || !s.working_instances.length}
+                  onClick={() => confirmMask(checked, true)}
+                >
+                  {checked.length ? "采用所选并下一张" : "确认并下一张"}
+                </button>
+              )}
+            </div>
+          </>,
+          footer,
+        )}
     </section>
   );
 }

@@ -12,28 +12,41 @@ from shapely.strtree import STRtree
 
 from backend import db
 from backend.core import rag_workshop as rag
-from backend.schemas import SourceDeclaration
+from backend.schemas import SourceDeclaration, operator_name
 
 
-def declare(declaration: SourceDeclaration) -> int:
-    d = declaration
+def declare(declaration: SourceDeclaration, source_id: str | None = None) -> int:
+    d = declaration.model_copy(update={"reviewer": operator_name(declaration.reviewer)})
     with db.connect() as con:
-        ids = [
-            row[0]
-            for row in con.execute(
-                "select id from catalog where source=? and split=? and geo=0 and substr(key,1,length(?))=?",
-                (d.source, d.split, d.prefix, d.prefix),
-            )
-        ]
+        rows = con.execute(
+            """select id,coalesce(json_extract(summary,'$.source_id'),'') from catalog
+               where source=? and split=? and geo=0 and substr(key,1,length(?))=?""",
+            (d.source, d.split, d.prefix, d.prefix),
+        ).fetchall()
+        if source_id is None and len({r[1] for r in rows}) > 1:
+            raise ValueError("同名来源不唯一，请从指定样本重新声明")
+        ids = [sid for sid, key in rows if source_id is None or key == source_id]
         if not ids:
             raise ValueError("没有匹配的无坐标样本，请核对来源与前缀")
-        con.execute(
-            "insert or replace into declarations values(?,?,?,?)",
-            (d.source, d.split, d.prefix, d.model_dump_json()),
+        key = source_id if source_id is not None else rows[0][1]
+        params = ("id:" + key if key else d.source, d.split, d.prefix)
+        existing = con.execute(
+            "select record from declarations where source=? and split=? and prefix=?",
+            params,
+        ).fetchone()
+        previous = (
+            SourceDeclaration.model_validate_json(existing[0]) if existing else None
         )
+        if d.same_basis(previous):
+            d = previous
+        else:
+            con.execute(
+                "insert or replace into declarations values(?,?,?,?)",
+                (*params, d.model_dump_json()),
+            )
     for sid in ids:
         s = db.get(sid)
-        if s.declaration == d:
+        if d.same_basis(s.declaration):
             continue
         s.declaration = d
         for state in s.hazard_states.values():

@@ -63,7 +63,7 @@ export function CohortOptions({ plans }: { plans: Cohort[] }) {
     <>
       {plans.map((c) => (
         <option key={c.cohort_id} value={c.cohort_id}>
-          {c.name} · 已核验 {c.reviewed} / {c.total}
+          {c.name} · 文字已核验 {c.reviewed} / {c.total}
         </option>
       ))}
     </>

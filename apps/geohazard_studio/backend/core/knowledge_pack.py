@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from backend import db
+from backend.core import numbering
 from backend.core import rag_workshop as rag
 from backend.core.annotations import current
 from backend.core.instance_engine import activate, source_signature, targets
@@ -107,6 +108,7 @@ def safe_cases(official: bool) -> tuple[list, dict]:
                     or s.source_signature != source_signature(s)
                     or not current(s, "rag_case_sync")
                     or s.derived["rag_case_sync"].key != cid
+                    or not numbering.case_matches(s, c)
                     or c.get("revision") != s.basis_revision
                     or c.get("based_on_mask_hash") != s.mask_revision_hash
                     or any(not current(s, k) for k in s.derived)

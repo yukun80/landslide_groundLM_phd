@@ -18,10 +18,28 @@ export type Instance = {
   confidence: number | null;
   replaced_from_raw: boolean;
 };
-export type Candidate = { candidate?: string; mask?: string; polygon?: Shape };
+export type FragmentPreview = {
+  minimum_area_px: number;
+  before: number;
+  retained: number;
+  removed_pixels: number;
+  protected: number;
+  preview_hash: string;
+  mask: string;
+  removed_mask?: string;
+};
+export type Candidate = {
+  candidate?: string;
+  mask?: string;
+  polygon?: Shape;
+  cleanup?: FragmentPreview;
+};
 export type EditAction = {
   action: string;
   instance_id?: number;
+  instance_ids?: number[];
+  fragment_min_area_px?: number;
+  preview_hash?: string;
   label?: string;
   polygon?: Shape;
   candidate?: string;
@@ -32,15 +50,22 @@ export type Finding = {
   answers?: Record<string, string>;
 };
 export type Sample = {
+  source_id?: string;
+  running?: boolean;
   mask_state?: string;
   refinement?: { key?: string; risk?: string };
-  mask_confirmation?: { revision?: number; reviewer?: string };
+  mask_confirmation?: {
+    decision?: string;
+    revision?: number;
+    reviewer?: string;
+  };
   original_missing?: boolean;
   drafting?: string;
   assessment?: Finding & { proposal?: Finding };
   manual_text?: boolean;
   hazard_type: string;
   hazard_types: string[];
+  protected_hazards?: string[];
   hazard_revision: number | null;
   image_flags: string[];
   historical_review?: {
@@ -58,6 +83,10 @@ export type Sample = {
   prompt_template_version: number;
   prompt_hash: string;
   working_instances: Instance[];
+  instance_labels: Record<number, string>;
+  label_points: Record<number, Point>;
+  legacy_numbers: boolean;
+  answer_numbers?: Record<number, number> | null;
   candidate: string;
   mask_revision_hash: string;
   version: number;
@@ -76,7 +105,12 @@ export type Sample = {
   osm_status: string;
   provider: string;
   replaced_from_raw: boolean;
-  declaration?: { region: string; reviewer: string };
+  declaration?: {
+    region: string;
+    prefix: string;
+    evidence: string;
+    reviewer: string;
+  };
   id: string;
   key: string;
   width: number;
@@ -163,6 +197,14 @@ export async function api<T = any>(
   return payload;
 }
 export const pathOf = (s: Sample) => "/samples/" + s.id;
+export const observationPath = (s: Sample, kind: "gis" | "som") =>
+  pathOf(s) +
+  "/" +
+  kind +
+  "?v=" +
+  s.version +
+  "&hazard=" +
+  encodeURIComponent(s.hazard_type);
 export const url = (s: Sample, layer: string, scale = 0) =>
   "/api" +
   pathOf(s) +

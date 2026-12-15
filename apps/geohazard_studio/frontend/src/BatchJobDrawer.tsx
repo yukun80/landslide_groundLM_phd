@@ -32,9 +32,15 @@ export function BatchJobDrawer({
   notify,
   close,
   initialJob,
+  currentCohort,
+  openSource,
+  openItem,
   viewJob,
 }: {
   initialJob: string;
+  currentCohort: string;
+  openSource: (cid?: string, job?: string, source?: string) => void;
+  openItem: (sid: string, item: import("./SourceReview").ReceiptItem) => void;
   viewJob: (id: string, masks?: boolean, cohort_id?: string) => void;
   config: Settings;
   notify: Notify;
@@ -76,7 +82,7 @@ export function BatchJobDrawer({
   const [text, load] = useState(""),
     [custom, toggle] = useState(false);
   const [scope, setScope] = useState("datasets"),
-    [cid, chooseCohort] = useState(""),
+    [cid, chooseCohort] = useState(currentCohort),
     [only, quality] = useState(false);
   const directories = scope === "datasets",
     check = scope === "check";
@@ -171,7 +177,7 @@ export function BatchJobDrawer({
     if (!id || busy) return;
     let active = true;
     const poll = () =>
-      api("/jobs/" + id)
+      api("/jobs/" + id + "?compact=true")
         .then((r) => {
           if (active) display(r);
         })
@@ -241,6 +247,21 @@ export function BatchJobDrawer({
           </button>
         </div>
         <div className="drawerContent">
+          <button
+            className="wide auditStart"
+            disabled={busy || lostCohort}
+            onClick={() =>
+              openSource(
+                scope === "cohort"
+                  ? cid
+                  : scope === "all_active"
+                    ? "*"
+                    : undefined,
+              )
+            }
+          >
+            按来源精修
+          </button>
           {initialJob && !jobs.length && <p>正在读取任务进度…</p>}
           {jobs.length > 0 && (
             <section ref={progressBox}>
@@ -259,6 +280,8 @@ export function BatchJobDrawer({
               {job && job.id === id && (
                 <JobProgress
                   job={job}
+                  openSource={openSource}
+                  openItem={openItem}
                   compatible={cohortCompatible(config)}
                   busy={busy}
                   offline={config.offline}

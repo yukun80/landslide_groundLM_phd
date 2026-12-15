@@ -52,6 +52,10 @@ type Props = {
   original: boolean;
   differences: import("./RefinementPanel").Suggestion[];
   candidate?: Candidate;
+  minimum: number;
+  candidateMask?: string;
+  checked: Set<number>;
+  onlyChecked: boolean;
   preview: (v?: Candidate) => void;
   edit: (a: EditAction) => void;
   notify: Notify;
@@ -152,6 +156,10 @@ export function MultiSourceCanvas({
   original,
   differences,
   candidate,
+  minimum,
+  candidateMask,
+  checked,
+  onlyChecked,
   preview,
   edit,
   notify,
@@ -192,7 +200,7 @@ export function MultiSourceCanvas({
   );
   const raw = useImage(original ? url(s, "original") : "", notify, true);
   const proposal = useImage(
-    candidate?.mask ? "data:image/png;base64," + candidate.mask : "",
+    candidateMask ? "data:image/png;base64," + candidateMask : "",
     notify,
     true,
   );
@@ -204,12 +212,22 @@ export function MultiSourceCanvas({
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
-    setDraft(!!poly.length);
+    setDraft(!!poly.length || !!vertex || (tool === "box" && !!drag));
     return () => setDraft(false);
-  }, [poly.length]);
+  }, [poly.length, !!vertex, tool, !!drag]);
+  const checking = checked.size > 0;
   useEffect(() => {
-    if (selected !== undefined) setTool("vertex");
-  }, [selected]);
+    if (checking) {
+      setTool("pan");
+      show(true);
+    } else if (selected !== undefined) setTool("vertex");
+  }, [selected, checking]);
+  useEffect(() => {
+    if (!candidate) {
+      prompt([]);
+      boxPrompt(undefined);
+    }
+  }, [candidate]);
   useEffect(() => {
     const el = canvas.current!,
       c = el.getContext("2d")!,
@@ -243,18 +261,25 @@ export function MultiSourceCanvas({
       }
     if (visible)
       for (const obj of s.working_instances) {
-        if (hidden.includes(obj.instance_id)) continue;
+        const marked = checked.has(obj.instance_id);
+        if (
+          !marked &&
+          ((checking && onlyChecked) || hidden.includes(obj.instance_id))
+        )
+          continue;
         const active = selected === obj.instance_id;
         const outline = active && vertex ? vertex.shape : obj.polygon;
         const path = polygon(outline);
-        c.fillStyle = c.strokeStyle = active
-          ? color("selected")
-          : config.hazards[obj.label]?.color || color("landslide");
-        c.globalAlpha = opacity / 100;
+        c.fillStyle = c.strokeStyle = marked
+          ? color("water")
+          : active
+            ? color("selected")
+            : config.hazards[obj.label]?.color || color("landslide");
+        c.globalAlpha = marked ? 0.6 : opacity / 100;
         c.fill(path, "evenodd");
         c.globalAlpha = 1;
         c.stroke(path);
-        if (active && tool === "vertex") {
+        if (active && tool === "vertex" && !checking) {
           for (const part of outline)
             for (const ring of part)
               for (const [x, y] of ring)
@@ -263,7 +288,7 @@ export function MultiSourceCanvas({
         const proposal = differences.find(
           (row) => row.instance_id === obj.instance_id,
         )?.proposal;
-        if (proposal && !vertex) {
+        if (proposal && !vertex && !checking && !candidate) {
           const proposed = polygon(proposal.polygon);
           c.save();
           const changes = new Path2D(path);
@@ -276,14 +301,36 @@ export function MultiSourceCanvas({
           c.fill(path, "evenodd");
           c.restore();
         }
-        const [x, y] = obj.bbox;
+        const [ax, ay] = s.label_points[obj.instance_id];
+        if (
+          marked &&
+          !active &&
+          checked.size > 10 &&
+          obj.area_px * ratio ** 2 < 120
+        ) {
+          c.save();
+          c.beginPath();
+          c.arc(ax, ay, 5 / ratio, 0, Math.PI * 2);
+          c.strokeStyle = "white";
+          c.lineWidth = 1.5 / ratio;
+          c.stroke();
+          c.restore();
+          continue;
+        }
+        const text = s.instance_labels[obj.instance_id];
+        c.save();
         c.font = "bold " + 13 / ratio + "px sans-serif";
         c.lineWidth = 3 / ratio;
         c.strokeStyle = color("nav");
-        c.strokeText("#" + obj.instance_id, x, y + 14 / ratio);
+        c.textAlign = "center";
+        c.textBaseline = "middle";
+        const pad = c.measureText(text).width / 2 + 2 / ratio;
+        const x = Math.min(w - pad, Math.max(pad, ax));
+        const y = Math.min(h - 9 / ratio, Math.max(9 / ratio, ay));
+        c.strokeText(text, x, y);
         c.fillStyle = "white";
-        c.fillText("#" + obj.instance_id, x, y + 14 / ratio);
-        c.lineWidth = 2 / ratio;
+        c.fillText(text, x, y);
+        c.restore();
       }
     if (raw) c.drawImage(raw, 0, 0);
     if (proposal) c.drawImage(proposal, 0, 0);
@@ -329,6 +376,8 @@ export function MultiSourceCanvas({
     swipe,
     split,
     hidden,
+    checked,
+    onlyChecked,
     selected,
     geo,
     overlays,
@@ -348,7 +397,7 @@ export function MultiSourceCanvas({
     boxPrompt(undefined);
     setPoly([]);
     setVertex(undefined);
-    preview(undefined);
+    if (!s.candidate || candidate?.polygon) preview(undefined);
   }
   function finish() {
     if (poly.length >= 3) {
@@ -357,13 +406,28 @@ export function MultiSourceCanvas({
     }
   }
   function predict(points: number[][], region?: number[]) {
+    if (!minimum) {
+      notify("请先填写有效的最小面积", true);
+      return;
+    }
     run("生成分割候选", async () => {
       const result = await api("/sam2/predict?simulate=" + simulate, "POST", {
         id: s.id,
+        version: s.version,
+        revision: s.revision,
+        fragment_min_area_px: minimum,
         points,
         box: region,
       });
-      preview({ candidate: result.candidate, mask: result.mask });
+      if (!result.cleanup) throw new Error("请重启工作台服务以启用候选过滤");
+      // 预测失败时保留上一次候选和它对应的提示，不把新点误标为已保护。
+      prompt(points);
+      boxPrompt(region);
+      preview({
+        candidate: result.candidate,
+        mask: result.mask,
+        cleanup: result.cleanup,
+      });
       notify(
         simulate ? "模拟候选已就绪" : "SAM-2 · " + result.predict_ms + " ms",
       );
@@ -382,7 +446,11 @@ export function MultiSourceCanvas({
     ];
   }
   function down(e: PointerEvent<HTMLCanvasElement>) {
-    if (busy) return;
+    if (busy || (checking && tool !== "pan")) return;
+    if (s.candidate && ["pos", "neg", "box"].includes(tool)) {
+      notify("请先采用或取消已有候选，再重新点框", true);
+      return;
+    }
     const [x, y] = point(e);
     e.currentTarget.setPointerCapture(e.pointerId);
     if (tool === "vertex") {
@@ -421,7 +489,6 @@ export function MultiSourceCanvas({
     } else if (tool === "poly") setPoly([...poly, [x, y]]);
     else {
       const next = [...clicks, [x, y, tool === "pos" ? 1 : 0]];
-      prompt(next);
       predict(next, box);
     }
   }
@@ -460,7 +527,6 @@ export function MultiSourceCanvas({
           Math.max(y, drag[1]),
         ];
       if (region[2] - region[0] > 1 && region[3] - region[1] > 1) {
-        boxPrompt(region);
         predict(clicks, region);
       }
     }
@@ -471,6 +537,7 @@ export function MultiSourceCanvas({
     const key = (e: KeyboardEvent) => {
       if (
         busy ||
+        checking ||
         ["INPUT", "TEXTAREA", "SELECT"].includes(
           (e.target as HTMLElement).tagName,
         )
@@ -526,7 +593,11 @@ export function MultiSourceCanvas({
         {geo?.vectors.length > 0 && (
           <button onClick={() => overlay(!overlays)}>矢量</button>
         )}
-        <button title="显示或隐藏掩码" onClick={() => show(!visible)}>
+        <button
+          title="显示或隐藏掩码"
+          disabled={checking}
+          onClick={() => show(!visible)}
+        >
           {visible ? <Eye /> : <EyeOff />}
         </button>
         <input
@@ -557,7 +628,7 @@ export function MultiSourceCanvas({
               title={title}
               aria-label={title}
               className={k === tool ? "on" : ""}
-              disabled={!!busy}
+              disabled={!!busy || (checking && k !== "pan")}
               onClick={() => {
                 if (k === "poly" || tool === "poly") reset();
                 setTool(k);
@@ -579,7 +650,11 @@ export function MultiSourceCanvas({
           >
             <ScanLine />
           </button>
-          <button title="清空提示" onClick={reset}>
+          <button
+            title="清空提示"
+            disabled={!!busy || checking}
+            onClick={reset}
+          >
             <X />
           </button>
         </div>

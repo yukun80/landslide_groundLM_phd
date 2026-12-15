@@ -11,7 +11,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend import db
-from backend.core import local_runtime
+from backend.core import local_runtime, numbering
 from backend.core.instance_engine import (
     extract,
     finish_edit,
@@ -21,7 +21,7 @@ from backend.core.instance_engine import (
 from backend.core.quality_triage import pending_mask
 from backend.core.raster_engine import instance_pixels, observed
 from backend.core.sam2_service import sam
-from backend.schemas import Instance, Prompt, SampleRecord
+from backend.schemas import Instance, Prompt, SampleRecord, operator_name
 from backend.settings import WORK, digest, profile, write_bytes
 
 
@@ -39,7 +39,7 @@ class Decision(BaseModel):
     revision: int
     key: str = Field("", pattern="^([0-9a-f]{64})?$")
     accept: list[int] = Field(default_factory=list)
-    reviewer: str = Field(min_length=1, max_length=80)
+    reviewer: str = Field(default="", max_length=80)
 
 
 def identity(simulate: bool) -> str:
@@ -58,6 +58,9 @@ def identity(simulate: bool) -> str:
 def check(s, request):
     if (s.version, s.revision) != (request.version, request.revision):
         raise ValueError("记录已变化，请刷新后再核对")
+    # 显式保留只记录对当前掩膜的确认，未采用的候选必须原样保留。
+    if s.candidate and (isinstance(request, Request) or request.accept):
+        raise ValueError("请先采用或取消已有交互候选")
     if db.mask_state(s) in ("blocked", "confirmed") or pending_mask(s):
         raise ValueError("当前图像已确认、未完成处置或缺失掩膜")
     if source_signature(s) != s.source_signature:
@@ -88,12 +91,45 @@ def cached(s: SampleRecord):
     if digest(data) != key:
         raise ValueError("精修缓存损坏，请重新生成")
     result = json.loads(data)
-    if (result["id"], result["revision"], result["source"]) != (
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("items"), list)
+        or not result["items"]
+    ):
+        raise ValueError("精修缓存缺少实例")
+    if not result.get("model") or result["model"] != s.refinement.get("model"):
+        raise ValueError("精修模型记录不一致")
+    if (result.get("id"), result.get("revision"), result.get("source")) != (
         s.id,
         s.revision,
         s.source_signature,
     ):
         raise ValueError("精修建议已过期")
+    objects = {o.instance_id: o for o in s.working_instances}
+    seen = set()
+    for row in result["items"]:
+        if not isinstance(row, dict) or type(row.get("instance_id")) is not int:
+            raise ValueError("精修缓存缺少实例编号")
+        n = row["instance_id"]
+        if n not in objects or n in seen or row.get("label") != objects[n].label:
+            raise ValueError("精修缓存实例重复或类别错误")
+        seen.add(n)
+        if row.get("risk") not in ("high", "medium", "low") or not isinstance(
+            row.get("reason"), str
+        ):
+            raise ValueError("精修缓存缺少风险或判定信息")
+        if row.get("proposal") is not None:
+            proposal = Instance.model_validate(row["proposal"])
+            if (
+                proposal.instance_id != n
+                or proposal.label != objects[n].label
+                or proposal.source != "sam2"
+                or not proposal.polygon
+                or proposal.area_px <= 0
+            ):
+                raise ValueError("精修缓存不匹配原实例")
+        elif not row["reason"]:
+            raise ValueError("精修缓存缺少建议及原因")
     return result
 
 
@@ -105,7 +141,9 @@ def decision(s, model):
         return "manual"
     if s.refinement.get("model") == model and s.refinement.get("complete"):
         try:
-            if source_signature(s) == s.source_signature and cached(s):
+            if source_signature(s) == s.source_signature and {
+                o.instance_id for o in eligible_instances(s)
+            } <= {r["instance_id"] for r in cached(s).get("items", [])}:
                 return "reused"
         except (OSError, ValueError):
             pass
@@ -239,7 +277,7 @@ def suggest(s, obj, binary, occupied, valid, method="points", simulate=False):
             "proposal": new.model_dump() if overlap < 1 else None,
             "reason": "未改变" if overlap == 1 else "、".join(warnings),
         }
-    return {**row, "reason": reason}
+    return {**row, "reason": reason, "conflict": reason.startswith("与其他标注重叠")}
 
 
 def generate(s, request: Request, job=""):
@@ -274,7 +312,9 @@ def generate(s, request: Request, job=""):
         other_ids = np.unique(owner[pixels])
         for other_id in other_ids[other_ids > 0]:
             for conflict in [row, rows[int(other_id)]]:
-                conflict.update(risk="high", reason="建议间重叠，请分别核对")
+                conflict.update(
+                    risk="high", reason="建议间重叠，请分别核对", conflict=True
+                )
         owner[pixels] = row["instance_id"]
     levels = ["high", "medium", "low"]
     risk = min((r["risk"] for r in rows.values()), key=levels.index)
@@ -315,21 +355,14 @@ def step(s, job, simulate):
         raise
 
 
-def confirm(s, change: Decision):
-    check(s, change)
-    if s.refinement.get("key", "") != change.key:
-        raise ValueError("精修建议已变化，请刷新核对")
-    selected = set(change.accept)
-    previous = s.refinement.copy()
-    before = {v.hazard_type: v.mask_revision_hash for v in variants(s)}
+def replacements(s, selected, report):
+    """预览和逐图落盘共用相同的合并、保留区和实例保护检查。"""
+    previous = s.refinement
     if selected:
-        report = cached(s)
         if not report or report["model"] != previous["model"]:
             raise ValueError("请重新生成精修建议")
-        if report["model"] == "simulation":
-            if not profile:
-                raise ValueError("测试建议仅限隔离测试")
-            s.simulated = True
+        if report["model"] == "simulation" and not profile:
+            raise ValueError("测试建议仅限隔离测试")
         choices = {
             row["instance_id"]: Instance.model_validate(row["proposal"])
             for row in report["items"]
@@ -345,6 +378,8 @@ def confirm(s, change: Decision):
             if obj.instance_id not in selected:
                 continue
             proposed = choices[obj.instance_id]
+            if proposed.instance_id != obj.instance_id or proposed.source != "sam2":
+                raise ValueError("实例编号或建议来源异常")
             pixels = instance_pixels(s, [proposed])
             if (
                 obj.label != proposed.label
@@ -352,26 +387,53 @@ def confirm(s, change: Decision):
                 or (pixels & occupied).any()
             ):
                 raise ValueError("候选冲突，请减少勾选或手动调整")
+            if proposed.area_px != int(pixels.sum()) or np.array_equal(
+                pixels, instance_pixels(s, [obj])
+            ):
+                raise ValueError("建议面积错误或无实际变化")
             occupied |= pixels
+        return choices
+    return {}
+
+
+def confirm(s, change: Decision, *, batch_detail=None, receipt=None):
+    check(s, change)
+    if s.refinement.get("key", "") != change.key:
+        raise ValueError("精修建议已变化，请刷新核对")
+    selected = set(change.accept)
+    previous = s.refinement.copy()
+    labels = numbering.labels(s)
+    before = {v.hazard_type: v.mask_revision_hash for v in variants(s)}
+    if selected:
+        choices = replacements(s, selected, cached(s))
+        references = numbering.old_references(s)
+        if previous["model"] == "simulation":
+            s.simulated = True
         s.working_instances = [
             choices[o.instance_id] if o.instance_id in selected else o
             for o in s.working_instances
         ]
-        finish_edit(s, "refine")
+        finish_edit(s, "refine", references)
     s.mask_confirmation = {
         "revision": s.revision,
-        "reviewer": change.reviewer,
+        "reviewer": operator_name(change.reviewer),
         "confirmed_at": datetime.now(UTC).isoformat(),
         "decision": "refine" if selected else "keep",
         "instances": sorted(selected),
         "model": previous.get("model", ""),
     }
     s.refinement = {}
+    if source_signature(s) != s.source_signature:
+        raise ValueError("源文件在确认时变化，请重新核对")
     db.save(
         s,
         "mask" if selected else "mask_confirm",
         {
             **s.mask_confirmation,
+            "after_version": s.version + 1,
+            "prior_suggestion": previous if not selected else {},
+            "selected_labels": [labels[i] for i in sorted(selected)],
+            **(batch_detail or {}),
             "action": "refine" if selected else "keep",
             "affected_hazards": [
                 v.hazard_type
@@ -380,7 +442,43 @@ def confirm(s, change: Decision):
             ],
             "previous": before,
             "key": change.key,
-            "editor": change.reviewer,
+            "editor": operator_name(change.reviewer),
+        },
+        receipt=receipt,
+    )
+    return s
+
+
+def withdraw_keep(s, version):
+    if (
+        s.version != version
+        or s.mask_confirmation.get("decision") != "keep"
+        or s.mask_confirmation.get("revision") != s.revision
+        or source_signature(s) != s.source_signature
+    ):
+        raise ValueError("当前掩膜或源文件已变化，不能撤回确认")
+    last = db.audit(s.id)[-1]
+    detail = last["detail"]
+    if (
+        last["action"] != "mask_confirm"
+        or detail.get("after_version") != version
+        or detail.get("confirmed_at") != s.mask_confirmation["confirmed_at"]
+    ):
+        raise ValueError("有后续操作或缺少历史依据，不能撤回确认")
+    s.mask_confirmation = {}
+    s.refinement = detail.get("prior_suggestion", {})
+    try:
+        cached(s)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        s.refinement = {}
+    db.save(
+        s,
+        "mask_unconfirm",
+        {
+            "job": detail.get("job"),
+            "seq": detail.get("seq"),
+            "action": "withdraw_keep",
+            "reviewer": operator_name(""),
         },
     )
     return s

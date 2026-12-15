@@ -37,12 +37,39 @@ export function Sources({
     hazard_type: "landslide",
     region: "",
     evidence: "",
-    reviewer: "",
+    declaredBy: "",
+    attested: false,
+    originalBasis: "",
     prefix: "",
     class_map: "{}",
     modalities: "{}",
     thresholds: "{}",
   };
+  const scopeFields = [
+    "name",
+    "root",
+    "split",
+    "split_mode",
+    "rgb_glob",
+    "split_manifest",
+    "review_manifest",
+    "ratios",
+    "seed",
+    "preserve_train",
+  ] as const;
+  function declarationBasis(
+    data: typeof blank,
+    region: string,
+    evidence: string,
+    prefix: string,
+  ) {
+    return JSON.stringify([
+      ...scopeFields.map((k) => data[k]),
+      region,
+      evidence,
+      prefix,
+    ]);
+  }
   const [form, set] = useState(blank),
     [result, show] = useState<Preview>(),
     [busy, wait] = useState(false),
@@ -56,7 +83,10 @@ export function Sources({
   const [dirty, markDirty] = useState(false);
   function change(p: Partial<typeof blank>) {
     markDirty(true);
-    set({ ...form, ...p });
+    const basisChanged = [...scopeFields, "region", "evidence", "prefix"].some(
+      (k) => k in p,
+    );
+    set({ ...form, ...p, ...(basisChanged ? { attested: false } : {}) });
     show(undefined);
   }
   function input(k: keyof typeof blank, title: string, placeholder = "") {
@@ -77,7 +107,17 @@ export function Sources({
     set({
       ...blank,
       ...r,
-      ...r.declaration,
+      declaredBy: r.declaration?.reviewer || "",
+      originalBasis: r.declaration
+        ? declarationBasis(
+            r,
+            r.declaration.region,
+            r.declaration.evidence,
+            r.declaration.prefix,
+          )
+        : "",
+      evidence: r.declaration?.evidence || "",
+      prefix: r.declaration?.prefix || "",
       region: r.declaration?.region || "",
       modalities: JSON.stringify(r.modalities),
       class_map: JSON.stringify(r.class_map),
@@ -99,7 +139,6 @@ export function Sources({
         mask_pattern,
         region,
         evidence,
-        reviewer,
         prefix,
       } = form;
       const url = "/sources/" + id;
@@ -112,6 +151,23 @@ export function Sources({
         notify("已移除登记");
         return;
       }
+      const unchanged =
+        form.originalBasis === declarationBasis(form, region, evidence, prefix);
+      if (
+        action !== "preview" &&
+        !unchanged &&
+        (region || evidence || prefix || form.originalBasis || form.attested) &&
+        !form.attested
+      )
+        throw new Error("请核实来源区域及隔离证明后明确确认声明变更");
+      if (form.attested && region && !evidence.trim())
+        throw new Error("请填写隔离证明依据");
+      if (
+        form.attested &&
+        !region.trim() &&
+        (!form.originalBasis || evidence.trim() || prefix.trim())
+      )
+        throw new Error("请填写来源区域");
       const payload = {
         name,
         root,
@@ -130,17 +186,17 @@ export function Sources({
         class_map: no_mask ? {} : JSON.parse(form.class_map),
         modalities: JSON.parse(form.modalities),
         thresholds: JSON.parse(form.thresholds),
-        declaration: region
-          ? {
-              source: name,
-              split,
-              region,
-              evidence,
-              reviewer,
-              prefix,
-              confirmed: true,
-            }
-          : null,
+        declaration:
+          (unchanged || form.attested) && region
+            ? {
+                source: name,
+                split,
+                region,
+                evidence,
+                prefix,
+                confirmed: true,
+              }
+            : null,
       };
       if (action === "preview") {
         show(await api("/sources/preview", "POST", payload));
@@ -386,9 +442,22 @@ export function Sources({
               )}
               {input("region", "确认来源区域（可选）")}
               {input("evidence", "核查依据")}
-              {input("reviewer", "确认人")}
+              {form.declaredBy && <small>原声明人 · {form.declaredBy}</small>}
               {input("prefix", "适用文件前缀")}
             </div>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={form.attested}
+                onChange={(e) => change({ attested: e.target.checked })}
+              />
+              {form.originalBasis && !form.region
+                ? "确认移除此登记的区域声明"
+                : "确认已核实来源区域、适用范围和隔离证明"}
+            </label>
+            <small>
+              仅用于后续导入。已入库图片的声明请在空间与研判中单独核实。
+            </small>
           </details>
         </fieldset>
         <div className="actions">

@@ -89,6 +89,23 @@ def check_view(z, row):
             if key == "mean":
                 errors.append(error)
     facts = sample.atomic_facts
+    if "instance_numbering" in row:
+        mapping = row["instance_numbering"]
+        ids = [o["id"] for o in facts.instances]
+        require(
+            len(ids) == len(set(ids)) == len(mapping)
+            and set(mapping) == {str(i) for i in ids}
+            and len(set(mapping.values())) == len(mapping),
+            "实例编号对应关系异常",
+        )
+        if row.get("instances"):
+            objects = json.loads(z.read(row["instances"]))
+            require(
+                [o["instance_id"] for o in objects] == ids, "实例文件与统计编号不符"
+            )
+        task = sample.tasks["T3"]
+        for condition in [task, *task.get("conditions", [])]:
+            require(set(condition["target_ids"]) <= set(ids), "条件分割引用未知编号")
     require(set(facts.physical) <= set(sample.raw), "观测事实超出已有模态")
     if "InSAR" not in sample.raw:
         require("insar_mean" not in str(facts), "缺少形变观测")

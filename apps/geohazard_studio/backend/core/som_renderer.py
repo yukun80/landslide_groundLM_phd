@@ -2,8 +2,8 @@ import io
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from shapely.geometry import Polygon
 
+from backend.core import numbering
 from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import extract
 from backend.core.raster_engine import diverging, mask, render
@@ -11,13 +11,16 @@ from backend.schemas import SampleRecord
 from backend.settings import WORK, digest, write_bytes
 
 
-def panel(sample: SampleRecord, scale: int = 0) -> bytes:
+def panel(sample: SampleRecord, scale: int = 0, *, rebuild: bool = False) -> bytes:
     color = require(sample.hazard_type)["color"]
+    # 旧图沿用原缓存。断号修复后，即便掩膜不变也不能复用旧图。
+    mapping = numbering.mapping(sample)
+    version = "v3" if all(i == n for i, n in mapping.items()) else "v4"
     key = digest(
-        f"v3:{color}:{sample.unit_id}:{sample.mask_revision_hash}:{sample.basis_revision}:{sample.layers}:{scale}"
+        f"{version}:{color}:{sample.unit_id}:{sample.mask_revision_hash}:{sample.basis_revision}:{sample.layers}:{scale}"
     )
     file = WORK / "cache" / f"som-{key}.png"
-    if file.exists():
+    if not rebuild and file.exists():
         return file.read_bytes()
     views = ["RGB"] + [m for m in sample.available_modalities if m != "RGB"]
     tile = 512
@@ -30,7 +33,7 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
     except OSError:
         label = ImageFont.load_default(size=15)
     instances = (
-        sample.target_instances
+        numbering.targets(sample)
         if sample.mask_revision_hash
         else extract(mask(sample), "raw")
     )
@@ -69,13 +72,9 @@ def panel(sample: SampleRecord, scale: int = 0) -> bytes:
                         fill=color,
                         width=2,
                     )
-            main = max(
-                (Polygon(poly[0], poly[1:]) for poly in obj.polygon),
-                key=lambda p: p.area,
-            )
-            anchor = main.representative_point()
+            ax, ay = numbering.anchor(obj)
             draw.text(
-                project((anchor.x - 0.5, anchor.y - 0.5)),
+                project((ax - 0.5, ay - 0.5)),
                 str(obj.instance_id),
                 font=label,
                 anchor="mm",

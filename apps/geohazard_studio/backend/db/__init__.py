@@ -5,10 +5,17 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
+from backend.core import numbering
 from backend.core import quality_triage as qc
-from backend.core.instance_engine import apply_edit, initial, snapshot, targets
+from backend.core.instance_engine import (
+    apply_edit,
+    initial,
+    snapshot,
+    source_signature,
+    targets,
+)
 from backend.core.mask_quality import prioritize
-from backend.schemas import Edit, SampleRecord, SourceDeclaration
+from backend.schemas import Edit, SampleRecord, SourceDeclaration, operator_name
 from backend.settings import WORK, profile
 
 DB = WORK / "database/studio.sqlite"
@@ -424,7 +431,20 @@ def records(job: str = "") -> list[SampleRecord]:
         ]
 
 
-def save(sample: SampleRecord, action: str, detail: dict) -> bool:
+def running(sid: str, con=None, except_job="") -> bool:
+    if con is None:
+        with connect() as conn:
+            return running(sid, conn, except_job=except_job)
+    return bool(
+        con.execute(
+            """select 1 from batch_job_items i join batch_jobs j on j.id=i.job
+           where i.sid=? and i.stage<4 and i.error='' and j.state='running' and j.id!=? limit 1""",
+            (sid, except_job),
+        ).fetchone()
+    )
+
+
+def save(sample: SampleRecord, action: str, detail: dict, *, receipt=None) -> bool:
     s = sample
     if action == "import":
         if not s.mask_revision_hash:
@@ -435,11 +455,24 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
     prioritize(s)
     with connect() as con:
         con.execute("BEGIN IMMEDIATE")
+        cleanup = action == "mask" and (
+            detail.get("action") == "delete_many" or "candidate_filter" in detail
+        )
+        confirming = (
+            action == "mask_confirm" or action == "mask" and bool(s.mask_confirmation)
+        )
+        if (
+            action in ("observe", "mask_unconfirm") or cleanup or confirming
+        ) and running(s.id, con, detail.get("job", "") if confirming else ""):
+            raise ValueError("该图正在处理，请稍后重试")
+        if cleanup and source_signature(s) != s.source_signature:
+            raise ValueError("源文件已变化，请重新核对")
         if action == "import":
             if not s.footprint:
                 row = con.execute(
-                    "select record from declarations where source=? and split=? and substr(?,1,length(prefix))=prefix order by length(prefix) desc limit 1",
-                    (s.source, s.split, s.key),
+                    """select record from declarations where source=? and split=?
+                       and substr(?,1,length(prefix))=prefix order by length(prefix) desc limit 1""",
+                    ("id:" + s.source_id if s.source_id else s.source, s.split, s.key),
                 ).fetchone()
                 if row:
                     s.declaration = SourceDeclaration.model_validate_json(row[0])
@@ -463,7 +496,7 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
                     (s.id, s.revision, snapshot(s)),
                 )
         index(con, s)
-        if action == "mask" and not s.mask_confirmation:
+        if action in ("mask", "mask_unconfirm") and not s.mask_confirmation:
             pause_text(con, s.id)
         con.execute(
             "INSERT INTO audit VALUES (?,?,?,?)",
@@ -476,6 +509,8 @@ def save(sample: SampleRecord, action: str, detail: dict) -> bool:
                 ),
             ),
         )
+        if receipt is not None:
+            receipt(con, s)
     return True
 
 
@@ -490,6 +525,8 @@ def pause_text(con: sqlite3.Connection, sid: str):
 
 
 def edit(s: SampleRecord, change: Edit) -> SampleRecord:
+    if change.version is not None and change.version != s.version:
+        raise ValueError("记录已更新，不能覆盖后续编辑")
     state = None
     if change.action in ("undo", "redo", "restore"):
         stack = {"undo": s.undo, "redo": s.redo, "restore": [-1]}[change.action]
@@ -512,8 +549,22 @@ def edit(s: SampleRecord, change: Edit) -> SampleRecord:
             },
         }
 
+    # 旧样本首次分配新实例时才查本图历史，删除或撤销后不复用已有编号。
+    if s.highest_instance_id is None and change.action in ("append", "replace"):
+        with connect() as con:
+            s.highest_instance_id = con.execute(
+                """SELECT coalesce(max(json_extract(i.value,'$.instance_id')),0)
+                FROM revisions r, json_each(r.snapshot,'$.instances') i WHERE r.sid=?""",
+                (s.id,),
+            ).fetchone()[0]
     previous = masks()
-    apply_edit(s, change, state)
+    label = (
+        numbering.labels(s).get(change.instance_id)
+        if change.instance_id is not None
+        else None
+    )
+    count = len(s.working_instances)
+    detail = apply_edit(s, change, state)
     latest = masks()
     affected = sorted(
         k for k in previous.keys() | latest.keys() if previous.get(k) != latest.get(k)
@@ -525,8 +576,12 @@ def edit(s: SampleRecord, change: Edit) -> SampleRecord:
             "action": change.action,
             "affected_hazards": affected,
             "instance_id": change.instance_id,
+            "previous_label": label,
+            **detail,
+            "before_count": count,
+            "after_count": len(s.working_instances),
             "revision": s.revision,
-            "editor": change.editor,
+            "editor": operator_name(change.editor),
             "previous_hash": before,
             "mask_revision_hash": s.mask_revision_hash,
             "replaced_from_raw": s.replaced_from_raw,
@@ -546,9 +601,12 @@ def audit(sample_id: str) -> list[dict]:
         ]
 
 
-def page(
-    page: int,
-    page_size: int,
+SOURCE_KEY = """case when coalesce(json_extract(summary,'$.source_id'),'')!=''
+    then 'id:'||json_extract(summary,'$.source_id') else 'name:'||source end"""
+
+
+def _selection(
+    con,
     source: str = "",
     status: str = "",
     layer: str = "",
@@ -564,9 +622,24 @@ def page(
     cohort_id: str = "",
     drafting: str = "",
     mask_filter: str = "",
-) -> dict:
+    source_key: str = "",
+    selected_ids: list[str] | None = None,
+    all_active: bool = False,
+):
     clauses = []
     params = []
+    if cohort_id:
+        active_cohort(con, cohort_id)
+    if source_key:
+        clauses.append(SOURCE_KEY + "=?")
+        params.append(source_key)
+    if selected_ids is not None:
+        clauses.append("id in (select value from json_each(?))")
+        params.append(json.dumps(selected_ids))
+    if all_active:
+        clauses.append(
+            "json_extract(summary,'$.triage_status') not in ('quarantined','excluded_invalid') and status!='Rejected'"
+        )
     for column, value in (("source", source), ("status", status), ("split", split)):
         if value:
             clauses.append(column + "=?")
@@ -630,18 +703,62 @@ def page(
     order = "priority,id" if sort == "risk" else "rowid"
     if sort == "mask":
         order = f"CASE {state} WHEN 'high' THEN 0 WHEN 'failed' THEN 1 WHEN 'manual' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 WHEN 'new' THEN 5 ELSE 6 END,priority,id"
-    with connect() as con:
-        if old_template:
-            from backend.core.prompt_templates import outdated_filter
+    if old_template:
+        from backend.core.prompt_templates import outdated_filter
 
-            con.create_function("outdated", 1, outdated_filter())
-        if drafting:
-            con.create_function(
-                "draft_state", 1, lambda record: draft_state(json.loads(record))
-            )
+        con.create_function("outdated", 1, outdated_filter())
+    if drafting:
+        con.create_function(
+            "draft_state", 1, lambda record: draft_state(json.loads(record))
+        )
+    return where, params, order, in_progress
+
+
+def mask_order(con, **filters):
+    where, params, order, _ = _selection(con, **filters)
+    return [
+        tuple(r)
+        for r in con.execute(
+            "select id,json_extract(summary,'$.mask_state')"
+            + where
+            + " order by "
+            + order,
+            params,
+        )
+    ]
+
+
+def selected_rows(con, **filters):
+    where, params, order, _ = _selection(con, **filters)
+    return con.execute("SELECT id,summary" + where + " order by " + order, params)
+
+
+def page(
+    page: int,
+    page_size: int,
+    source: str = "",
+    status: str = "",
+    layer: str = "",
+    area: str = "",
+    quality: str = "",
+    q: str = "",
+    sort: str = "risk",
+    job: str = "",
+    split: str = "",
+    triage: str = "",
+    hazard: str = "",
+    old_template: bool = False,
+    cohort_id: str = "",
+    drafting: str = "",
+    mask_filter: str = "",
+    source_key: str = "",
+) -> dict:
+    filters = locals().copy()
+    filters.pop("page")
+    filters.pop("page_size")
+    with connect() as con:
         con.execute("begin")
-        if cohort_id:
-            active_cohort(con, cohort_id)
+        where, params, order, in_progress = _selection(con, **filters)
         counts = dict(
             con.execute(
                 """SELECT count(*) total,count(*) FILTER (WHERE status IN ('Approved','Abstain')) passed,
@@ -658,6 +775,21 @@ def page(
             if cohort_id
             else con.execute("select source,count(*) from catalog group by source")
         )
+        groups = [
+            dict(row)
+            for row in con.execute(
+                "select "
+                + SOURCE_KEY
+                + " as key, coalesce((select name from sources where sources.id=json_extract(summary,'$.source_id')),source) as name,count(*) total from catalog"
+                + (
+                    " where id in (select sid from cohort_members where cohort_id=?)"
+                    if cohort_id
+                    else ""
+                )
+                + " group by 1 order by name,1",
+                (cohort_id,) if cohort_id else (),
+            )
+        ]
         items = []
         for summary, running in con.execute(
             "select summary,"
@@ -684,6 +816,7 @@ def page(
         "items": items,
         "counts": counts,
         "sources": sources,
+        "source_groups": groups,
         "total": counts["total"],
     }
 
@@ -732,7 +865,7 @@ def decide_many(decision: qc.Decision) -> dict:
                         {
                             "previous": before,
                             "status": s.triage_status,
-                            "reviewer": decision.reviewer,
+                            "reviewer": operator_name(decision.reviewer),
                             "reason": s.quality_reason,
                         },
                         ensure_ascii=False,

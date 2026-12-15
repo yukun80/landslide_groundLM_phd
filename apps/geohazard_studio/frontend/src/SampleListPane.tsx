@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { LazyImage, Paging, SourceGroup, sourceName } from "./Paging";
 import {
   ArrowUpRight,
   Plus,
@@ -44,6 +46,8 @@ export const emptyFilters = {
 export type Filters = typeof emptyFilters;
 export type Page = {
   items: Sample[];
+  source_groups?: SourceGroup[];
+  page_size?: number;
   sources: Record<string, number>;
   counts: Record<string, number>;
   page: number;
@@ -51,6 +55,9 @@ export type Page = {
 };
 export function SampleListPane({
   filters,
+  size,
+  resize,
+  refine,
   cohorts,
   hazards,
   change,
@@ -62,6 +69,9 @@ export function SampleListPane({
   start,
 }: {
   filters: Filters;
+  size: number;
+  resize: (n: number) => void;
+  refine: (ids: string[]) => void;
   cohorts: Cohort[];
   hazards: Record<string, Hazard>;
   change: (k: keyof Filters, v: string) => void;
@@ -72,6 +82,10 @@ export function SampleListPane({
   reload: () => void;
   start: () => void;
 }) {
+  const [choices, setChoices] = useState<{ page: Page; ids: string[] }>();
+  const selected = choices?.page === result ? choices.ids : [];
+  const pick = (ids: string[]) => setChoices({ page: result, ids });
+  const groups = result.source_groups || [];
   const cohort = cohorts.find((c) => c.cohort_id === filters.cohort_id);
   const { items, counts, page } = result,
     total = Object.values(result.sources).reduce((a, b) => a + b, 0),
@@ -161,13 +175,16 @@ export function SampleListPane({
       </div>
       <div className="bar">
         <div className="tabs">
-          {["", ...Object.keys(result.sources)].map((k) => (
+          <button className={!source ? "on" : ""} onClick={() => choose("")}>
+            全部来源 <span>{total}</span>
+          </button>
+          {groups.map((g) => (
             <button
-              className={k === source ? "on" : ""}
-              key={k}
-              onClick={() => choose(k)}
+              key={g.key}
+              className={g.key === source ? "on" : ""}
+              onClick={() => choose(g.key)}
             >
-              {k || "全部来源"} <span>{k ? result.sources[k] : total}</span>
+              {sourceName(g, groups)} <span>{g.total}</span>
             </button>
           ))}
         </div>
@@ -305,73 +322,115 @@ export function SampleListPane({
         </label>
         <small>共 {counts.total} 例</small>
       </div>
+      <div className="reviewBar">
+        <Paging
+          page={page}
+          size={size}
+          total={counts.total}
+          turn={turn}
+          resize={resize}
+          selected={selected.length}
+        />
+        <div className="actions">
+          <button
+            disabled={!items.length}
+            onClick={() =>
+              pick(
+                selected.length === items.length ? [] : items.map((s) => s.id),
+              )
+            }
+          >
+            {selected.length && selected.length === items.length
+              ? "取消本页全选"
+              : "本页全选"}
+          </button>
+          <button className="primary" onClick={() => refine(selected)}>
+            按来源精修
+            {selected.length ? " · 已选 " + selected.length + " 张" : ""}
+          </button>
+        </div>
+      </div>
       <div className="gallery">
         {items.map((s) => (
-          <button className="tile" key={s.id} onClick={() => open(s)}>
-            <div className="photo">
-              {s.quality_metrics?.readable === false ? (
-                <span className="blank">文件不可用</span>
-              ) : (
-                <img
-                  src={"/api/samples/" + s.id + "/thumbnail"}
-                  loading="lazy"
-                  alt={s.key}
-                />
-              )}
-              {s.warnings.some((k) => k.includes("无对比度")) && (
-                <span className="blank">
-                  <AlertCircle />
-                  影像无对比度 · 待核验
+          <div className="pickTile" key={s.id}>
+            <input
+              type="checkbox"
+              aria-label={"勾选 " + s.key}
+              checked={selected.includes(s.id)}
+              onChange={(e) =>
+                pick(
+                  e.target.checked
+                    ? [...selected, s.id]
+                    : selected.filter((id) => id !== s.id),
+                )
+              }
+            />
+            <button className="tile" onClick={() => open(s)}>
+              <div className="photo">
+                {s.quality_metrics?.readable === false ? (
+                  <span className="blank">文件不可用</span>
+                ) : (
+                  <LazyImage
+                    src={"/api/samples/" + s.id + "/thumbnail"}
+
+                    alt={s.key}
+                  />
+                )}
+                {s.warnings.some((k) => k.includes("无对比度")) && (
+                  <span className="blank">
+                    <AlertCircle />
+                    影像无对比度 · 待核验
+                  </span>
+                )}
+                <span className={"status " + s.review.status}>
+                  {labels[s.review.status]}
                 </span>
-              )}
-              <span className={"status " + s.review.status}>
-                {labels[s.review.status]}
-              </span>
-              <div className="dims">
-                {s.width} × {s.height}
+                <div className="dims">
+                  {s.width} × {s.height}
+                </div>
+                <div className="open">
+                  <ArrowUpRight />
+                </div>
               </div>
-              <div className="open">
-                <ArrowUpRight />
-              </div>
-            </div>
-            <div className="meta">
-              <div className="row">
-                <small className={"risk r" + s.needs_review_priority}>
-                  {priorities[s.needs_review_priority]}
-                </small>
-                {s.mask_state && <small>{maskLabels[s.mask_state]}</small>}
-                {s.drafting &&
-                  (!s.stale ||
-                    ["running", "suggested"].includes(s.drafting)) && (
-                    <small>{draftLabels[s.drafting]}</small>
-                  )}
-                {s.stale && <small className="danger">内容过期</small>}
-              </div>
-              <div className="row">
-                <small>
-                  {s.source} · {labels[s.split]}
-                </small>
-                {s.crs && <MapPin size={14} />}
-              </div>
-              <small>
-                {s.hazard_types.map((k) => hazards[k]?.name).join(" / ")} ·{" "}
-                {s.quality_checked ? disposition[s.triage_status] : "待质检"}
-              </small>
-              <strong title={s.key}>{name(s)}</strong>
-              <div className="row">
-                <div>
-                  {s.available_modalities.map((m) => (
-                    <span className={"tag " + m} key={m}>
-                      {m}
-                    </span>
-                  ))}
+              <div className="meta">
+                <div className="row">
+                  <small className={"risk r" + s.needs_review_priority}>
+                    {priorities[s.needs_review_priority]}
+                  </small>
+                  {s.mask_state && <small>{maskLabels[s.mask_state]}</small>}
+                  {s.drafting &&
+                    (!s.stale ||
+                      ["running", "suggested"].includes(s.drafting)) && (
+                      <small>{draftLabels[s.drafting]}</small>
+                    )}
+                  {s.stale && <small className="danger">内容过期</small>}
+                </div>
+                <div className="row">
+                  <small>
+                    {s.source} · {labels[s.split]}
+                  </small>
+                  {s.crs && <MapPin size={14} />}
                 </div>
                 <small>
-                  <Layers size={13} /> {fraction(s)}
+                  {s.hazard_types.map((k) => hazards[k]?.name).join(" / ")} ·{" "}
+                  {s.quality_checked ? disposition[s.triage_status] : "待质检"}
                 </small>
+                <strong title={s.key}>{name(s)}</strong>
+                <div className="row">
+                  <div>
+                    {s.available_modalities.map((m) => (
+                      <span className={"tag " + m} key={m}>
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                  <small>
+                    <Layers size={13} /> {fraction(s)}
+                  </small>
+                </div>
               </div>
-            </div>
-          </button>
+            </button>
+          </div>
         ))}
       </div>
       {!counts.total && (
@@ -402,18 +461,7 @@ export function SampleListPane({
           </button>
         </div>
       )}
-      <div className="pager">
-        <button disabled={page <= 1} onClick={() => turn(page - 1)}>
-          上一页
-        </button>
-        第 {page} / {Math.max(1, Math.ceil(counts.total / 40))} 页
-        <button
-          disabled={page * 40 >= counts.total}
-          onClick={() => turn(page + 1)}
-        >
-          下一页
-        </button>
-      </div>
+      <Paging page={page} size={size} total={counts.total} turn={turn} />
     </main>
   );
 }

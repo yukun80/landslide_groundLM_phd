@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend import db
 from backend.core import cohort_planner as cohorts
-from backend.core import lineage
+from backend.core import lineage, numbering
 from backend.core import quality_triage as qc
 from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import targets, variants
@@ -60,7 +60,15 @@ def make_tasks(
     review = sample.review
     name = require(sample.hazard_type)["name"]
     answers = template(f, name)
-    if full:
+    if full and review.answers:
+        if sample.mask_revision_hash and any(
+            numbering.REFERENCE.search(t) for t in review.answers.values()
+        ):
+            if not lineage.current(sample, "annotations"):
+                raise ValueError("文字中的实例编号待核对，请刷新后再导出")
+            numbering.verify_answers(sample)
+            for value in review.answers.values():
+                numbering.check_references(value, {o["id"] for o in f.instances})
         answers.update(review.answers)
     if sample.triage_status == "abstain_quality":
         answers = {k: "图像质量不足，无法可靠判断。" for k in answers}
@@ -108,7 +116,7 @@ def make_tasks(
                                 sample,
                                 [
                                     o
-                                    for o in sample.target_instances
+                                    for o in numbering.targets(sample)
                                     if o.instance_id in ids
                                 ],
                             )
@@ -278,7 +286,7 @@ def export_package(
                 lineage.verify_derived(sample, full_facts)
                 write_json(
                     sub / "instances.json",
-                    [o.model_dump() for o in sample.target_instances],
+                    [o.model_dump() for o in numbering.targets(sample)],
                 )
                 (sub / "som.png").write_bytes(lineage.panel(sample))
             (sub / "mask.png").write_bytes(png(mask(sample).astype(np.uint8) * 255))
@@ -338,7 +346,11 @@ def export_package(
                     mode=mode,
                 )
                 row.update(
-                    hazard_type=sample.hazard_type, triage_status=sample.triage_status
+                    instance_numbering=numbering.mapping(sample)
+                    if sample.mask_revision_hash
+                    else {o["id"]: o["id"] for o in view.instances},
+                    hazard_type=sample.hazard_type,
+                    triage_status=sample.triage_status,
                 )
                 if versioned:
                     row.update(lineage.metadata(sample, gold))

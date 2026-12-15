@@ -37,7 +37,7 @@ STUDIO_TEST_PROFILE=demo12 STUDIO_OFFLINE=1 python -m scripts.check_demo
 ## V4.1 登记目录
 
 - 见[导入向导与数据划分](imports.md)。登记目录在数据源管理、导入向导和任务中心使用同一套配对和划分规则。只入库任务不生成文字，不进入标注批次的合并和导出下拉列表。
-- 批次列表记录暂停、失败和中断。恢复会继续处理未完成的项，重试默认只处理失败项。页面列出前 100 项详情，总数和批量重试覆盖全部失败项。
+- 批次列表记录暂停、失败和中断。恢复会继续处理未完成的项，明细按任务顺序分页。点“仅重试此项”只重试当前记录，“重试全部”覆盖该批次所有页的失败项，操作前看按钮中的总数。
 - CLI 在配方中指定 catalog_only 为 true，datasets 项填 source 为 generic_dir、source_id 为登记编号、all_items 为 true。未显式限制总量时，登记目录仅入库的上限为 100 万张。显式上限不足会提示修改。运行命令见本页下方。
 
 ## V4 工作集
@@ -78,7 +78,7 @@ python -m scripts.run_batch_pipeline retry JOB --items 2 7
 
 失败序号从 0 开始。修复缺失文件或服务后再定向重试。需要提高额度时，续跑命令可加 --max-paid-calls 和新总次数。此上限包含已经占用的次数。付款状态不明的旧请求不会自行重发。
 
-同一批次可用 POST /api/jobs、GET /api/jobs/{job} 与 POST /api/jobs/{job}/pause、resume、retry 操作。开始时提交 recipe 字符串。失败项可通过 seq 指定。记录保存在 batch_jobs 和 batch_job_items，统计与响应保存在 cache。jobs 下保留批次排查清单。
+同一批次可用 POST /api/jobs、GET /api/jobs/{job} 与 POST /api/jobs/{job}/pause、resume、retry 操作。开始时提交 recipe 字符串。失败项可通过 seq 指定。轮询加 compact=true，完整明细用 GET /api/jobs/{job}/items，按 state、page 和 page_size 查询。记录保存在 batch_jobs 和 batch_job_items，统计与响应保存在 cache。jobs 下保留批次排查清单。
 
 历史配方中的 Gemini、OpenAI 和两条本地看图再交给 DeepSeek 写作的流程已停用。含这些选项的任务只能查看，不能继续或重试。请按[当前选项](local-models.md)新建任务，软件不会自动换用其他服务。
 

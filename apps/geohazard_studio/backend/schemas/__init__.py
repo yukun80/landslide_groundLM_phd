@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -12,6 +12,11 @@ Reason = Literal["quality_occlusion", "modality_overreach"]
 Modal = Literal["RGB", "Before", "DEM", "InSAR", "IR", "MS", "SAR"]
 
 
+def operator_name(name: str = "") -> str:
+    """仅在处理人工写入时使用。旧记录、草稿、预检都不补签。"""
+    return name.strip() or "本机用户"
+
+
 class Review(BaseModel):
     status: Status = "Pending"
     scene: Scene = "regular"
@@ -23,8 +28,6 @@ class Review(BaseModel):
 
     @model_validator(mode="after")
     def check_review(self):
-        if self.status in ("Approved", "Abstain") and not self.reviewer.strip():
-            raise ValueError("请填写审核人")
         if self.status == "Abstain" and not self.abstention_type:
             raise ValueError("请选择拒答原因")
         if self.status != "Abstain":
@@ -37,6 +40,8 @@ Disposition = Literal[
     "active", "quarantined", "excluded_invalid", "valid_negative", "abstain_quality"
 ]
 PixelPolygon = list[list[list[tuple[float, float]]]]
+MinimumArea = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
+CandidateKey = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 
 
 class Instance(BaseModel):
@@ -60,16 +65,50 @@ class Edit(BaseModel):
         "union",
         "update",
         "delete",
+        "delete_many",
         "clear",
         "restore",
         "undo",
         "redo",
     ]
     instance_id: int | None = None
+    instance_ids: list[Annotated[int, Field(strict=True, gt=0)]] | None = None
+    fragment_min_area_px: MinimumArea | None = None
+    preview_hash: CandidateKey | None = None
     label: Label | None = None
     polygon: PixelPolygon | None = None
     candidate: str = Field(default="", pattern="^([a-f0-9]{64})?$")
+    version: int | None = None
     editor: str = Field(default="", max_length=80)
+
+    @model_validator(mode="after")
+    def check_selection(self):
+        if self.action == "delete_many":
+            if (
+                not self.instance_ids
+                or len(set(self.instance_ids)) != len(self.instance_ids)
+                or self.instance_id is not None
+                or self.candidate
+                or self.polygon is not None
+                or self.label is not None
+                or self.version is None
+            ):
+                raise ValueError("批量删除需要当前版本和非空、无重复的实例名单")
+        elif self.instance_ids is not None:
+            raise ValueError("仅批量删除接受实例名单")
+        filtered = (
+            self.fragment_min_area_px is not None or self.preview_hash is not None
+        )
+        if filtered and (
+            self.action not in ("append", "replace")
+            or not self.candidate
+            or self.version is None
+            or self.polygon is not None
+            or self.fragment_min_area_px is None
+            or not self.preview_hash
+        ):
+            raise ValueError("追加或替换前请核对当前候选的过滤预览")
+        return self
 
 
 class SourceDeclaration(BaseModel):
@@ -79,8 +118,13 @@ class SourceDeclaration(BaseModel):
     prefix: str = Field(default="", max_length=200)
     region: str = Field(min_length=1, max_length=200)
     evidence: str = Field(min_length=1, max_length=2000)
-    reviewer: str = Field(min_length=1, max_length=80)
+    reviewer: str = Field(default="", max_length=80)
     confirmed: Literal[True]
+
+    def same_basis(self, other) -> bool:
+        return other is not None and self.model_dump(
+            exclude={"reviewer"}
+        ) == other.model_dump(exclude={"reviewer"})
 
 
 class Derived(BaseModel):
@@ -132,6 +176,9 @@ class SampleRecord(BaseModel):
     version: int = 0
     source_mask_path: str | None = None
     working_instances: list[Instance] = []
+    highest_instance_id: int | None = None
+    numbering_mode: Literal["legacy", "sequential"] | None = None
+    answer_numbers: dict[int, int] | None = None
     mask_revision_hash: str = ""
     replaced_from_raw: bool = False
     undo: list[int] = []
@@ -207,6 +254,19 @@ class Prompt(BaseModel):
     id: str
     points: list[tuple[float, float, int]] = []
     box: tuple[float, float, float, float] | None = None
+
+
+class InteractivePrompt(Prompt):
+    fragment_min_area_px: MinimumArea | None = None
+    version: int | None = None
+    revision: int | None = None
+
+
+class CandidatePreview(BaseModel):
+    candidate: CandidateKey
+    version: int
+    revision: int
+    fragment_min_area_px: MinimumArea
 
 
 class Card(BaseModel):

@@ -33,7 +33,7 @@ class Decision(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=500)
     status: Disposition
     reason: str = Field(min_length=1, max_length=160)
-    reviewer: str = Field(min_length=1, max_length=80)
+    reviewer: str = Field(default="", max_length=80)
     versions: dict[str, int] = {}
 
 
