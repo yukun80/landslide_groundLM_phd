@@ -54,7 +54,9 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - POST /api/sam2/encode 和 /api/sam2/predict 接收样本 id、像素点 [x,y,0或1] 和矩形 [x1,y1,x2,y2]。返回二值 PNG、轮廓和耗时。内存最多保留两张，磁盘另存可恢复的特征。
 - 样本接口 /api/samples/{id} 下提供 view、instances、candidate、mask、audit、osm、vectors、gis、som、refresh、draft 和 review。修改掩码与审核时校验版本。
 - [精修与确认](mask-refinement.md)复用任务队列。GET /api/samples/{id}/refinement 获取已生成的建议，POST 同地址可精修整图或指定实例。POST /api/samples/{id}/confirm-mask 校验图像版本、掩膜修订号、建议摘要、选中编号，人工写入缺省署名为本机用户。掩膜建议与原有点框候选分开保存，确认结果进入样本、审计和导出记录。
-- 精修接口第 3 版。POST /api/mask-queue 按样本库的范围和排序返回编号和掩膜状态，浏览时以原顺序和当前范围的交集为准。单图确认从来源页带 preview_key 复核范围。
+- 精修接口第 4 版。POST /api/mask-queue 按样本库的范围和排序返回编号和掩膜状态，浏览时以原顺序和当前范围的交集为准。来源单图确认绑定 preview_key、原范围和逐图凭据，允许先编辑再按最新保存版本确认。写入时复核成员与划分。重试同一 operation_id 和相同决定只回读匹配的最后一次确认。
+- 跨天核对没有计时截止。后台只保留最近访问的 12 份预检和 12 份汇总。浏览器仅在当前页面持有带签名的压缩摘要，不保存像素或轮廓。临时预检缺失返回 410，页面合并并发恢复请求，向 POST /api/refinements/{token}/resume 交回原摘要和页面条件，再重试原操作。真实冲突不会触发自动恢复。
+- 汇总提交携带原 ticket 和签名摘要。已建任务直接回读，首次创建校验原范围，运行时逐图比对版本和建议。签名只用于确认名单未被替换，不能免除现状检查。工作区首次预检会在 database 下生成 .review-key，勿分享或移除。丢失后需重新预检，已保存的标注和任务不依赖此文件。
 - 当页保留传 keep_ids 和 page_key，采用传 ids，互斥且限本页。跨页 all_eligible 只取筛选内可采用项。保留写确认记录，不生成掩膜版本。POST /api/samples/{id}/withdraw-keep 按 version、最近操作和文件核对，撤回确认不撤销边界。
 - 按来源预检复用 /api/jobs/preview。POST /api/refinements/{token}/page 按分类、风险和暂跳名单返回顺序与当页凭据。原 GET /api/refinements/{token} 仍可分页取摘要。GET /api/refinements/{token}/{sid}/image 按需取缩略图或局部图。POST /api/refinements/{token}/summary 固定选择。POST /api/refinements/confirm 只接收这份汇总的凭据，逐图走原确认流程，成功明细与标注同次写入。撤销前匹配提交后的版本。
 - POST /api/samples/{id}/observations 只更新所选灾种的观测和编号图。相同结果重复核查不改记录。依据改变会保留旧答案和复核提示。refresh 和 draft 保留原文字能力。

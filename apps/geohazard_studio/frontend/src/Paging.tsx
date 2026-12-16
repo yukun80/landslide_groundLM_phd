@@ -93,16 +93,20 @@ export function LazyImage({
   src,
   alt,
   seen,
+  load,
 }: {
   src: string;
   alt: string;
   seen?: () => void;
+  load?: (src: string, signal: AbortSignal) => Promise<Blob>;
 }) {
   const ref = useRef<HTMLImageElement>(null),
     callback = useRef(seen);
   callback.current = seen;
   useEffect(() => {
     const el = ref.current!;
+    const controller = new AbortController();
+    let objectUrl = "";
     let loading = false,
       visible = false,
       live = true;
@@ -113,11 +117,23 @@ export function LazyImage({
       if (el.naturalWidth && visible) callback.current?.();
       drain();
     };
-    const start = () => {
+    const start = async () => {
       loading = true;
       el.onload = finish;
       el.onerror = finish;
-      el.src = src;
+      if (!load) {
+        el.src = src;
+        return;
+      }
+      try {
+        const image = await load(src, controller.signal);
+        if (live) {
+          objectUrl = URL.createObjectURL(image);
+          el.src = objectUrl;
+        }
+      } catch {
+        finish();
+      }
     };
     const observer = new IntersectionObserver((entries) => {
       if (!live) return;
@@ -130,12 +146,15 @@ export function LazyImage({
         if (el.naturalWidth) callback.current?.();
         return;
       }
+      if (loading) return;
       waiting.add(start);
       drain();
     });
     observer.observe(el);
     return () => {
       live = false;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
       observer.disconnect();
       visible = false;
       waiting.delete(start);

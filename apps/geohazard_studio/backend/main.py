@@ -11,6 +11,7 @@ from backend.api.routes import router
 from backend.api.v3 import router as v3
 from backend.api.v4 import router as v4
 from backend.core.batch_runner import recover_interrupted
+from backend.core.refinement_review import PreviewMissing
 from backend.settings import HOME
 
 
@@ -41,6 +42,11 @@ async def local_only(request: Request, call_next):
     if path in ("/", "/index.html", "/api/settings") or path.startswith("/api/cohorts"):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.exception_handler(PreviewMissing)
+async def missing_preview(request: Request, exc: PreviewMissing):
+    return JSONResponse({"detail": str(exc)}, 410)
 
 
 async def invalid(request: Request, exc: Exception):

@@ -140,6 +140,7 @@ export type Settings = {
   adapter_roots: Record<string, string>;
   offline: boolean;
   test_profile: boolean;
+  test_profile_id: string;
   roots: Record<string, string>;
   sam: boolean;
   providers: Record<string, boolean>;
@@ -174,10 +175,12 @@ export async function api<T = any>(
   path: string,
   method = "GET",
   data?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const form = data instanceof FormData;
   const reply = await fetch("/api" + path, {
     method,
+    signal,
     cache: "no-store",
     headers: form ? {} : { "Content-Type": "application/json" },
     body: form ? data : JSON.stringify(data),

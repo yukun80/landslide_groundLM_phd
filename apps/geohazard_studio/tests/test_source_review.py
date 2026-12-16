@@ -1,5 +1,6 @@
 """来源交集、跨页名单、失败恢复和单图结果对照。"""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -86,7 +87,11 @@ def test_pages_and_scope_selections(tmp_path, monkeypatch):
             assert len(rows) == 201
     first = rr.view_page(token, 1, 100)["items"]
     subset = [i["sid"] for i in first]
-    single = rr.summarize(token, rr.Selection(ids=subset))
+    query = rr.ReviewPage(page=1, size=100)
+    page = rr.queue_page(token, query)
+    rr._previews.clear()
+    rr.restore(token, view["recovery"], batch.Recipe, query)
+    single = rr.summarize(token, rr.Selection(ids=subset, page_key=page["page_key"]))
     assert single["selected"] == 100 and single["high"] == sum(
         i["risk"] == "high" for i in first
     )
@@ -94,12 +99,20 @@ def test_pages_and_scope_selections(tmp_path, monkeypatch):
     assert {s.id for s in db.records() if s.mask_confirmation} == set(subset)
     monkeypatch.setattr(db, "DB", tmp_path / "same.sqlite")
     selection = rr.summarize(
-        token, rr.Selection(all_eligible=True, exclude=[first[0]["sid"]])
+        token,
+        rr.Selection(
+            all_eligible=True, exclude=[first[0]["sid"]], page_key=page["page_key"]
+        ),
     )
     assert selection["selected"] == 1200 and selection["high"] == view["ready_high"] - (
         first[0]["risk"] == "high"
     )
-    assert execute(selection["ticket"]) == {"accepted": 1200}
+    rr._choices.clear()
+    decision = rr.unpack(
+        selection["ticket"], "decision", selection["recovery"], batch.Recipe
+    )
+    job = batch.run(decision.recipe, ticket=selection["ticket"], decision=decision)
+    assert batch.status(job)["outcomes"] == {"accepted": 1200}
     assert [s.id for s in db.records() if not s.mask_confirmation] == [first[0]["sid"]]
     print(
         "分页和跨页实写",
@@ -517,7 +530,7 @@ def test_mask_navigation_and_short_listing(tmp_path):
     spec = scoped(cid)
     token = batch.preview_assessment(spec)["preview_key"]
     with TestClient(app) as c:
-        assert c.get("/api/settings").json()["refinement_version"] == 3
+        assert c.get("/api/settings").json()["refinement_version"] == 4
         res = c.post(
             "/api/mask-queue",
             json={
@@ -560,12 +573,173 @@ def test_generation_uses_filtered_scope(tmp_path):
     spec = scoped()
     info = batch.preview_assessment(spec)
     spec.preview_key = info["preview_key"]
-    page = rr.queue_page(
-        spec.preview_key,
-        rr.ReviewPage(group="skipped", skipped=[db.records()[1].id], page=1, size=25),
+    query = rr.ReviewPage(
+        group="skipped", skipped=[db.records()[1].id], page=1, size=25
     )
+    page = rr.queue_page(spec.preview_key, query)
     assert page["targets"] == 1
     spec.page_key = page["page_key"]
+    rr._previews.clear()
+    rr.restore(spec.preview_key, info["recovery"], batch.Recipe, query)
     job = batch.run(spec)
     assert batch.status(job)["total"] == 1
     assert [s.id for s in db.records() if s.refinement] == page["order"]
+
+
+def test_long_review_survives_eviction_and_restart(tmp_path, monkeypatch):
+    pool(tmp_path, 26)
+    spec = scoped(lock())
+    preview = batch.preview_assessment(spec)
+    token = preview["preview_key"]
+    query = rr.ReviewPage(page=2, size=25)
+    page = rr.queue_page(token, query)
+    sid = page["order"][-1]
+    chosen = rr.Selection(page_key=page["page_key"], keep_ids=[sid])
+    summary = rr.summarize(token, chosen)
+    now = time.monotonic()
+    for seconds in (3600, 3601, 86400, 7 * 86400, 30 * 86400):
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "monotonic", lambda seconds=seconds: now + seconds)
+            assert rr.queue_page(token, query) == page
+            assert list(rr.choice(summary["ticket"]).rows) == [sid]
+    for _ in range(12):
+        another = batch.preview_assessment(scoped(selected_ids=[sid]))
+        rr.summarize(another["preview_key"], rr.Selection(ids=[sid]))
+    assert len(rr._previews) == len(rr._choices) == 12
+    assert token not in rr._previews and summary["ticket"] not in rr._choices
+    rr.workspace_key.cache_clear()
+    monkeypatch.setattr(mr, "suggest", lambda *a, **kw: pytest.fail("恢复不能运行模型"))
+    with TestClient(app) as c:
+        base = f"/api/refinements/{token}"
+        payload = {"recovery": preview["recovery"], "page": query.model_dump()}
+        assert c.post(base + "/page", json=payload["page"]).status_code == 410
+        assert c.post(base + "/resume", json=payload).status_code == 200
+        assert c.get(f"{base}/{sid}/image").headers["content-type"] == "image/png"
+        assert (
+            c.post(base + "/summary", json=chosen.model_dump()).json()["retained"] == 1
+        )
+        assert (
+            c.post(
+                base + "/summary",
+                json={"page_key": page["page_key"], "keep_ids": page["order"][:1]},
+            ).status_code
+            == 422
+        )
+        assert (
+            c.post(base + "/page", json=payload["page"]).json()["proofs"]
+            == page["proofs"]
+        )
+        assert all(not s.mask_confirmation for s in db.records())
+
+
+def test_recovery_cannot_replace_or_expand_scope(tmp_path, monkeypatch):
+    ids = pool(tmp_path, 5)
+    cid = lock()
+    spec = scoped(cid, selected_ids=ids[:3])
+    preview = batch.preview_assessment(spec)
+    token = preview["preview_key"]
+    page = rr.queue_page(token, rr.ReviewPage(page=1, size=25))
+    summary = rr.summarize(
+        token, rr.Selection(page_key=page["page_key"], ids=[ids[0]], keep_ids=[ids[1]])
+    )
+    other = rr.summarize(token, rr.Selection(ids=[ids[2]]))
+    rr._choices.clear()
+    rr._previews.clear()
+    endpoint = "/api/refinements/confirm"
+    commit = {k: summary[k] for k in ("ticket", "recovery")}
+    with TestClient(app) as c:
+        for wrong in (
+            other["recovery"],
+            preview["recovery"],
+            "AAAA",
+            summary["recovery"][4:],
+        ):
+            assert (
+                c.post(endpoint, json={**commit, "recovery": wrong}).status_code == 422
+            )
+        with monkeypatch.context() as m:
+            m.setattr(rr, "workspace_key", lambda: bytes(32))
+            assert c.post(endpoint, json=commit).status_code == 422
+        with db.connect() as con:
+            assert not con.execute("select 1 from batch_jobs").fetchone()
+        db.edit(db.get(ids[0]), Edit(action="clear", revision=0))
+        result = c.post(endpoint, json=commit)
+        assert result.status_code == 200, result.text
+        job = result.json()["id"]
+        assert c.post(endpoint, json=commit).json()["id"] == job
+        for _ in range(200):
+            if batch.status(job)["state"] == "completed":
+                break
+            time.sleep(0.05)
+        assert batch.status(job)["outcomes"] == {"accepted": 1, "changed": 1}
+        assert db.get(ids[0]).working_instances == []
+        assert {s.id for s in db.records() if s.mask_confirmation} == {ids[1]}
+        with db.connect() as con:
+            con.execute("update cohort_plans set deleted_at='2026' where id=?", (cid,))
+        assert c.post(endpoint, json={k: other[k] for k in commit}).status_code == 422
+        assert (
+            c.post(
+                f"/api/refinements/{token}/resume",
+                json={"recovery": preview["recovery"]},
+            ).status_code
+            == 422
+        )
+        assert not db.get(ids[2]).mask_confirmation
+
+
+def test_single_confirmation_checks_original_scope_and_replays_only_same_click(
+    tmp_path,
+):
+    ids = pool(tmp_path, 5)
+    cid = lock()
+    spec = scoped(cid, selected_ids=ids[:3])
+    token = batch.preview_assessment(spec)["preview_key"]
+    page = rr.queue_page(token, rr.ReviewPage(page=1, size=25))
+    rr._previews.clear()
+    rr.workspace_key.cache_clear()
+    original = db.get(ids[0])
+    edited = db.edit(original, Edit(action="delete", instance_id=1, revision=0))
+    invoke = lambda sid: f"/api/samples/{sid}/confirm-mask?preview_key={token}"
+    body = {
+        "scope": spec.model_dump(mode="json"),
+        "proof": page["proofs"][edited.id],
+        "operation_id": "first-click",
+        "version": edited.version,
+        "revision": edited.revision,
+    }
+    with TestClient(app) as c:
+        assert c.post(invoke(ids[3]), json=body).status_code == 422
+        assert (
+            c.post(
+                invoke(ids[0]), json={**body, "scope": scoped().model_dump()}
+            ).status_code
+            == 422
+        )
+        assert c.post(invoke(ids[0]), json={**body, "version": 0}).status_code == 422
+        confirmed = c.post(invoke(ids[0]), json=body)
+        assert confirmed.status_code == 200, confirmed.text
+        assert c.post(invoke(ids[0]), json=body).json()["version"] == edited.version + 1
+        assert (
+            c.post(
+                invoke(ids[0]), json={**body, "operation_id": "other-click"}
+            ).status_code
+            == 422
+        )
+        assert c.post(invoke(ids[0]), json={**body, "accept": [2]}).status_code == 422
+        assert len([r for r in db.audit(ids[0]) if r["action"] == "mask_confirm"]) == 1
+        assert db.get(ids[0]).revision == edited.revision
+        sample = db.get(ids[1])
+        body.update(
+            proof=page["proofs"][sample.id],
+            version=sample.version,
+            revision=sample.revision,
+            key=sample.refinement["key"],
+        )
+        other = db.get(ids[4])
+        other.phash = sample.phash
+        db.save(other, "conflict", {})
+        assert "冲突" in c.post(invoke(sample.id), json=body).json()["detail"]
+        with db.connect() as con:
+            con.execute("update cohort_plans set deleted_at='2026' where id=?", (cid,))
+        assert c.post(invoke(sample.id), json=body).status_code == 422
+        assert {s.id for s in db.records() if s.mask_confirmation} == {ids[0]}

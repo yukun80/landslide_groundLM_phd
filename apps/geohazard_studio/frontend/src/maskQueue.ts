@@ -1,5 +1,11 @@
 import type { Filters } from "./SampleListPane";
-import { api } from "./api";
+import { api, ApiError } from "./api";
+
+export type ReviewContext = {
+  token: string;
+  recipe: string;
+  proofs: Record<string, string>;
+};
 
 export type MaskQueue = {
   filters: Filters;
@@ -8,11 +14,15 @@ export type MaskQueue = {
   group: string;
   risk: string;
   title: string;
-  token?: string;
+  workspace: string;
+  review?: ReviewContext;
 };
-export type QueueScope = Pick<MaskQueue, "filters" | "ids">;
-export function progressKey({ filters, ids }: QueueScope) {
-  return "studio.mask." + JSON.stringify([filters, ids]);
+export type QueueScope = Pick<MaskQueue, "filters" | "ids" | "workspace">;
+function prefix(workspace: string) {
+  return workspace ? "studio.check." + workspace + "." : "studio.";
+}
+export function progressKey({ filters, ids, workspace }: QueueScope) {
+  return prefix(workspace) + "mask." + JSON.stringify([filters, ids]);
 }
 export function progress(scope: QueueScope): {
   sid?: string;
@@ -45,10 +55,25 @@ export async function membership({ filters, ids }: QueueScope) {
   );
 }
 
-export function lastQueue(): Omit<MaskQueue, "order" | "token"> | undefined {
+export function rememberQueue({
+  workspace,
+  filters,
+  ids,
+  title,
+  group,
+  risk,
+}: MaskQueue) {
+  localStorage.setItem(
+    prefix(workspace) + "lastMaskQueue",
+    JSON.stringify({ filters, ids, title, group, risk }),
+  );
+}
+export function lastQueue(
+  workspace: string,
+): Omit<MaskQueue, "order" | "review" | "workspace"> | undefined {
   try {
     const last = JSON.parse(
-      localStorage.getItem("studio.lastMaskQueue") || "null",
+      localStorage.getItem(prefix(workspace) + "lastMaskQueue") || "null",
     );
     if (
       last?.filters?.source &&
@@ -59,4 +84,19 @@ export function lastQueue(): Omit<MaskQueue, "order" | "token"> | undefined {
   } catch {
     return;
   }
+}
+
+// 仅用于有固定操作编号的确认，第一次响应丢失时仍查询同一次提交。
+export async function submitOnce<T>(
+  send: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await send(AbortSignal.timeout(20000));
+    } catch (e) {
+      if (!(e instanceof ApiError) || (e.status !== 0 && e.status !== 200))
+        throw e;
+    }
+  }
+  throw new Error("未收到确认结果。连接恢复后请重试同一决定，不会重复确认。");
 }

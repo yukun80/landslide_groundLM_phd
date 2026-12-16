@@ -23,6 +23,7 @@ from backend import db
 from backend.core import annotations as ann
 from backend.core import cohort_planner as cp
 from backend.core import mask_refinement as mr
+from backend.core import refinement_review as rr
 from backend.core.raster_engine import instance_pixels
 from backend.main import app
 from backend.settings import WORK, file_hash, profile
@@ -262,14 +263,27 @@ def generate(p):
     button("按来源精修 · 已选 2 张").click()
     expect(p.locator(".diffCard")).to_have_count(2)
     assert all(not s.refinement for s in db.records())
-    with p.expect_response(
-        lambda r: r.url.endswith("/jobs") and r.request.method == "POST"
-    ) as start:
+    # 预检后清掉后台临时记录，一次点击仍只能生成原先选中的两张。
+    p.wait_for_function(
+        "() => [...document.querySelectorAll('.diffPair img')].every(el => el.naturalWidth)"
+    )
+    rr._previews.clear()
+    with (
+        p.expect_response(lambda r: r.url.endswith("/resume")) as resumed,
+        p.expect_response(
+            lambda r: r.url.endswith("/jobs")
+            and r.request.method == "POST"
+            and r.status != 410
+        ) as start,
+    ):
         button("生成或补齐建议 · 2 张").click()
+    assert resumed.value.ok, resumed.value.text()
     assert start.value.ok, start.value.text()
     expect(p.locator(".queueTabs")).to_contain_text("可采用建议 2", timeout=20000)
     expect(p.locator(".diffCard input:checked")).to_have_count(0)
-    assert len([s for s in db.records() if s.refinement]) == 2
+    assert {s.key for s in db.records() if s.refinement} == {"rgb/0.png", "rgb/1.png"}
+    with db.connect() as con:
+        assert con.execute("select count(*) from batch_jobs").fetchone()[0] == 1
     assert all(
         s.revision == 0 and not s.mask_confirmation and not s.review.answers
         for s in db.records()
@@ -396,7 +410,9 @@ def large(p):
     button("跨页采用筛选内全部建议 1201 张").click()
     expect(p.locator(".diffCard.picked")).to_have_count(500)
     cards.last.scroll_into_view_if_needed()
-    expect(cards.last.locator("img").last).to_have_attribute("src", re.compile("thumb"))
+    p.wait_for_function(
+        """() => document.querySelector('.diffGrid .diffCard:last-child img[alt=精修差异]')?.naturalWidth > 0"""
+    )
     print("差异页首屏", first, "滚至页底", p.locator(".diffPair img[src]").count())
     cards.last.get_by_role("checkbox").uncheck()
     next_page.click()

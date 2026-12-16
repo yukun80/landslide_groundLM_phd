@@ -1,12 +1,17 @@
 """以已入库原图为单位预览和核对。预览仅保留轻量摘要，采纳后由原任务表恢复。"""
 
+import base64
+import hmac
 import io
 import json
+import os
 import secrets
 import threading
-import time
+import zlib
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -21,7 +26,7 @@ from backend.core.instance_engine import source_signature
 from backend.core.quality_triage import pending_mask
 from backend.core.raster_engine import instance_pixels, optical
 from backend.schemas import SampleRecord, operator_name
-from backend.settings import digest
+from backend.settings import WORK, digest
 
 if TYPE_CHECKING:
     from backend.core.batch_runner import Recipe
@@ -116,11 +121,13 @@ def resolve(con, recipe, *, allow_empty=False):
     return ids, marker
 
 
-def membership_conflicts(recipe, ids):
+def membership_conflicts(recipe, ids, con=None):
     """工作集的原始来源、划分和已冻结的导入划分必须一致。"""
-    with db.connect() as con:
-        rows = con.execute(
-            """
+    if con is None:
+        with db.connect() as connection:
+            return membership_conflicts(recipe, ids, connection)
+    rows = con.execute(
+        """
             select c.id from catalog c
             left join cohort_members m on m.sid=c.id and m.cohort_id=?
             left join source_assignments a on a.path=json_extract(c.signature,'$.path')
@@ -130,9 +137,9 @@ def membership_conflicts(recipe, ids):
                or (a.path is not null and (a.split!=c.split or
                  a.source_id!=coalesce(json_extract(c.summary,'$.source_id'),'')))
             )""",
-            (recipe.cohort_id, json.dumps(ids), recipe.cohort_id),
-        )
-        return {row[0] for row in rows}
+        (recipe.cohort_id, json.dumps(ids), recipe.cohort_id),
+    )
+    return {row[0] for row in rows}
 
 
 def stamp(s):
@@ -258,20 +265,71 @@ class Preview:
     recipe: "Recipe"
     rows: dict
     marker: str
-    created: float
     page: tuple | None = None
 
 
-# 限时、限量的预检凭据。取消和关闭页面不修改任何业务记录。
+# 只缓存最近访问的摘要。页面持有可核验的副本，关页即丢弃。
 _previews = OrderedDict()
 _choices = OrderedDict()
 _lock = threading.Lock()
 
 
-def remember(cache, value):
-    key = secrets.token_hex(16)
+class PreviewMissing(ValueError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def workspace_key():
+    path = WORK / "database" / ".review-key"
+    if not path.exists():
+        # 同时启动时只有一份完整密钥能成为本工作区的凭据。
+        with NamedTemporaryFile(dir=path.parent) as temp:
+            temp.write(secrets.token_bytes(32))
+            temp.flush()
+            try:
+                os.link(temp.name, path)
+            except FileExistsError:
+                pass
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError("无法核实当前工作区，请检查工作区文件")
+    return key
+
+
+def seal(purpose, token, payload):
+    message = f"studio-review-v1/{purpose}/{token}/".encode() + payload
+    return hmac.digest(workspace_key(), message, "sha256")
+
+
+def pack(view, token, purpose):
+    # 保留原顺序和当时的决定。摘要没有像素、轮廓或原图，不能用新名单代替。
+    raw = json.dumps(
+        [view.recipe.model_dump(mode="json"), view.rows],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    payload = zlib.compress(raw, level=1)
+    return base64.b64encode(seal(purpose, token, payload) + payload).decode()
+
+
+def unpack(token, purpose, recovery, recipe_type):
+    raw = base64.b64decode(recovery, validate=True)
+    payload = raw[32:]
+    if not hmac.compare_digest(raw[:32], seal(purpose, token, payload)):
+        raise ValueError("核对记录与工作区或原名单不符，请重新预检")
+    data, rows = json.loads(zlib.decompress(payload))
+    recipe = recipe_type.model_validate(data)
+    with db.connect() as con:
+        if recipe.scope_stamp != guard(con, recipe):
+            raise ValueError("工作集或来源已变化，请重新预检")
+    return Preview(recipe, rows, recipe.scope_stamp)
+
+
+def remember(cache, value, key=None):
+    key = key or secrets.token_hex(16)
     with _lock:
         cache[key] = value
+        cache.move_to_end(key)
         while len(cache) > 12:
             cache.popitem(last=False)
     return key
@@ -279,10 +337,10 @@ def remember(cache, value):
 
 def recall(cache, key):
     with _lock:
-        value = cache.get(key)
-    if not value or time.monotonic() - value.created > 3600:
-        raise ValueError("预览已失效，请重新预检")
-    return value
+        if key not in cache:
+            raise PreviewMissing("后台已清理临时预览，请恢复当前核对范围")
+        cache.move_to_end(key)
+        return cache[key]
 
 
 def preview(recipe, ids, conflicts):
@@ -326,9 +384,11 @@ def preview(recipe, ids, conflicts):
         except ValueError as exc:
             issue = str(exc)
     frozen = recipe.model_copy(update={"scope_stamp": marker})
-    token = remember(_previews, Preview(frozen, rows, marker, time.monotonic()))
+    view = Preview(frozen, rows, marker)
+    token = remember(_previews, view)
     return {
         "preview_key": token,
+        "recovery": pack(view, token, "preview"),
         "counts": dict(counts),
         "source_total": source_total,
         "source_done": source_done,
@@ -426,7 +486,7 @@ def queue_page(token, query: ReviewPage):
     total = len(selected)
     page = min(query.page, max(1, (total + query.size - 1) // query.size))
     items = selected[(page - 1) * query.size : page * query.size]
-    key = secrets.token_hex(16)
+    key = digest(token + query.model_dump_json())
     view.page = (key, {r["sid"] for r in items}, [r["sid"] for r in selected])
     ready = [r for r in selected if r["state"] == "ready"]
     return {
@@ -436,6 +496,11 @@ def queue_page(token, query: ReviewPage):
         "items": items,
         "counts": dict(counts),
         "order": [r["sid"] for r in selected],
+        "proofs": {
+            r["sid"]: single_proof(token, view.marker, r)
+            for r in selected
+            if r["state"] not in ("blocked", "running") and not r["data_conflict"]
+        },
         "ready": len(ready),
         "high": sum(r["risk"] == "high" for r in ready),
         "targets": sum(r["state"] in GENERATE for r in selected),
@@ -497,19 +562,15 @@ def summarize(token, selection):
     }
     seen = set(selection.seen)
     changed = sum(len(r["accept"]) for r in picked.values())
-    ticket = remember(
-        _choices,
-        Preview(
-            view.recipe.model_copy(
-                update={"reviewer": operator_name(selection.reviewer)}
-            ),
-            picked,
-            view.marker,
-            time.monotonic(),
-        ),
+    decision = Preview(
+        view.recipe.model_copy(update={"reviewer": operator_name(selection.reviewer)}),
+        picked,
+        view.marker,
     )
+    ticket = remember(_choices, decision)
     return {
         "ticket": ticket,
+        "recovery": pack(decision, ticket, "decision"),
         "selected": len(ids),
         "adopted": len(adopt),
         "retained": len(keep),
@@ -532,6 +593,13 @@ def summarize(token, selection):
 
 def choice(ticket):
     return recall(_choices, ticket)
+
+
+def restore(token, recovery, recipe_type, page):
+    view = unpack(token, "preview", recovery, recipe_type)
+    remember(_previews, view, token)
+    if page:
+        queue_page(token, page)
 
 
 def difference(token, sid, mode):
@@ -578,26 +646,42 @@ def difference(token, sid, mode):
     return stream.getvalue()
 
 
-def single_scope(token, s):
-    view = recall(_previews, token)
-    row = view.rows.get(s.id)
-    if (
-        not row
-        or row["state"] in ("blocked", "running")
-        or row["data_conflict"]
-        or row["signature"] != s.source_signature
-        or row["split"] != s.split
-        or row["source"] != stamp(s)["source"]
-    ):
-        raise ValueError("存在来源或划分冲突，请返回列表重新核对")
-    if membership_conflicts(view.recipe, [s.id]):
-        raise ValueError("工作集成员或划分已变化，请重新预检")
+def single_proof(token, marker, row):
+    # 可先编辑、撤销再确认。版本和拟采用实例由 confirm 单独核对。
+    identity = [marker, row["sid"], row["signature"], row["source"], row["split"]]
+    return seal("single", token, json.dumps(identity).encode()).hex()
+
+
+def single_scope(token, s, recipe=None, proof=""):
+    if recipe is None:
+        view = recall(_previews, token)
+        recipe = view.recipe
+        row = view.rows.get(s.id)
+        if (
+            row
+            and row["state"] not in ("blocked", "running")
+            and not row["data_conflict"]
+        ):
+            proof = single_proof(token, view.marker, row)
+    if not recipe.review_scope or not proof:
+        raise ValueError("当前图片不在可确认范围，或存在来源与划分冲突")
 
     def validate(con, saved):
-        if guard(con, view.recipe) != view.marker:
-            raise ValueError("工作集或来源已变化，请重新预检")
+        marker = guard(con, recipe)
+        if not hmac.compare_digest(proof, single_proof(token, marker, stamp(saved))):
+            raise ValueError("工作集、来源或原图已变化，请重新核对")
+        if membership_conflicts(recipe, [saved.id], con) or (
+            recipe.review_scope.job
+            and not con.execute(
+                "select 1 from batch_job_items where job=? and sid=?",
+                (recipe.review_scope.job, saved.id),
+            ).fetchone()
+        ):
+            raise ValueError("任务、工作集成员或划分已变化，请重新核对")
 
-    return validate
+    with db.connect() as con:
+        validate(con, s)
+    return recipe, validate
 
 
 def apply_decision(job, recipe, item):
@@ -630,6 +714,8 @@ def apply_decision(job, recipe, item):
             raise ValueError("工作集或来源已变化")
         if source_signature(saved) != planned["signature"]:
             raise ValueError("源文件已改变，未确认")
+        if membership_conflicts(recipe, [saved.id], con):
+            raise ValueError("工作集成员或划分已变化，未确认")
         record = {
             **planned,
             "selected_labels": "、".join(live["labels"][i] for i in planned["accept"]),

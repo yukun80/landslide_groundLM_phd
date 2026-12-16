@@ -1,5 +1,6 @@
 import { createPortal } from "react-dom";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ReviewContext, submitOnce } from "./maskQueue";
 import { api, pathOf, Sample, Instance, Notify, Settings } from "./api";
 import type { Runner } from "./Desk";
 import "./styles/refinement.css";
@@ -39,7 +40,7 @@ export function RefinementPanel({
   overlay,
   next,
   footer,
-  previewKey,
+  sourceReview,
 }: {
   s: Sample;
   selected?: number;
@@ -51,12 +52,13 @@ export function RefinementPanel({
   disabled: boolean;
   simulate: boolean;
   overlay: (rows: Suggestion[]) => void;
-  previewKey?: string;
+  sourceReview?: ReviewContext;
   next?: (action: "advance" | "skip") => Promise<void>;
   footer: HTMLDivElement | null;
 }) {
   const [rows, setRows] = useState<Suggestion[]>([]);
   const [checked, check] = useState<number[]>([]);
+  const operation = useRef({ choice: "", id: "" });
   const [show, compare] = useState(true);
   const [loading, wait] = useState(false);
   const key = s.refinement?.key || "";
@@ -144,16 +146,33 @@ export function RefinementPanel({
   }
   function confirmMask(accept: number[], advance = false) {
     run("确认掩膜", async () => {
-      const result = await api<Sample>(
-        url +
-          "/confirm-mask" +
-          (previewKey ? "?preview_key=" + previewKey : ""),
-        "POST",
-        {
-          ...change,
-          key,
-          accept,
-        },
+      const choice = JSON.stringify([
+        s.id,
+        change,
+        key,
+        accept,
+        sourceReview?.token,
+      ]);
+      if (operation.current.choice !== choice)
+        operation.current = { choice, id: crypto.randomUUID() };
+      const result = await submitOnce((signal) =>
+        api<Sample>(
+          url +
+            "/confirm-mask" +
+            (sourceReview ? "?preview_key=" + sourceReview.token : ""),
+          "POST",
+          {
+            ...change,
+            key,
+            accept,
+            operation_id: operation.current.id,
+            ...(sourceReview && {
+              scope: JSON.parse(sourceReview.recipe),
+              proof: sourceReview.proofs[s.id] || "",
+            }),
+          },
+          signal,
+        ),
       );
       update(result);
       notify(

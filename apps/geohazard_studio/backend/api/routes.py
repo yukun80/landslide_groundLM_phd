@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Response, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend import db
 from backend.core import (
@@ -49,7 +49,7 @@ from backend.schemas import (
     SourceDeclaration,
     operator_name,
 )
-from backend.settings import WORK, offline, profile
+from backend.settings import WORK, digest, offline, profile
 
 router = APIRouter(prefix="/api")
 edit_lock = threading.RLock()
@@ -97,7 +97,7 @@ def settings() -> dict:
         },
         "deepseek": deepseek_model(),
         "assessment_version": 1,
-        "refinement_version": 3,
+        "refinement_version": 4,
         "managed_models": local_runtime.managed(),
         "interactive_limit": int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
         "providers": {
@@ -218,12 +218,44 @@ def refine(sid: str, request: mask_refinement.Request):
     return annotations.presentation(s)
 
 
+class MaskDecision(mask_refinement.Decision):
+    scope: batch.Recipe | None = None
+    proof: str = Field("", pattern="^([0-9a-f]{64})?$")
+    operation_id: str = Field("", max_length=64)
+
+
 @router.post("/samples/{sid}/confirm-mask")
-def confirm_mask(sid: str, request: mask_refinement.Decision, preview_key: str = ""):
-    s = db.get(sid)
-    validate = review_queue.single_scope(preview_key, s) if preview_key else None
-    mask_refinement.confirm(s, request, receipt=validate)
-    return annotations.presentation(s)
+def confirm_mask(sid: str, request: MaskDecision, preview_key: str = ""):
+    if (request.scope or request.proof) and not (
+        preview_key and request.scope and request.proof
+    ):
+        raise ValueError("当前图像未通过来源核对，请检查工作集和来源")
+    with edit_lock:
+        s = db.get(sid)
+        details = {}
+        if request.operation_id:
+            operation = digest(f"{sid}/{preview_key}/{request.model_dump_json()}")
+            details["confirmation_request"] = operation
+            # 上次提交已落库但响应丢失，只能重放原决定的成功结果。
+            if s.version == request.version + 1 and s.mask_confirmation:
+                with db.connect() as con:
+                    row = con.execute(
+                        "select json_extract(detail,'$.confirmation_request') from audit "
+                        "where id=? order by rowid desc limit 1",
+                        (sid,),
+                    ).fetchone()
+                if row and row[0] == operation:
+                    return annotations.presentation(s)
+        validate = None
+        if preview_key:
+            recipe, validate = review_queue.single_scope(
+                preview_key, s, request.scope, request.proof
+            )
+            report, _ = batch.check_masks(recipe, [sid])
+            if sid in report["leaks"]:
+                raise ValueError("当前图片存在重复、来源或划分冲突，未确认")
+        mask_refinement.confirm(s, request, receipt=validate, batch_detail=details)
+        return annotations.presentation(s)
 
 
 @router.post("/samples/{sid}/withdraw-keep")
@@ -492,6 +524,17 @@ def review_page(token: str, query: review_queue.ReviewPage):
     return review_queue.queue_page(token, query)
 
 
+class ResumePreview(BaseModel, extra="forbid"):
+    recovery: str
+    page: review_queue.ReviewPage | None = None
+
+
+@router.post("/refinements/{token}/resume")
+def resume_preview(token: str, request: ResumePreview):
+    review_queue.restore(token, request.recovery, batch.Recipe, request.page)
+    return {"preview_key": token}
+
+
 @router.get("/refinements/{token}")
 def differences(
     token: str, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500)
@@ -513,6 +556,7 @@ def selection_summary(token: str, selection: review_queue.Selection):
 
 class Commit(BaseModel, extra="forbid"):
     ticket: str
+    recovery: str = ""
 
 
 @router.post("/refinements/confirm")
@@ -525,8 +569,15 @@ def confirm_selected(request: Commit):
                 (request.ticket,),
             ).fetchone()
         if not row:
-            frozen = review_queue.choice(request.ticket)
-            batch.run(frozen.recipe, background=True, ticket=request.ticket)
+            if request.recovery:
+                frozen = review_queue.unpack(
+                    request.ticket, "decision", request.recovery, batch.Recipe
+                )
+            else:
+                frozen = review_queue.choice(request.ticket)
+            batch.run(
+                frozen.recipe, background=True, ticket=request.ticket, decision=frozen
+            )
         return batch.status(request.ticket, compact=True)
 
 

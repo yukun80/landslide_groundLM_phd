@@ -25,7 +25,7 @@ bash scripts/start_studio.sh
 ## 标注与导出
 
 - 从“样本库 → 开始核验”进入。点框候选可对照[过滤小区域与勾选删除](docs/guide.md)，手绘仍原样保留。编辑后各灾种[分别从 #1 编号](docs/acceptance-numbering.md)。在实例列表下点“刷新统计和编号图”，另到“空间与研判”起草文字。人工文字会保留，逐项校对后可沿用原文或采用建议，再提交核验。
-- 从样本库选工作集与来源，进入[按来源精修](docs/mask-refinement.md)看差异。本页可混合采用和保留，跨页只可采用。单图可确认后继续或暂时跳过。[连续核对实测与改动说明](docs/acceptance-continuous.md)。整组确认后，批量起草选“批量任务 → 指定工作集 → 批量研判 · 只处理文字 → 本地双模型联合研判”，预检后启动。见[单人审核实测](docs/acceptance-solo.md)。先导出 v1，人工核验后发布 v2。
+- 从样本库选工作集与来源，进入[按来源精修](docs/mask-refinement.md)看差异。本页可混合采用和保留，跨页只可采用。隔天可留在原页面继续确认。关闭后在样本库点“继续上次核对”，未提交的勾选需重选。[连续核对实测](docs/acceptance-continuous.md)。整组确认后，批量起草选“批量任务 → 指定工作集 → 批量研判 · 只处理文字 → 本地双模型联合研判”，预检后启动。见[单人审核实测](docs/acceptance-solo.md)。先导出 v1，人工核验后发布 v2。
 - [操作手册](docs/guide.md) · [工作集与回收站](docs/cohorts.md) · [批处理与版本](docs/batch-pipeline.md) · [本地模型及费用控制](docs/local-models.md) · [数据与接口](docs/design.md)
 - **历史研发验收（沿用内部编号）**  [联合研判](docs/acceptance-report-v42.md) · [登记导入](docs/acceptance-report-v41.md) · [工作集与知识工坊](docs/acceptance-report-v4.md) · [增量合并](docs/acceptance-report-v3.md) · [批量生产](docs/acceptance-report-v2.md) · [原型](docs/acceptance-report.md)
 

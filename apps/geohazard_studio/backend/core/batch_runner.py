@@ -354,7 +354,9 @@ def preview_assessment(recipe: Recipe) -> dict:
     }
 
 
-def create_job(recipe: Recipe, *, ticket: str = "") -> str:
+def create_job(
+    recipe: Recipe, *, ticket: str = "", decision: review.Preview | None = None
+) -> str:
     recipe = Recipe.model_validate(recipe)
     if recipe.confirmation and not ticket:
         raise ValueError("确认任务只能来自已预览的决定")
@@ -399,7 +401,7 @@ def create_job(recipe: Recipe, *, ticket: str = "") -> str:
             items.append((job, len(items), json.dumps({"dataset": i, **row})))
     if recipe.review_scope:
         if ticket:
-            choice = review.choice(ticket)
+            choice = decision or review.choice(ticket)
             if choice.recipe != recipe:
                 raise ValueError("确认范围与预览不一致")
             recipe = recipe.model_copy(update={"confirmation": True})
@@ -1062,6 +1064,7 @@ def run(
     max_paid_calls: int | None = None,
     *,
     ticket: str = "",
+    decision: review.Preview | None = None,
 ) -> str:
     lock = (WORK / "jobs" / "worker.lock").open("a")
     try:
@@ -1072,7 +1075,7 @@ def run(
     try:
         new = isinstance(job, Recipe)
         if new:
-            job = create_job(job, ticket=ticket)
+            job = create_job(job, ticket=ticket, decision=decision)
         info = status(job)
         # 在修改失败记录、预算或运行状态之前验证旧任务。
         recipe = Recipe.model_validate(info["recipe"])

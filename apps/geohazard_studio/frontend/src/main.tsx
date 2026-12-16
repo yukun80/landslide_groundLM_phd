@@ -48,7 +48,8 @@ function App() {
   const [size, resize] = usePageSize("library");
   const [queue, setQueue] = useState<MaskQueue>();
   const [saving, setSaving] = useState(false);
-  const last = page === 0 ? lastQueue() : undefined;
+  const last =
+    page === 0 && config ? lastQueue(config.test_profile_id) : undefined;
   const [entry, reviewSource] = useState<ReviewEntry>();
   const [undoReceipt, linkUndo] = useState<ReceiptItem & { sid: string }>();
   const navigation = useRef(0);
@@ -199,11 +200,11 @@ function App() {
       entry ||
       queue ||
       undoReceipt ||
-      config?.refinement_version !== 3
+      config?.refinement_version !== 4
     )
       return;
     let live = true;
-    const base = { filters, ids: [] };
+    const base = { filters, ids: [], workspace: config.test_profile_id };
     membership(base)
       .then((list) => {
         if (live && list.has(sample.id))
@@ -293,7 +294,7 @@ function App() {
       notify("请先保存或取消编辑", true);
       return;
     }
-    if (config?.refinement_version !== 3) {
+    if (config?.refinement_version !== 4) {
       notify("请先重启后台再使用按来源精修", true);
       return;
     }
@@ -521,7 +522,7 @@ function App() {
               <button onClick={() => receipt(undefined)}>收起</button>
             </div>
           )}
-          {last && config?.refinement_version === 3 && (
+          {last && config?.refinement_version === 4 && (
             <div className="actions resumeQueue">
               <button
                 onClick={() => {
@@ -668,7 +669,7 @@ function App() {
               config={config!}
               notify={notify}
               nextMask={queue && index >= 0 ? move : undefined}
-              previewKey={queue?.token}
+              sourceReview={queue?.review}
               setSaving={(value) => {
                 if (value) navigation.current++;
                 setSaving(value);

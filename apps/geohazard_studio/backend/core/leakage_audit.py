@@ -233,7 +233,12 @@ def audit_scope(
         ]
     current = [r for r in workspace if ids is None or r["id"] in ids]
     common = ReferenceIndex(workspace + existing)
-    heldout = ReferenceIndex(training)
+    # 连续核对时每次仅查当前图。训练图仍与整个样本库对照，无需额外构建留出集索引。
+    heldout = (
+        ReferenceIndex(training)
+        if any(r["split"] != "train" for r in current)
+        else None
+    )
     risks = defaultdict(list)
     incomplete = []
     declared = []

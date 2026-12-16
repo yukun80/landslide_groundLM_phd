@@ -1,6 +1,12 @@
-import { MaskQueue, progress, remember } from "./maskQueue";
-import { useEffect, useRef, useState } from "react";
-import { api, Notify, Settings, labels } from "./api";
+import {
+  MaskQueue,
+  progress,
+  remember,
+  rememberQueue,
+  submitOnce,
+} from "./maskQueue";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, Notify, Settings, labels } from "./api";
 import { CohortOptions } from "./Cohorts";
 import {
   Paging,
@@ -54,12 +60,14 @@ type Estimate = {
   source_done: number;
   source_total: number;
   preview_key: string;
+  recovery: string;
   total: number;
   instances: number;
   issue: string;
 };
 type Summary = {
   ticket: string;
+  recovery: string;
   selected: number;
   adopted: number;
   retained: number;
@@ -77,11 +85,53 @@ type QueuePage = {
   total: number;
   counts: Record<string, number>;
   order: string[];
+  proofs: Record<string, string>;
   ready: number;
   high: number;
   targets: number;
   items: Row[];
 };
+type PageQuery = {
+  page: number;
+  size: number;
+  group: string;
+  risk: string;
+  skipped: string[];
+};
+
+// 同一页的图片和按钮共用一次恢复。只重试明确未找到预览的请求。
+function previewAccess(estimate: Estimate) {
+  let restoring: Promise<unknown> | undefined;
+  let generation = 0;
+  const access = {
+    page: undefined as PageQuery | undefined,
+    async send<T>(send: () => Promise<T>) {
+      const start = generation;
+      try {
+        return await send();
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 410) throw error;
+        if (start === generation) {
+          restoring ??= api(
+            "/refinements/" + estimate.preview_key + "/resume",
+            "POST",
+            {
+              recovery: estimate.recovery,
+              page: access.page,
+            },
+          )
+            .then(() => generation++)
+            .finally(() => {
+              restoring = undefined;
+            });
+          await restoring;
+        }
+        return send();
+      }
+    },
+  };
+  return access;
+}
 const groupsByState: Record<string, string> = {
   pending: "全部待核对",
   ready: "可采用建议",
@@ -176,6 +226,9 @@ export function SourceReview({
   const [cycle, retry] = useState(0),
     request = useRef(0),
     lock = useRef(false);
+  const [retryPage, reloadPage] = useState(0);
+  const [imageError, failedImage] = useState("");
+  const [imageAttempt, retryImage] = useState(0);
   const cohort = config.cohorts.find((c) => c.cohort_id === scope);
   const group = groups.find((g) => g.key === key);
   const lost = !!scope && scope !== "*" && !cohort;
@@ -191,8 +244,10 @@ export function SourceReview({
     },
   });
   const token = estimate?.preview_key;
+  const access = useMemo(() => estimate && previewAccess(estimate), [estimate]);
   const queue: MaskQueue = {
-    token,
+    workspace: config.test_profile_id,
+    review: token && view ? { token, recipe, proofs: view.proofs } : undefined,
     filters: {
       ...entry.filters,
       cohort_id: scope,
@@ -324,6 +379,7 @@ export function SourceReview({
   }, [scope, lost, config.sources]);
   useEffect(() => {
     const seq = ++request.current;
+    failedImage("");
     clear();
     setRows([]);
     showView(undefined);
@@ -352,18 +408,25 @@ export function SourceReview({
     };
   }, [recipe, cycle, active, !!group, lost, run]);
   useEffect(() => {
-    if (!token || !active) return;
+    if (!token || !active || !access) return;
     let live = true;
     setRows([]);
-    api<QueuePage>("/refinements/" + token + "/page", "POST", {
+    report("");
+    const query = {
       page,
       size,
       group: bucket,
       risk,
       skipped: checkpoint.skipped,
-    })
+    };
+    access
+      .send(() =>
+        api<QueuePage>("/refinements/" + token + "/page", "POST", query),
+      )
       .then((res) => {
         if (live) {
+          access.page = query;
+          rememberQueue(queue);
           if (restorePosition.current && checkpoint.sid) {
             const pos = res.order.indexOf(checkpoint.sid);
             if (pos >= 0 && Math.floor(pos / size) + 1 !== page) {
@@ -388,13 +451,12 @@ export function SourceReview({
       .catch((e) => {
         if (live) {
           report(String(e));
-          clear();
         }
       });
     return () => {
       live = false;
     };
-  }, [token, page, size, bucket, risk, active]);
+  }, [token, page, size, bucket, risk, active, retryPage]);
   useEffect(() => {
     if (!run) return;
     let live = true,
@@ -421,24 +483,22 @@ export function SourceReview({
     };
   }, [run]);
   async function action(kind: "generate" | "summary" | "commit") {
-    if (lock.current || !token || lost || !group) return;
+    if (lock.current || !token || !access || !view || lost || !group) return;
     lock.current = true;
     wait(kind === "summary" ? "复核选择" : "提交中");
     report("");
     try {
       if (kind === "summary") {
         const ids = Object.keys(chosen);
-        const result = await api<Summary>(
-          "/refinements/" + token + "/summary",
-          "POST",
-          {
+        const result = await access.send(() =>
+          api<Summary>("/refinements/" + token + "/summary", "POST", {
             page_key: view?.page_key,
             keep_ids: keep,
             seen: [...seen.current],
             all_eligible: all,
             ids: all ? [] : ids,
             exclude: all ? ids : [],
-          },
+          }),
         );
         if (result.selected !== count || result.high !== high)
           throw new Error("选择已变化，请重新预检");
@@ -446,16 +506,26 @@ export function SourceReview({
       } else {
         const next =
           kind === "generate"
-            ? await api<Job>("/jobs", "POST", {
-                recipe: JSON.stringify({
-                  ...JSON.parse(recipe),
-                  preview_key: token,
-                  page_key: view?.page_key,
+            ? await access.send(() =>
+                api<Job>("/jobs", "POST", {
+                  recipe: JSON.stringify({
+                    ...JSON.parse(recipe),
+                    preview_key: token,
+                    page_key: view?.page_key,
+                  }),
                 }),
-              })
-            : await api<Job>("/refinements/confirm", "POST", {
-                ticket: summary!.ticket,
-              });
+              )
+            : await submitOnce((signal) =>
+                api<Job>(
+                  "/refinements/confirm",
+                  "POST",
+                  {
+                    ticket: summary!.ticket,
+                    recovery: summary!.recovery,
+                  },
+                  signal,
+                ),
+              );
         display(next);
         setRun(next.id);
         clear();
@@ -478,22 +548,39 @@ export function SourceReview({
     else notify("其余图片已暂时跳过，仍需核对。请切换到暂时跳过。");
   }
   function openSample(id: string) {
-    if (!busy) {
+    if (!busy && queue.review) {
       if (count && !confirm("进入单图后将清空尚未提交的选择，继续吗？")) return;
       restorePosition.current = true;
       previousScroll.current = window.scrollY;
-      const { filters, ids, title, group, risk } = queue;
-      localStorage.setItem(
-        "studio.lastMaskQueue",
-        JSON.stringify({ filters, ids, title, group, risk }),
-      );
       remember(queue, id);
       open(id, queue);
     }
   }
   const pager = { page, size, total: view?.total || 0, turn: go };
   const image = (r: Row, mode: string) =>
-    "/api/refinements/" + token + "/" + r.sid + "/image?mode=" + mode;
+    "/api/refinements/" +
+    token +
+    "/" +
+    r.sid +
+    "/image?mode=" +
+    mode +
+    "&attempt=" +
+    imageAttempt;
+  async function loadImage(url: string, signal: AbortSignal) {
+    try {
+      return await access!.send(async () => {
+        const result = await fetch(url, { signal, cache: "no-store" });
+        if (!result.ok) {
+          const body = await result.json().catch(() => ({}));
+          throw new ApiError(result.status, body.detail || "图片暂时无法读取");
+        }
+        return result.blob();
+      });
+    } catch (e) {
+      if (!signal.aborted) failedImage(String(e));
+      throw e;
+    }
+  }
   return (
     <main className="sourceReview">
       <div className="heading">
@@ -564,6 +651,27 @@ export function SourceReview({
         {issue && (
           <p className="danger" role="alert">
             {issue}
+            {!!token && !rows.length && (
+              <button
+                disabled={disabled}
+                onClick={() => reloadPage((v) => v + 1)}
+              >
+                重试本页
+              </button>
+            )}
+          </p>
+        )}
+        {imageError && (
+          <p className="danger" role="alert">
+            部分图片未显示 · {imageError}
+            <button
+              onClick={() => {
+                failedImage("");
+                retryImage((v) => v + 1);
+              }}
+            >
+              重新加载差异
+            </button>
           </p>
         )}
         {job && (
@@ -766,9 +874,14 @@ export function SourceReview({
                     focus(true);
                   }}
                 >
-                  <LazyImage src={image(r, "rgb")} alt="光学图" />
+                  <LazyImage
+                    src={image(r, "rgb")}
+                    load={loadImage}
+                    alt="光学图"
+                  />
                   <LazyImage
                     src={image(r, "thumb")}
+                    load={loadImage}
                     alt="精修差异"
                     seen={() => {
                       seen.current.add(r.sid);
@@ -850,7 +963,8 @@ export function SourceReview({
                   </button>
                   <button onClick={() => expand(undefined)}>关闭放大</button>
                 </div>
-                <img
+                <LazyImage
+                  load={loadImage}
                   alt="精修局部对照"
                   src={image(zoom, crop ? "crop" : "whole")}
                 />
@@ -901,6 +1015,11 @@ export function SourceReview({
                 <p>
                   同图在其他工作集也会更新。仅改变边界的图需更新相应统计、编号图和文字。不会生成或审核文字。
                 </p>
+                {issue && (
+                  <p className="danger" role="alert">
+                    {issue}
+                  </p>
+                )}
                 <div className="actions">
                   <button disabled={disabled} onClick={() => review(undefined)}>
                     取消，返回查看明细

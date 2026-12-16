@@ -28,7 +28,7 @@ export type DeskProps = {
   notify: Notify;
   update: (s: Sample) => void;
   nextMask?: (action: "advance" | "skip") => Promise<void>;
-  previewKey?: string;
+  sourceReview?: import("./maskQueue").ReviewContext;
   setSaving: (v: boolean) => void;
   setDirty: (v: boolean) => void;
 };
@@ -488,7 +488,7 @@ export function Desk(props: DeskProps) {
                   config,
                   overlay,
                 }}
-                previewKey={props.previewKey}
+                sourceReview={props.sourceReview}
                 next={props.nextMask}
                 footer={footer}
                 disabled={
