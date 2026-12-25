@@ -66,6 +66,13 @@ class RuleCard:
     source_pdf: str = ""
     source_section_or_page: str = ""
     evidence_excerpt: str = ""
+    required_modalities: tuple[str, ...] = ("RGB",)
+    hazard_types: tuple[str, ...] = ("landslide",)
+    verified: bool = True
+    image_paths: tuple[str, ...] = ()
+    chunk_type: str = "rule_text"
+    quantitative: tuple[str, ...] = ()
+    visual_vector: tuple[float, ...] = ()
 
     def to_dict(self) -> RuleRecord:
         return asdict(self)
@@ -181,10 +188,19 @@ class RuleStore:
             raw_keywords = raw_entry.get("keywords")
             keywords = [str(keyword) for keyword in raw_keywords] if isinstance(raw_keywords, list) else []
 
+            # 旧卡仅接受有明确光学范围及出处的条目，不从缺标签推定多源可用。
+            legacy_optical = (category == "optical_morphology" and raw_entry.get("source_pdf")
+                              and raw_entry.get("source_section_or_page")
+                              and not any(term in rule_text.lower() for term in ("insar","dem","形变","坡度")))
+            required = raw_entry.get("required_modalities") or (["RGB"] if legacy_optical else [])
             cards.append(
                 RuleCard(
                     rule_id=rule_id,
                     category=category,
+                    required_modalities=tuple(required),
+                    hazard_types=tuple(raw_entry.get("hazard_types", ["landslide"] if legacy_optical else [])),
+                    verified=bool(raw_entry.get("route_reviewed",raw_entry.get("verified",legacy_optical))),
+                    quantitative=tuple(raw_entry.get("quantitative", [])),
                     title=title,
                     rule_text=rule_text,
                     trigger_conditions=conditions,
@@ -203,6 +219,8 @@ class RuleStore:
         physical_stats: dict[str, StatValue],
         top_k: int = 3,
         query_keywords: list[str] | None = None,
+        *, available_modalities=("RGB",), quantitative=(), hazard="landslide",
+        rejected=None, visual_vector=(),
     ) -> list[RuleRecord]:
         """根据物理统计条件触发与优先级打分，返回 Top-K 可解释规则卡片。"""
         scored_rules: list[tuple[float, RuleRecord]] = []
@@ -210,6 +228,17 @@ class RuleStore:
 
         for card in self.rules:
             conditions = card.trigger_conditions
+            needs = set(card.quantitative)
+            if any("slope" in key or key.endswith("_m") for key in conditions):
+                needs.add("DEM")
+            if any("los" in key or key.startswith("insar_") and key not in ("insar_valid_ratio","insar_decorrelated") for key in conditions):
+                needs.add("InSAR")
+            if (not card.verified or not card.required_modalities or hazard not in card.hazard_types
+                    or not set(card.required_modalities).issubset(available_modalities)
+                    or not needs.issubset(quantitative)):
+                if rejected is not None:
+                    rejected[card.rule_id] = "审核、灾种、观测或量纲不符"
+                continue
             if conditions:
                 matched_keys = [
                     stat_key
@@ -231,6 +260,11 @@ class RuleStore:
             abstention_bonus = 0.8 if card.abstention_hint and is_degraded else 0.0
             score = round(card.priority + specificity_bonus + abstention_bonus + 0.1 * keyword_overlap, 4)
             entry = card.to_dict()
+            entry.pop("visual_vector")
+            if card.visual_vector and len(card.visual_vector) == len(visual_vector):
+                similarity = sum(x*y for x,y in zip(card.visual_vector, visual_vector))
+                score += 0.2 * similarity
+                entry["visual_similarity"] = round(similarity, 6)
             entry["score"] = score
             entry["matched_conditions"] = matched_keys
             scored_rules.append((score, entry))

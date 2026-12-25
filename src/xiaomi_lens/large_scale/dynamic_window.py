@@ -2,42 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import hashlib
+from dataclasses import dataclass, asdict, field
 import json
 import logging
 import math
 from pathlib import Path
-import tempfile
 
-from affine import Affine
 import numpy as np
 from PIL import Image
 import rasterio
-from rasterio.enums import Resampling
-from rasterio.windows import Window, from_bounds
 
 from xiaomi_lens.large_scale.prior_screening import (
     OpticalImageMetadata,
     PriorRegionOfInterest,
     extract_wgs84_bbox,
-    is_same_raster_grid,
 )
 from xiaomi_lens.local_demo.geoio import read_window
 from xiaomi_lens.local_demo.geojob import axis_windows
 from xiaomi_lens.model.base_interpreter import (
     BaseLandslideInterpreter,
     JsonValue,
-    RagCaseItem,
-    RagContextPayload,
-    RagRuleItem,
 )
-from xiaomi_lens.rag.case_store import StatValue
 from xiaomi_lens.rag.retriever import BimodalRetriever
-from xiaomi_lens.train.data.domain import (
-    compute_physical_stats_from_arrays,
-    format_physical_summary,
-)
+from xiaomi_lens.rag.observations import observe, fingerprint, file_sha, SEGMENT
+from .prior_screening import read_registered, grid_layer
+import inspect
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +48,11 @@ class DynamicWindowConfig:
     top_k_rules: int = 3
     top_k_cases: int = 2
     structured_output: bool = True
+    seed: int = 42
+    knowledge_version: str = ""
+    model_version: str = ""
+    task: str = "T2"
+    coherence_min: float = .3
 
 
 @dataclass(kw_only=True)
@@ -74,6 +68,9 @@ class ExpandedWindowPlan:
     prior_mode: str
     wgs84_bbox: list[float] | None
     expansion_direction_xy: list[float]
+    downslope_aspect_deg: float | None = None
+    coarse_mode: str = "optical_only"
+    active_modalities: list[str] = field(default_factory=lambda:["RGB"])
 
     def to_contract_dict(self) -> dict[str, JsonValue]:
         wgs84_value: JsonValue = (
@@ -90,6 +87,9 @@ class ExpandedWindowPlan:
             "prior_sources": list(self.prior_sources),
             "prior_mode": self.prior_mode,
             "wgs84_bbox": wgs84_value,
+            "downslope_aspect_deg":self.downslope_aspect_deg,
+            "coarse_mode":self.coarse_mode,
+            "active_modalities":self.active_modalities,
             "expansion_direction_xy": [
                 round(float(self.expansion_direction_xy[0]), 4),
                 round(float(self.expansion_direction_xy[1]), 4),
@@ -123,37 +123,10 @@ class WindowInterpretationRecord:
     prob_map_path: str
     mask_path: str
     from_cache: bool = False
+    evidence: dict = field(default_factory=dict)
 
-    def to_json_dict(self) -> dict[str, JsonValue]:
-        wgs84_value: JsonValue = (
-            [float(val) for val in self.wgs84_bbox]
-            if self.wgs84_bbox is not None
-            else None
-        )
-        return {
-            "window_id": self.window_id,
-            "roi_id": self.roi_id,
-            "window_xywh": [int(val) for val in self.window_xywh],
-            "core_window_xywh": [int(val) for val in self.core_window_xywh],
-            "expanded_window_xywh": [int(val) for val in self.expanded_window_xywh],
-            "prior_score": round(float(self.prior_score), 4),
-            "prior_sources": list(self.prior_sources),
-            "prior_mode": self.prior_mode,
-            "wgs84_bbox": wgs84_value,
-            "model_name": self.model_name,
-            "seconds": round(float(self.seconds), 4),
-            "prompt_tokens": int(self.prompt_tokens),
-            "generated_tokens": int(self.generated_tokens),
-            "mask_count": int(self.mask_count),
-            "predicted_pixels": int(self.predicted_pixels),
-            "answer": self.answer,
-            "raw_answer": self.raw_answer,
-            "physical_summary": self.physical_summary,
-            "physical_stats": dict(self.physical_stats),
-            "prob_map_path": self.prob_map_path,
-            "mask_path": self.mask_path,
-            "from_cache": bool(self.from_cache),
-        }
+    def to_json_dict(self):
+        return asdict(self)
 
 
 def clamp_window_to_image(
@@ -213,6 +186,8 @@ def split_expanded_window(
     block_size_pixels: int = 128,
 ) -> list[list[int]]:
     """当外扩视窗超过单次推理上限时，复用 geojob.axis_windows 拆分为重叠子视窗并裁剪空白角块。"""
+    if not 0<=config.sub_window_overlap_pixels<config.sub_window_edge_pixels:
+        raise ValueError("子窗重叠须小于子窗宽度")
     exp_x, exp_y, exp_w, exp_h = expanded_window_xywh
     if (
         exp_w <= config.max_single_window_edge_pixels
@@ -342,22 +317,9 @@ def expand_roi_window(
     effective_config = config if config is not None else DynamicWindowConfig()
     core_x, core_y, core_w, core_h = roi.core_window_xywh
     major_edge = max(core_w, core_h)
-    base_margin_x = max(
-        effective_config.min_context_margin_pixels,
-        int(round(effective_config.context_margin_ratio * core_w)),
-    )
-    base_margin_y = max(
-        effective_config.min_context_margin_pixels,
-        int(round(effective_config.context_margin_ratio * core_h)),
-    )
-    # 短轴适当加宽，避免狭长滑坡周边道路、房屋、水系等承灾体被机械截断。
-    minor_axis_bonus = int(round(0.20 * major_edge))
-    if core_w < core_h:
-        base_margin_x = max(base_margin_x, minor_axis_bonus)
-    elif core_h < core_w:
-        base_margin_y = max(base_margin_y, minor_axis_bonus)
-    else:
-        pass
+    contextual = effective_config.task in ("T3","T4","T5")
+    margin=max(effective_config.min_context_margin_pixels,int(round(effective_config.context_margin_ratio*major_edge)))
+    base_margin_y=base_margin_x=margin if contextual else min(margin,max(8,int(.12*major_edge)))
 
     grad_x = float(roi.dominant_gradient_xy[0]) if len(roi.dominant_gradient_xy) >= 2 else 0.0
     grad_y = float(roi.dominant_gradient_xy[1]) if len(roi.dominant_gradient_xy) >= 2 else 0.0
@@ -367,7 +329,7 @@ def expand_roi_window(
     extra_top = 0
     extra_bottom = 0
     direction_xy = [0.0, 0.0]
-    if grad_norm > 1e-4:
+    if contextual and roi.downslope_aspect_deg is not None and grad_norm > 1e-4:
         unit_x = grad_x / grad_norm
         unit_y = grad_y / grad_norm
         direction_xy = [unit_x, unit_y]
@@ -414,252 +376,73 @@ def expand_roi_window(
         prior_mode=roi.prior_mode,
         wgs84_bbox=extract_wgs84_bbox(exp_xyxy, optical_meta),
         expansion_direction_xy=direction_xy,
+        downslope_aspect_deg=roi.downslope_aspect_deg if contextual else None,
     )
 
 
-def read_resampled_single_band_crop(
-    raster_path: Path,
-    same_grid_flag: bool,
-    optical_meta: OpticalImageMetadata,
-    window_xywh: list[int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """读取与光学窗口像素级对齐的 DEM 或 InSAR 单波段裁剪数组。"""
-    win_x, win_y, win_w, win_h = window_xywh
-    with rasterio.open(raster_path) as dataset:
-        if same_grid_flag:
-            read_win = Window(win_x, win_y, win_w, win_h)
-            arr = dataset.read(1, window=read_win).astype(np.float32)
-            valid = (dataset.read_masks(1, window=read_win) > 0) & np.isfinite(arr)
-        else:
-            assert optical_meta["transform"] is not None
-            affine_opt = Affine(*optical_meta["transform"])
-            left_x, top_y = affine_opt * (win_x, win_y)
-            right_x, bottom_y = affine_opt * (win_x + win_w, win_y + win_h)
-            src_win = from_bounds(
-                min(left_x, right_x),
-                min(top_y, bottom_y),
-                max(left_x, right_x),
-                max(top_y, bottom_y),
-                transform=dataset.transform,
-            )
-            arr = dataset.read(
-                1,
-                window=src_win,
-                out_shape=(win_h, win_w),
-                resampling=Resampling.bilinear,
-                boundless=True,
-                fill_value=0.0,
-            ).astype(np.float32)
-            valid = (
-                dataset.read_masks(
-                    1,
-                    window=src_win,
-                    out_shape=(win_h, win_w),
-                    resampling=Resampling.nearest,
-                    boundless=True,
-                )
-                > 0
-            ) & np.isfinite(arr)
-        if dataset.nodata is not None and math.isfinite(float(dataset.nodata)):
-            valid &= arr != float(dataset.nodata)
-        else:
-            pass
-    return arr, valid
+def compute_window_cache_id(strategy_name,roi_id,window_xywh,model_name,*,evidence=None):
+    return fingerprint(["window-v2",strategy_name,roi_id,window_xywh,model_name,evidence])
 
 
-def read_bitemporal_sar_proxy_crop(
-    sar_pre_path: Path,
-    sar_post_path: Path,
-    same_grid_flag: bool,
-    optical_meta: OpticalImageMetadata,
-    window_xywh: list[int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """将双时相 SAR 后向散射绝对差分重采样至光学视窗尺寸，作为缺失 InSAR 时的代理通道。"""
-    win_x, win_y, win_w, win_h = window_xywh
-    with rasterio.open(sar_pre_path) as pre_ds, rasterio.open(sar_post_path) as post_ds:
-        band_count = min(int(pre_ds.count), int(post_ds.count))
-        band_indexes = list(range(1, band_count + 1))
-        if same_grid_flag:
-            read_win = Window(win_x, win_y, win_w, win_h)
-            pre_arr = pre_ds.read(band_indexes, window=read_win).astype(np.float32)
-            post_arr = post_ds.read(band_indexes, window=read_win).astype(np.float32)
-            pre_valid = (pre_ds.read_masks(band_indexes, window=read_win) > 0).all(axis=0)
-            post_valid = (post_ds.read_masks(band_indexes, window=read_win) > 0).all(axis=0)
-        else:
-            assert optical_meta["transform"] is not None
-            affine_opt = Affine(*optical_meta["transform"])
-            left_x, top_y = affine_opt * (win_x, win_y)
-            right_x, bottom_y = affine_opt * (win_x + win_w, win_y + win_h)
-            src_win = from_bounds(
-                min(left_x, right_x),
-                min(top_y, bottom_y),
-                max(left_x, right_x),
-                max(top_y, bottom_y),
-                transform=pre_ds.transform,
-            )
-            pre_arr = pre_ds.read(
-                band_indexes,
-                window=src_win,
-                out_shape=(band_count, win_h, win_w),
-                resampling=Resampling.bilinear,
-                boundless=True,
-                fill_value=0.0,
-            ).astype(np.float32)
-            post_arr = post_ds.read(
-                band_indexes,
-                window=src_win,
-                out_shape=(band_count, win_h, win_w),
-                resampling=Resampling.bilinear,
-                boundless=True,
-                fill_value=0.0,
-            ).astype(np.float32)
-            pre_valid = (
-                pre_ds.read_masks(
-                    band_indexes,
-                    window=src_win,
-                    out_shape=(band_count, win_h, win_w),
-                    resampling=Resampling.nearest,
-                    boundless=True,
-                )
-                > 0
-            ).all(axis=0)
-            post_valid = (
-                post_ds.read_masks(
-                    band_indexes,
-                    window=src_win,
-                    out_shape=(band_count, win_h, win_w),
-                    resampling=Resampling.nearest,
-                    boundless=True,
-                )
-                > 0
-            ).all(axis=0)
-    diff_map = np.abs(post_arr - pre_arr).mean(axis=0).astype(np.float32)
-    valid = pre_valid & post_valid & np.isfinite(diff_map)
-    return diff_map, valid
-
-
-def load_cached_window_records(log_path: Path) -> dict[str, WindowInterpretationRecord]:
-    """从增量 JSONL 缓存加载已完成且概率图文件存在的精细视窗记录。"""
-    cached: dict[str, WindowInterpretationRecord] = {}
-    if not log_path.exists():
-        return cached
+def model_dependencies(interpreter, previous=None):
+    """只读复算时核查原模型内容。显式传入模型时同时比较配置及身份。"""
+    if interpreter is None:
+        if not previous:
+            raise ValueError("复算缺少模型指纹")
+        paths=previous["files"]
+        identity=dict(previous)
     else:
-        for raw_line in log_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            else:
-                pass
-            item = json.loads(stripped)
-            prob_path = Path(str(item["prob_map_path"]))
-            if not prob_path.exists():
-                continue
-            else:
-                pass
-            wgs84_raw = item.get("wgs84_bbox")
-            wgs84_bbox = (
-                [float(v) for v in wgs84_raw]
-                if isinstance(wgs84_raw, list)
-                else None
-            )
-            record = WindowInterpretationRecord(
-                window_id=str(item["window_id"]),
-                roi_id=str(item["roi_id"]),
-                window_xywh=[int(v) for v in item["window_xywh"]],
-                core_window_xywh=[int(v) for v in item["core_window_xywh"]],
-                expanded_window_xywh=[int(v) for v in item["expanded_window_xywh"]],
-                prior_score=float(item["prior_score"]),
-                prior_sources=[str(v) for v in item["prior_sources"]],
-                prior_mode=str(item["prior_mode"]),
-                wgs84_bbox=wgs84_bbox,
-                model_name=str(item["model_name"]),
-                seconds=float(item["seconds"]),
-                prompt_tokens=int(item["prompt_tokens"]),
-                generated_tokens=int(item["generated_tokens"]),
-                mask_count=int(item["mask_count"]),
-                predicted_pixels=int(item["predicted_pixels"]),
-                answer=str(item["answer"]),
-                raw_answer=str(item["raw_answer"]),
-                physical_summary=str(item["physical_summary"]),
-                physical_stats=dict(item.get("physical_stats", {})),
-                prob_map_path=str(prob_path),
-                mask_path=str(item["mask_path"]),
-                from_cache=True,
-            )
-            cached[record.window_id] = record
-        return cached
+        config=getattr(interpreter,"config",None)
+        checkpoint=getattr(interpreter,"checkpoint",None)
+        paths=[str(checkpoint)] if checkpoint else []
+        if getattr(config,"sam2_checkpoint_path",None) and getattr(config,"sam2_backend",None)=="official":
+            paths.append(config.sam2_checkpoint_path)
+        if getattr(config,"qwen_model_path",None) and getattr(config,"llm_backend",None)=="qwen3_5":
+            paths.extend(str(p) for p in Path(config.qwen_model_path).iterdir() if p.suffix in (".json",".safetensors"))
+        identity=dict(name=interpreter.model_name,config=str(config),version=getattr(interpreter,"cache_version",None),
+            options={key:getattr(interpreter,key,None) for key in ("max_new_tokens","max_seq_len","rgb_only")})
+    identity["files"]={str(p):file_sha(p) for p in paths}
+    return identity
 
 
-def compute_window_cache_id(
-    strategy_name: str,
-    roi_id: str,
-    window_xywh: list[int],
-    model_name: str,
-) -> str:
-    """生成稳定可读的视窗缓存键，确保断点续跑与跨策略缓存隔离。"""
-    coord_tag = f"{window_xywh[0]}_{window_xywh[1]}_{window_xywh[2]}_{window_xywh[3]}"
-    digest = hashlib.sha1(
-        f"{strategy_name}|{roi_id}|{coord_tag}|{model_name}".encode("utf-8")
-    ).hexdigest()[:10]
-    return f"{roi_id}_{coord_tag}_{digest}"
+def load_cached_window_records(log_path):
+    cached={}
+    if log_path.is_file():
+        with log_path.open() as handle:
+            for line in handle:
+                try:
+                    row=json.loads(line)
+                    checksum=row.pop("checksum")
+                    if checksum==fingerprint(row) and row.get("evidence",{}).get("version")==2:
+                        record=WindowInterpretationRecord(**row)
+                        record.from_cache=True
+                        cached[record.window_id]=record
+                except (KeyError,TypeError,ValueError):
+                    continue
+    return cached
 
 
-def build_rag_payload_for_window(
-    physical_stats: dict[str, StatValue],
-    physical_summary: str,
-    rgb_image: Image.Image,
-    wgs84_bbox: list[float] | None,
-    window_id: str,
-    retriever: BimodalRetriever | None,
-    config: DynamicWindowConfig,
-) -> RagContextPayload:
-    """组装当前视窗的双模态 RAG 上下文，严格通过纯文本与元数据解耦。"""
-    rules_payload: list[RagRuleItem] = []
-    cases_payload: list[RagCaseItem] = []
-    abstention_gated = False
-    if retriever is not None and (config.use_rule_rag or config.use_case_rag):
-        with tempfile.TemporaryDirectory(prefix="large_scale_rag_") as temp_dir:
-            temp_rgb = Path(temp_dir) / f"{window_id}.png"
-            rgb_image.save(temp_rgb)
-            retrieval_result = retriever.retrieve(
-                physical_stats,
-                [temp_rgb],
-                use_rule_rag=config.use_rule_rag,
-                use_case_rag=config.use_case_rag,
-                top_k_rules=config.top_k_rules,
-                top_k_cases=config.top_k_cases,
-                query_id=window_id,
-                query_footprint=wgs84_bbox,
-            )
-        abstention_gated = bool(retrieval_result.abstention_gated)
-        for rule_item in retrieval_result.rules:
-            rules_payload.append(
-                {
-                    "rule_id": str(rule_item.get("rule_id", "RULE")),
-                    "title": str(rule_item.get("title", "")),
-                    "rule_text": str(rule_item.get("rule_text", "")),
-                }
-            )
-        for case_item in retrieval_result.cases:
-            cases_payload.append(
-                {
-                    "case_id": str(case_item.get("case_id", "CASE")),
-                    "case_type": str(case_item.get("case_type", "")),
-                    "summary_text": str(case_item.get("summary_text", "")),
-                }
-            )
-    else:
-        pass
-    return {
-        "physical_summary": physical_summary,
-        "retrieved_rules": rules_payload,
-        "retrieved_cases": cases_payload,
-        "use_phys_summary": config.use_phys_summary,
-        "use_rule_rag": config.use_rule_rag and bool(rules_payload),
-        "use_case_rag": config.use_case_rag and bool(cases_payload),
-        "structured_output": config.structured_output,
-        "abstention_gated": abstention_gated,
-    }
+def window_observation(optical_path,meta,window,paths,coherence_min):
+    image,valid=read_window(optical_path,meta,window=window)
+    layers={"RGB":grid_layer(meta,window,np.asarray(image),valid)}
+    rejected={}
+    for name,path in paths.items():
+        if not path or name not in ("DEM","InSAR","IR","RGB_pre","roads"):
+            continue
+        try:
+            with rasterio.open(path) as dataset:
+                layer=read_registered(dataset,meta,window,bands=(1,2,3) if name=="RGB_pre" else (1,))
+            if name=="InSAR" and paths.get("coherence"):
+                with rasterio.open(paths["coherence"]) as quality:
+                    q=read_registered(quality,meta,window)
+                    layer.valid_mask &= q.valid_mask & (q.values>=coherence_min)
+            layers[name]=layer
+        except (ValueError,IndexError) as exc:
+            rejected[name]=str(exc)
+    state=observe(layers)
+    state.rejected.update(rejected)
+    state.supplied.update(rejected)
+    return state
 
 
 def interpret_window_plans(
@@ -678,199 +461,111 @@ def interpret_window_plans(
     config: DynamicWindowConfig | None = None,
     prompt_override: str = "",
     eval_only: bool = False,
+    *, ir_path=None,rgb_pre_path=None,roads_path=None,policy=None,model_identity=None,
 ) -> list[WindowInterpretationRecord]:
-    """逐视窗读取多源对齐输入、调用统一解释器接口并增量缓存推理日志与概率图。"""
-    effective_config = config if config is not None else DynamicWindowConfig()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    windows_dir = output_dir / "windows"
-    windows_dir.mkdir(parents=True, exist_ok=True)
-    log_path = output_dir / "roi_logs.jsonl"
-
-    model_name = interpreter.model_name if interpreter is not None else "cached_model"
-    cached_records = load_cached_window_records(log_path)
-    cached_by_roi_window: dict[tuple[str, tuple[int, int, int, int]], WindowInterpretationRecord] = {
-        (
-            rec.roi_id,
-            (rec.window_xywh[0], rec.window_xywh[1], rec.window_xywh[2], rec.window_xywh[3]),
-        ): rec
-        for rec in cached_records.values()
-    }
-    is_same_dem = is_same_raster_grid(optical_meta, dem_path) if dem_path is not None else False
-    is_same_insar = (
-        is_same_raster_grid(optical_meta, insar_path) if insar_path is not None else False
-    )
-    is_same_coh = (
-        is_same_raster_grid(optical_meta, coherence_path)
-        if coherence_path is not None
-        else False
-    )
-    is_same_sar = (
-        is_same_raster_grid(optical_meta, sar_pre_path)
-        if (sar_pre_path is not None and sar_post_path is not None)
-        else False
-    )
-
-    records: list[WindowInterpretationRecord] = []
+    """以实际输入、策略、窗口、权重及知识的内容身份读写缓存。"""
+    config=config or DynamicWindowConfig()
+    paths=dict(RGB=optical_path,DEM=dem_path,InSAR=insar_path,coherence=coherence_path,
+               SAR_pre=sar_pre_path,SAR_post=sar_post_path,IR=ir_path,RGB_pre=rgb_pre_path,roads=roads_path)
+    windows_dir=output_dir/"windows"
+    log_path=output_dir/"roi_logs.jsonl"
+    receipt=output_dir/"window_run.json"
+    prior=json.loads(receipt.read_text()) if eval_only else {}
+    model=model_identity or model_dependencies(interpreter,prior.get("model"))
+    package=Path(__file__).resolve().parents[1]
+    sources=[*sorted((package/"large_scale").glob("*.py")),*sorted((package/"rag").glob("*.py")),
+             *(package/"model"/k for k in ("base_interpreter.py","physical_adapter.py","qwen35_sam2_interpreter.py",
+                                          "xiaomi_lens_interpreter.py"))]
+    knowledge=None
+    if retriever:
+        from copy import copy
+        retriever=copy(retriever)
+        if not config.use_rule_rag:
+            retriever.rule_store=None
+        if not config.use_case_rag:
+            retriever.case_store=None
+        knowledge={k:v for k,v in vars(retriever).items() if k not in ("rule_store","case_store")}
+        knowledge.update(rules=vars(retriever.rule_store) if retriever.rule_store else None,
+                         cases=vars(retriever.case_store) if retriever.case_store else None)
+    context=fingerprint([strategy_name,{k:file_sha(v) for k,v in paths.items() if v},optical_meta,
+                         asdict(config),policy,prompt_override,knowledge,model,[file_sha(p) for p in sources],
+                         [plan.to_contract_dict() for plan in window_plans]])
+    if eval_only and prior.get("context")!=context:
+        raise ValueError("复算拒绝，输入、提示、模型、知识或策略发生变化")
+    if not eval_only:
+        windows_dir.mkdir(parents=True,exist_ok=True)
+        log_path.touch(exist_ok=True)
+    cached=load_cached_window_records(log_path)
+    records=[]
+    # 同策略、问题和输入下，完全相同的扩展窗口只推理、聚合一次。
+    # 保留所有原始候选的 ID 及来源，部分相交的窗口仍单独解释。
+    groups = {}
     for plan in window_plans:
-        for sub_window in plan.sub_windows_xywh:
-            window_id = compute_window_cache_id(
-                strategy_name, plan.roi_id, sub_window, model_name
-            )
-            roi_win_key = (plan.roi_id, (sub_window[0], sub_window[1], sub_window[2], sub_window[3]))
-            if window_id in cached_records:
-                records.append(cached_records[window_id])
+        for sub in plan.sub_windows_xywh:
+            groups.setdefault(tuple(sub), []).append(plan)
+    for plan in window_plans:
+        for sub in plan.sub_windows_xywh:
+            linked = groups.pop(tuple(sub), None)
+            if not linked:
                 continue
-            elif eval_only and roi_win_key in cached_by_roi_window:
-                records.append(cached_by_roi_window[roi_win_key])
+            state=window_observation(optical_path,optical_meta,sub,paths,config.coherence_min)
+            key=compute_window_cache_id(strategy_name,plan.roi_id,sub,model["name"],evidence=[context,state.identity()])
+            record=cached.get(key)
+            if record is not None and all(Path(path).is_file() and file_sha(path)==record.evidence.get(name)
+                    for path,name in ((record.prob_map_path,"prob_sha"),(record.mask_path,"mask_sha"))):
+                records.append(record)
                 continue
+            if eval_only or interpreter is None:
+                raise FileNotFoundError(f"缺少完整匹配的视窗证据 {key}")
+            x,y,w,h=sub
+            bbox=extract_wgs84_bbox([x,y,x+w,y+h],optical_meta)
+            rgb=state.layers["RGB"]
+            enabled=config.use_rule_rag or config.use_case_rag
+            prompt=prompt_override or SEGMENT
+            extra={}
+            if rgb.valid_mask.any():
+                if "observation" in inspect.signature(interpreter.predict).parameters:
+                    extra=dict(observation=state,task=config.task,retriever=retriever if enabled else None,
+                               query=dict(query_id=key,query_footprint=bbox,top_k_rules=config.top_k_rules,top_k_cases=config.top_k_cases))
+                else:
+                    for name in ("DEM","InSAR"):
+                        if name in state.layers:
+                            layer=state.layers[name]
+                            extra[name.lower()]=np.where(layer.valid_mask,layer.values,np.nan)
+                pred=interpreter.predict(rgb.values,prompt=prompt,**extra)
+                prob=np.where(rgb.valid_mask,pred.prob_map,0).astype("f")
+                mask=pred.mask & rgb.valid_mask
             else:
-                pass
-            if eval_only:
-                raise FileNotFoundError(
-                    f"eval_only 模式下缺少缓存视窗 {window_id}，请先运行推理生成 {log_path}"
-                )
-            else:
-                pass
-            if interpreter is None:
-                raise ValueError("非 eval_only 模式下必须提供 BaseLandslideInterpreter 实例")
-            else:
-                pass
-
-            rgb_image, optical_valid = read_window(optical_path, optical_meta, window=sub_window)
-            rgb_array = np.asarray(rgb_image, dtype=np.float32)
-
-            dem_crop: np.ndarray | None = None
-            dem_valid: np.ndarray | None = None
-            if dem_path is not None:
-                dem_crop, dem_valid = read_resampled_single_band_crop(
-                    dem_path, is_same_dem, optical_meta, sub_window
-                )
-            else:
-                pass
-
-            insar_crop: np.ndarray | None = None
-            insar_valid: np.ndarray | None = None
-            insar_unit = "编码相对值（0-255，非绝对mm/yr速率）"
-            if insar_path is not None:
-                insar_crop, insar_valid = read_resampled_single_band_crop(
-                    insar_path, is_same_insar, optical_meta, sub_window
-                )
-                insar_unit = "外置InSAR栅格相对值（非绝对mm/yr速率）"
-            elif sar_pre_path is not None and sar_post_path is not None:
-                insar_crop, insar_valid = read_bitemporal_sar_proxy_crop(
-                    sar_pre_path, sar_post_path, is_same_sar, optical_meta, sub_window
-                )
-                insar_unit = "双时相SAR后向散射绝对差代理值（dB，非InSAR形变）"
-            else:
-                pass
-
-            coh_crop: np.ndarray | None = None
-            if coherence_path is not None:
-                coh_crop, _ = read_resampled_single_band_crop(
-                    coherence_path, is_same_coh, optical_meta, sub_window
-                )
-            else:
-                pass
-
-            raw_stats = compute_physical_stats_from_arrays(
-                rgb_array,
-                dem=dem_crop,
-                insar=insar_crop,
-                optical_valid=optical_valid,
-                dem_valid=dem_valid,
-                insar_valid=insar_valid,
-                geotransform=optical_meta["transform"],
-                insar_unit=insar_unit,
-                coherence=coh_crop,
-            )
-            physical_summary = format_physical_summary(raw_stats)
-            stats_for_rag: dict[str, StatValue] = {
-                str(k): v
-                for k, v in raw_stats.items()
-                if isinstance(v, (str, int, float, bool))
-            }
-            stats_for_json: dict[str, JsonValue] = {
-                str(k): v
-                for k, v in raw_stats.items()
-                if isinstance(v, (str, int, float, bool)) or v is None
-            }
-            sub_xyxy = [
-                sub_window[0],
-                sub_window[1],
-                sub_window[0] + sub_window[2],
-                sub_window[1] + sub_window[3],
-            ]
-            sub_wgs84 = extract_wgs84_bbox(sub_xyxy, optical_meta)
-            rag_context = build_rag_payload_for_window(
-                physical_stats=stats_for_rag,
-                physical_summary=physical_summary,
-                rgb_image=rgb_image,
-                wgs84_bbox=sub_wgs84,
-                window_id=window_id,
-                retriever=retriever,
-                config=effective_config,
-            )
-
-            if not optical_valid.any():
-                prob_map = np.zeros((sub_window[3], sub_window[2]), dtype=np.float32)
-                mask_bool = np.zeros((sub_window[3], sub_window[2]), dtype=np.bool_)
-                answer_text = "该视窗全为无效像元，已跳过推理。"
-                raw_answer_text = answer_text
-                elapsed_seconds = 0.0
-                prompt_tokens = 0
-                generated_tokens = 0
-                mask_count = 0
-            else:
-                prediction = interpreter.predict(
-                    rgb=rgb_image,
-                    dem=dem_crop,
-                    insar=insar_crop,
-                    rag_context=rag_context,
-                    prompt=prompt_override,
-                )
-                prob_map = np.where(optical_valid, prediction.prob_map, 0.0).astype(np.float32)
-                mask_bool = prediction.mask & optical_valid
-                answer_text = prediction.answer
-                raw_answer_text = prediction.raw_answer
-                elapsed_seconds = float(prediction.seconds)
-                prompt_tokens = int(prediction.prompt_tokens)
-                generated_tokens = int(prediction.generated_tokens)
-                mask_count = int(prediction.mask_count)
-
-            prob_path = windows_dir / f"{window_id}_prob.npy"
-            mask_path = windows_dir / f"{window_id}_mask.png"
-            np.save(prob_path, prob_map.astype(np.float16))
-            Image.fromarray(mask_bool.astype(np.uint8) * 255).save(mask_path)
-
-            record = WindowInterpretationRecord(
-                window_id=window_id,
-                roi_id=plan.roi_id,
-                window_xywh=list(sub_window),
-                core_window_xywh=list(plan.core_window_xywh),
-                expanded_window_xywh=list(plan.expanded_window_xywh),
-                prior_score=plan.prior_score,
-                prior_sources=list(plan.prior_sources),
-                prior_mode=plan.prior_mode,
-                wgs84_bbox=sub_wgs84,
-                model_name=model_name,
-                seconds=elapsed_seconds,
-                prompt_tokens=prompt_tokens,
-                generated_tokens=generated_tokens,
-                mask_count=mask_count,
-                predicted_pixels=int(mask_bool.sum()),
-                answer=answer_text,
-                raw_answer=raw_answer_text,
-                physical_summary=physical_summary,
-                physical_stats=stats_for_json,
-                prob_map_path=str(prob_path),
-                mask_path=str(mask_path),
-                from_cache=False,
-            )
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record.to_json_dict(), ensure_ascii=False) + "\n")
+                pred=None
+                prob=np.zeros((h,w),np.float32)
+                mask=np.zeros((h,w),bool)
+            prob_path=windows_dir/(key+".npy")
+            mask_path=windows_dir/(key+".png")
+            np.save(prob_path,prob)
+            Image.fromarray(mask.astype(np.uint8)*255).save(mask_path)
+            evidence=dict(version=2,context=context,prob_sha=file_sha(prob_path),mask_sha=file_sha(mask_path),
+                          active_modalities=list(state.layers),rejected=state.rejected,coarse_mode=plan.coarse_mode,
+                          roi_ids=[item.roi_id for item in linked],
+                          downslope_aspect_deg=plan.downslope_aspect_deg,detail=pred.extra if pred else {})
+            record=WindowInterpretationRecord(window_id=key,roi_id=plan.roi_id,window_xywh=sub,
+                core_window_xywh=plan.core_window_xywh,expanded_window_xywh=plan.expanded_window_xywh,
+                prior_score=max(item.prior_score for item in linked),
+                prior_sources=sorted({src for item in linked for src in item.prior_sources}),prior_mode=plan.prior_mode,
+                wgs84_bbox=bbox,model_name=model["name"],seconds=float(pred.seconds) if pred else 0.,
+                prompt_tokens=pred.prompt_tokens if pred else 0,generated_tokens=pred.generated_tokens if pred else 0,
+                mask_count=pred.mask_count if pred else 0,predicted_pixels=int(mask.sum()),
+                answer=pred.answer if pred else "窗口无有效光学像元",raw_answer=pred.raw_answer if pred else "",
+                physical_summary=state.summary,physical_stats=state.stats,prob_map_path=str(prob_path),
+                mask_path=str(mask_path),evidence=evidence)
+            row=asdict(record)
+            row["checksum"]=fingerprint(row)
+            with log_path.open("a") as handle:
+                handle.write(json.dumps(row,ensure_ascii=False)+"\n")
             records.append(record)
-            logger.info(
-                f"视窗解译完成: strategy={strategy_name} window_id={window_id} "
-                f"pixels={record.predicted_pixels} seconds={record.seconds:.2f}"
-            )
+    receipt_data=dict(context=context,model=model,windows=[r.window_id for r in records])
+    if eval_only:
+        if prior!=receipt_data:
+            raise ValueError("视窗集合与已记录版本不符")
+    else:
+        receipt.write_text(json.dumps(receipt_data,ensure_ascii=False,indent=2))
     return records

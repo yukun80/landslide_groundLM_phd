@@ -334,36 +334,28 @@ def load_rgb_array(image_input: ImageInput) -> np.ndarray:
         raise TypeError(f"不支持的 RGB 输入类型: {type(image_input).__name__}")
 
 
-def load_single_channel_array(image_input: ImageInput | None) -> np.ndarray | None:
-    """将 DEM 或 InSAR 输入统一为 float32 二维数组 (H, W)，保留原始数值量纲。"""
+def load_single_channel_array(image_input: ImageInput | None, *, return_valid=False):
+    """无效值统一成 NaN。旧调用仍返回数组，可同时取单通道有效掩膜。"""
     if image_input is None:
-        return None
-    elif isinstance(image_input, (str, Path)):
-        with Image.open(Path(image_input)) as opened:
-            arr = np.asarray(opened, dtype=np.float32)
-        if arr.ndim == 3:
-            return arr[..., 0].astype(np.float32)
-        else:
-            return arr.astype(np.float32)
-    elif isinstance(image_input, Image.Image):
-        arr = np.asarray(image_input, dtype=np.float32)
-        if arr.ndim == 3:
-            return arr[..., 0].astype(np.float32)
-        else:
-            return arr.astype(np.float32)
-    elif isinstance(image_input, np.ndarray):
-        arr = image_input.astype(np.float32)
-        if arr.ndim == 3:
-            if arr.shape[0] in (1, 3) and arr.shape[-1] not in (1, 3):
-                return arr[0].astype(np.float32)
-            else:
-                return arr[..., 0].astype(np.float32)
-        elif arr.ndim == 2:
-            return arr
-        else:
-            raise ValueError(f"单波段物理栅格维度异常: shape={arr.shape}")
+        return (None, None) if return_valid else None
+    if isinstance(image_input, (str, Path)):
+        from ..rag.observations import read_layer
+        layer = read_layer(image_input)
+        values, valid = layer.values, layer.valid_mask
     else:
-        raise TypeError(f"不支持的物理栅格输入类型: {type(image_input).__name__}")
+        values = np.asarray(image_input, dtype=np.float32)
+        if values.ndim == 3 and values.shape[0] in (1,3) and values.shape[-1] not in (1,3):
+            values = np.moveaxis(values,0,-1)
+        if values.ndim not in (2,3):
+            raise ValueError(f"物理栅格维度异常 {values.shape}")
+        valid = np.isfinite(values)
+        nodata = getattr(image_input,"tag_v2",{}).get(42113)
+        if nodata is not None:
+            valid &= values != float(nodata)
+        if valid.ndim == 3:
+            valid = valid.all(-1)
+    array = np.where(valid,values if values.ndim==2 else values[...,0],np.nan).astype("f")
+    return (array,valid) if return_valid else array
 
 
 class BaseLandslideInterpreter(ABC):
@@ -379,6 +371,8 @@ class BaseLandslideInterpreter(ABC):
         insar: ImageInput | None = None,
         rag_context: RagContextInput = None,
         prompt: str = "",
+        *,
+        aux_modalities: dict | None = None,
     ) -> InterpreterPrediction:
         """执行单景或切片级滑坡分割与结构化地学解译。"""
 

@@ -1,7 +1,7 @@
-# 创新点一 Stage 1 配置：特征级多源物理对齐（冻结 Qwen3.5-4B 与 SAM-2 Image Encoder）
+# 第一阶段仅使用光学图，训练分割投影和解码器
 stage: 1
 seed: 20261209
-output_dir: outputs/qwen35_sam2_stage1
+output_dir: outputs/anymod_train/stage1
 
 model:
   qwen_model_path: checkpoints/Qwen3.5-4B
@@ -28,8 +28,8 @@ data:
   train_jsonl: datasets/landslide_lens_full_positive_v1/train.jsonl
   val_jsonl: datasets/landslide_lens_full_positive_v1/val.jsonl
   supplement_jsonl: null
-  multisource_only: true
-  use_physical_summary_prompt: true
+  multisource_only: false
+  use_physical_summary_prompt: false
   forbidden_benchmark_paths:
     - datasets/formal_benchmark_v2/benchmark.json
 

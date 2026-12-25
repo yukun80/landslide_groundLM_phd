@@ -2,6 +2,21 @@
 
 [返回文档目录](README.md)
 
+[上一节　模型使用](model_backbone_usage.md) · [下一节　大图使用](large-scale-usage.md)
+
+## 当前预览路径
+
+从[同地点预览](anymod-demo.md)进入。[观测读取](../src/xiaomi_lens/rag/observations.py)处理有效区与量纲。[发布校验](../src/xiaomi_lens/rag/snapshots.py)区分已审核发布和开发预览。
+
+- [知识读取器](../src/xiaomi_lens/rag/knowledge.py)按清单识别正式包。核对条目、父项、图表附件、出处、适用灾种和隔离范围。无截图表和无图案例按实际内容使用。
+- [规则](../src/xiaomi_lens/rag/rule_store.py)和[案例](../src/xiaomi_lens/rag/case_store.py)兼容旧格式，缺少适用依据的条目不进入新提示。
+- [检索](../src/xiaomi_lens/rag/retriever.py)先排除现场观测不支持的条目。缺少可靠初判或可比概率时，记录不可计算。相似案例不能代替现场量测。
+- [隔离](../src/xiaomi_lens/rag/isolation.py)把演示、评测、验证和部分资料缺失情况单独记账。没有完整空间证据时无法证明地理独立。
+
+## 历史入口和复现范围
+
+以下是早期版本说明。旧推理脚本、消融配置和训练数据模块保留了原来的摘要与缓存读取方式。仅按编号回放旧结果可能沿用旧观测。不要据此评价新路径，历史规模也不等于当前可用数。
+
 本框架在固定多图微调底座（`Xiaomi-Lens-0 + best.pt`）或后续自研模型之上，以零模型耦合方式集成**显式物理统计摘要**与**双模态 RAG（地学规则库 + 典型案例原型库）**，支持检索侧拒答硬门控、五重空间防泄漏审计、5 组消融实验与单样本多源推理。
 
 ## 模块布局
@@ -16,7 +31,7 @@
 - [tools/check_spatial_leakage.py](../tools/check_spatial_leakage.py)：五重空间防泄漏全量审计（样本 ID、`image_sha256`、`optical_sha256`、`dhash` 汉明距 ≤ 2、含安全缓冲 `footprint`）。
 - [tools/analyze_rag_ablation.py](../tools/analyze_rag_ablation.py)：生成 5 组消融总表、对比图、四类失败归因表与科研判断报告。
 
-## 常用命令
+## 旧版命令归档
 
 1. **纯 CPU 逻辑、拒答硬门控与零耦合自检**
    ```bash
@@ -48,7 +63,7 @@
    ./scripts/domain.sh tools/analyze_rag_ablation.py --exp-dir outputs/exp_formal_rag
    ```
 
-## 数据口径与验证边界
+## 历史数据口径与验证边界
 
 - 本地多模态 HDF5 的 InSAR 通道为 0–255 编码相对值（无绝对速率标定），物理摘要与规则库仅表述相对偏移、有效覆盖率与高频噪点代理，严禁编造绝对形变速率。
 - **缺失模态原生兼容**：当影像仅含清晰光学通道而缺失 DEM/InSAR（如 `GVLM_1.1_8bit`）时，`R13` 会提示排除/降权不可用 InSAR，但不会误触发拒答硬门控，也不会错注 `evidence_insufficient` 原型；仅当光学重度遮挡或全通道有效覆盖过低且命中硬拒答规则（`R21`/`R22`/`R28`）时才激活硬门控。

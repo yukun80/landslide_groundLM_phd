@@ -1,5 +1,5 @@
 # 大尺幅遥感影像由粗到精（Coarse-to-Fine）解译与三方案公平对比配置
-output_dir: outputs/large_scale_comparison
+output_dir: outputs/anymod_large_scale
 
 interpreter:
   # 子窗口 B 未训练完前使用过渡底座 xiaomi_lens；训练完成后一键切换 qwen35_sam2
@@ -44,6 +44,8 @@ optical_screening:
   morph_close_iterations: 1
 
 dynamic_window:
+  task: T2
+  seed: 42
   min_window_edge_pixels: 512
   max_single_window_edge_pixels: 1024
   context_margin_ratio: 0.35

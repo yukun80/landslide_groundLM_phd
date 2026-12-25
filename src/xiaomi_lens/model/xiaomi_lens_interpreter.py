@@ -184,6 +184,8 @@ class XiaomiLensInterpreter(BaseLandslideInterpreter):
         insar: ImageInput | None = None,
         rag_context: RagContextInput = None,
         prompt: str = "",
+        *,
+        aux_modalities: dict | None = None,
     ) -> InterpreterPrediction:
         """执行过渡底座推理并返回与 domain_runtime.predict 数值一致的掩码及连续概率图。"""
         start_seconds = time.monotonic()
@@ -261,6 +263,8 @@ class XiaomiLensInterpreter(BaseLandslideInterpreter):
         prob_map = self.reconstruct_prob_map(mask_bool, captured_logits)
         elapsed_seconds = float(result.get("seconds", time.monotonic() - start_seconds))
         extra: dict[str, JsonValue] = {
+            "ignored_modalities": sorted(aux_modalities or {}),
+            "limitations": "历史底座不支持按名称接入新图层或可靠性门控",
             "prompt_meta": prompt_meta,
             "rgb_only": self.rgb_only,
             "prob_map_source": "captured_mask_logits" if captured_logits else "binary_fallback",

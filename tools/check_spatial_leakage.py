@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from xiaomi_lens.rag.case_store import dhash_close, footprints_overlap
+from xiaomi_lens.rag.isolation import ExclusionIndex, demo_records, reserved, source_name, MULTI
 from xiaomi_lens.train.data.domain import ROOT, jsonlines, write_json
 
 JsonObject = dict[str, object]
@@ -220,39 +221,58 @@ def run_spatial_leakage_audit(
     buffer_deg: float,
     dhash_threshold: int,
     output_path: Path,
+    pairs_path: Path | None = None,
+    demo_path: Path | None = None,
+    internal_path: Path | None = None,
 ) -> JsonObject:
     """运行五重全量空间防泄漏审计并落盘审计报告。"""
     benchmark_samples = load_benchmark_samples(benchmark_path)
     case_entries = load_case_entries(cases_path)
-    train_records = [
-        row
-        for row in jsonlines(train_jsonl_path)
-        if row.get("source") == "multimodal-landslide-dataset"
-    ]
-    supplement_records = (
-        jsonlines(supplement_jsonl_path)
-        if supplement_jsonl_path is not None and supplement_jsonl_path.exists()
-        else []
-    )
-
+    train_records = jsonlines(train_jsonl_path)
+    supplement_records = jsonlines(supplement_jsonl_path) if supplement_jsonl_path else []
+    pairs = jsonlines(pairs_path) if pairs_path else []
+    demo = demo_records(demo_path) if demo_path else []
+    internal = jsonlines(internal_path) if internal_path else []
+    against = ExclusionIndex(benchmark_samples+demo+internal, buffer_deg)
+    others = [r for r in train_records if source_name(r) != MULTI]
+    train_records = [r for r in train_records if source_name(r)==MULTI]
+    strict = bool(demo_path or internal_path or pairs_path)
+    if not benchmark_samples:
+        raise ValueError("缺少评测隔离身份")
     all_leaks: list[JsonObject] = []
     checks_by_source: dict[str, dict[str, int]] = {}
 
-    for source_name, records, need_train in (
-        ("train_multimodal", train_records, False),
+    for group_name, records, need_train in (
+        ("train_multimodal", train_records, True),
+        ("other_train",others,True),("preferences",pairs,True),
         ("sft_supplement", supplement_records, True),
         ("cases_store", case_entries, True),
     ):
         counts, leaks = audit_source_against_benchmark(
-            source_name=source_name,
+            source_name=group_name,
             source_records=records,
             benchmark_samples=benchmark_samples,
             buffer_deg=buffer_deg,
             dhash_threshold=dhash_threshold,
             require_train_split=need_train,
         )
-        checks_by_source[source_name] = counts
+        if strict:
+            for record in records:
+                issue = "禁入来源" if reserved(record) else against.conflict(record)
+                if issue:
+                    leaks.append(dict(source=group_name,source_id=record.get("id"),reason=issue))
+        checks_by_source[group_name] = counts
         all_leaks.extend(leaks)
+
+    if strict:
+        protected = ExclusionIndex(benchmark_samples + demo, buffer_deg)
+        rejected = collections.Counter()
+        for row in internal:
+            reason = "禁入来源" if reserved(row) else protected.conflict(row)
+            if reason:
+                rejected[reason] += 1
+                all_leaks.append(dict(source="internal", source_id=row.get("id"), reason=reason))
+        checks_by_source["internal"] = dict(rejected)
 
     # 核查基准内部 source_sample_id 唯一性（防同一测试原图重复进入正样本与拒答样本）。
     seen_bench_sources: dict[str, str] = {}
@@ -294,14 +314,20 @@ def run_spatial_leakage_audit(
         "buffer_deg": float(buffer_deg),
         "dhash_threshold": int(dhash_threshold),
         "coverage": {
+            "preferences":compute_fingerprint_coverage(pairs),
+            "internal":compute_fingerprint_coverage(internal),
+            "other_train":compute_fingerprint_coverage(others),
+            "demo":compute_fingerprint_coverage(demo),
             "benchmark": compute_fingerprint_coverage(benchmark_samples),
             "cases_store": compute_fingerprint_coverage(case_entries),
             "train_multimodal": compute_fingerprint_coverage(train_records),
             "sft_supplement": compute_fingerprint_coverage(supplement_records),
         },
+        "identity_notes": "演示图的原图指纹取自已校验文件，光学指纹来自发布像素。差异哈希使用训练侧相同网格。空间覆盖只核查已知足迹。",
         "checks_by_source": checks_by_source,
         "leaks_found": len(all_leaks),
-        "spatial_isolation_verified": len(all_leaks) == 0,
+        "spatial_isolation_verified": len(all_leaks)==0 and all(row.get("footprint") for row in
+            train_records + others + case_entries + supplement_records + benchmark_samples + internal + pairs + demo),
         "leaks": all_leaks[:100],
     }
     write_json(output_path, audit_report)
@@ -317,6 +343,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--buffer-deg", type=float, default=0.002)
     parser.add_argument("--dhash-threshold", type=int, default=2)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--pairs",type=Path)
+    parser.add_argument("--demo-snapshot",type=Path)
+    parser.add_argument("--internal-jsonl",type=Path)
     return parser.parse_args()
 
 
@@ -337,7 +366,7 @@ def main() -> None:
         supplement_jsonl_path=supplement_path,
         buffer_deg=args.buffer_deg,
         dhash_threshold=args.dhash_threshold,
-        output_path=output_path,
+        output_path=output_path, pairs_path=args.pairs, demo_path=args.demo_snapshot, internal_path=args.internal_jsonl,
     )
     print(
         json.dumps(

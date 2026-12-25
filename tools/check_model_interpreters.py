@@ -286,11 +286,16 @@ class ModelInterpretersChecks(unittest.TestCase):
                 use_rule_rag=True,
                 use_case_rag=True,
                 query_id="query_sample_99",
+                available_modalities=("RGB","DEM","InSAR"),quantitative=("DEM",),
+                preliminary_probability=.5,query_footprint=[81.,20.,81.1,20.1],
             )
 
         # 正样本模式：生成 [SEG] 并解码出有效 (96, 96) 概率图。
         model.vlm.proxy_generation_mode = "positive"
-        pos_pred = interp.predict(rgb=rgb, dem=dem, insar=insar, rag_context=retrieval_result)
+        from xiaomi_lens.rag.observations import Layer
+        interp.pixel_resolution_meters=(10.,10.)
+        calibrated_dem=Layer(values=dem,valid_mask=np.isfinite(dem),unit="m")
+        pos_pred = interp.predict(rgb,calibrated_dem,insar,retrieval_result,"请分割滑坡")
         self.assertEqual(pos_pred.mask.shape, (96, 96))
         self.assertEqual(pos_pred.prob_map.shape, (96, 96))
         self.assertEqual(pos_pred.mask_count, 1)
@@ -332,7 +337,7 @@ class ModelInterpretersChecks(unittest.TestCase):
         # Stage 1 中 VLM 与 SAM-2 图像编码器必须保持冻结。
         self.assertFalse(any(p.requires_grad for p in model.vlm.parameters()))
         self.assertFalse(any(p.requires_grad for p in model.sam2_module.image_encoder.parameters()))
-        self.assertTrue(all(p.requires_grad for p in model.physical_adapter.parameters()))
+        self.assertFalse(any(p.requires_grad for p in model.physical_adapter.parameters()))
         self.assertTrue(all(p.requires_grad for p in model.seg_projector.parameters()))
 
         rgb = np.full((128, 128, 3), 100, dtype=np.uint8)
@@ -371,7 +376,7 @@ class ModelInterpretersChecks(unittest.TestCase):
         self.assertIsNotNone(out1.mask_loss)
         self.assertTrue(bool(torch.isfinite(out1.total_loss).item()))
         out1.total_loss.backward()
-        self.assertTrue(
+        self.assertFalse(
             any(
                 p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
                 for p in model.physical_adapter.parameters()
@@ -401,6 +406,7 @@ class ModelInterpretersChecks(unittest.TestCase):
         self.assertIsNotNone(out2_pos.lm_loss)
         self.assertIsNotNone(out2_pos.mask_loss)
         out2_pos.total_loss.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum()>0 for p in model.physical_adapter.parameters()))
 
         model.zero_grad(set_to_none=True)
         neg_row: dict[str, object] = {
@@ -615,6 +621,9 @@ class ModelInterpretersChecks(unittest.TestCase):
             Image.fromarray(pos_mask).save(tmp_path / "pos_mask.png")
             Image.fromarray(zero_mask).save(tmp_path / "zero_mask.png")
             Image.fromarray(valid_img).save(tmp_path / "valid.png")
+            low_valid = valid_img.copy()
+            low_valid[13:] = 0
+            Image.fromarray(low_valid).save(tmp_path / "low.png")
 
             val_rows: list[dict[str, object]] = [
                 {
@@ -649,7 +658,7 @@ class ModelInterpretersChecks(unittest.TestCase):
                     "should_abstain": True,
                     "images": [str(tmp_path / "neg.png")],
                     "mask": str(tmp_path / "zero_mask.png"),
-                    "valid": str(tmp_path / "valid.png"),
+                    "valid": str(tmp_path / "low.png"),
                     "physical_stats": {"optical_occluded": True, "optical_valid_ratio": 0.2},
                     "physical_summary": "存在严重遮挡/低有效覆盖，无法判断。",
                 },
@@ -668,6 +677,154 @@ class ModelInterpretersChecks(unittest.TestCase):
             summary_json = json.dumps(summary, ensure_ascii=False).lower()
             for forbidden_key in ("boundary", "edge", "bf1", "hausdorff"):
                 self.assertNotIn(forbidden_key, summary_json)
+
+
+class AnyModalityChecks(unittest.TestCase):
+    def test_R01_R02_R03_R04_stage_isolation_and_actual_batch(self):
+        from xiaomi_lens.train import qwen35_sam2_train as train
+        from xiaomi_lens.rag.isolation import MULTI,ExclusionIndex,preference_pairs
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            image=root/"image.png"
+            Image.fromarray(np.random.default_rng(1).integers(10,240,(32,32,3),dtype=np.uint8)).save(image)
+            mask=root/"label.png"
+            Image.fromarray(np.full((32,32),255,np.uint8)).save(mask)
+            rows=[dict(id=source+str(i),source=source,split="train",images=[str(image)],mask=str(mask),
+                       raw_h5=str(root/"must_not_open"),structured_answer="泄漏坡度999",physical_summary="泄漏")
+                  for source,n in (("GDCLD",6),(MULTI,3),("landslide4sense",701),("GVLM_1.1_8bit",1)) for i in range(n)]
+            banned=[dict(row,source=MULTI,id="alias",source_files={"r":"gVlM_1.1_8bit/rgb"}),
+                    dict(row,source="LANDSLIDES-4-SENSE"),dict(row,event_id="中尼边境8·26"),dict(row,source="未知")] if (row:=rows[0]) else []
+            manifest=root/"train.jsonl"
+            manifest.write_text("".join(json.dumps(v)+"\n" for v in rows+banned))
+            bench=root/"benchmark.json"
+            truth=dict(id="test1",source_sample_id="parent_test",image_sha256="x"*64,optical_sha256="y"*64,dhash=37)
+            for broken in (None,"[]","{", '[{"id":"test1"}]',json.dumps(dict(n_total=2,samples=[truth]))):
+                if broken is not None:
+                    bench.write_text(broken)
+                with self.assertRaises((ValueError,FileNotFoundError)):
+                    train.collect_forbidden_test_identities([bench])
+            bench.write_text(json.dumps([truth]))
+            with self.assertRaises(ValueError):
+                train.validate_training_rows_isolation([dict(rows[0],id="parent_test")],[bench])
+            val=root/"val.jsonl"
+            val.write_text("".join(json.dumps(dict(v,split="val"))+"\n" for v in banned))
+            supp=root/"supp.jsonl"
+            supp.write_text("".join(json.dumps(dict(v,source_sample_id=rows[6]["id"]))+"\n" for v in banned))
+            cfg=dict(train_jsonl=manifest,val_jsonl=val,supplement_jsonl=supp,forbidden_benchmark_paths=[bench])
+            for stage,count,source in ((1,6,"GDCLD"),(2,3,MULTI)):
+                batch,valid,held=train.assemble_training_and_val_rows(cfg,stage,42,None,False)
+                self.assertEqual((len(batch),valid,held),(count,[],[]))
+                self.assertEqual({source},{r["source"] for r in batch})
+                if stage==1:
+                    sample=train.load_training_sample_arrays(batch[0])
+                    self.assertEqual(list(sample.observation.layers),["RGB"])
+                    prompt,answer,has_mask=train.build_structured_training_pair(batch[0],"[SEG]",False,sample)
+                    self.assertNotRegex(prompt+answer,"泄漏|999|InSAR|DEM")
+                    self.assertTrue(has_mask)
+            self.assertFalse(preference_pairs(banned,ExclusionIndex([])))
+            for cap,n in (({},6),({"GDCLD":0},0)):
+                cfg["max_samples_per_source"]=cap
+                self.assertEqual(len(train.assemble_training_and_val_rows(cfg,1,42,None,False)[0]),n)
+            with self.assertRaises(ValueError):
+                train.select_balanced_positive_rows(rows,{"GDCLD":-1},42)
+            self.assertEqual(train.allowed_for_row(rows[6],1,0,1),())
+            self.assertEqual(len(train.allowed_for_row(rows[6],1,0,0)),4)
+
+    def test_R06_R09_values_terrain_and_scope(self):
+        import rasterio
+        from xiaomi_lens.model.physical_adapter import normalize_velocity,channels_for
+        from xiaomi_lens.model.base_interpreter import load_single_channel_array
+        from xiaomi_lens.rag.observations import Layer,observe,terrain,QUESTION
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"d.tif"
+            with rasterio.open(path,"w",driver="GTiff",width=3,height=1,count=1,dtype="float32",nodata=-9999.) as dst:
+                dst.write(np.array([[-9999,-10,0]],np.float32),1)
+            array,valid=load_single_channel_array(path,return_valid=True)
+            self.assertEqual(valid.tolist(),[[False,True,True]])
+            self.assertEqual(np.nanmean(array),-5.)
+        np.testing.assert_allclose(normalize_velocity(np.array([-250.,-10,0,10,250])),
+                                   [-1,-.23888675,0,.23888675,1],atol=1e-7)
+        with self.assertRaises(ValueError):
+            normalize_velocity(np.ones(2),0,10)
+        m=np.ones((16,16),bool)
+        m[5,5]=False
+        z=np.indices(m.shape)[0].astype(float)-500
+        z[1,1]=np.inf
+        z[2,1]=np.nan
+        def dem(v):
+            return Layer(values=v,valid_mask=m,unit="m")
+        basis=np.diag([5.,-10.])
+        rgb=Layer(values=np.full((16,16,3),95,np.uint8),valid_mask=m)
+        np.testing.assert_allclose(channels_for("DEM",dem(z),basis,10,200),
+                                   channels_for("DEM",dem(z+5000),basis,10,200),equal_nan=True)
+        self.assertTrue(np.isnan(terrain(dem(np.ones_like(z)),basis)[2]).all())
+        state=observe({"RGB":rgb,"DEM":dem(np.full_like(z,np.nan))})
+        self.assertFalse(state.stats["optical_occluded"])
+        self.assertEqual(state.issues("坡度"),{"DEM":"quality_occlusion"})
+        self.assertEqual(state.issues(QUESTION),{"InSAR":"modality_overreach"})
+        velocity=Layer(values=z,valid_mask=m,unit="mm/yr",scale=1,direction="toward")
+        self.assertFalse(observe({"RGB":rgb,"InSAR":velocity}).issues(QUESTION))
+        velocity.direction=None
+        self.assertEqual(observe({"RGB":rgb,"InSAR":velocity}).issues(QUESTION)["InSAR"],"modality_overreach")
+
+    def test_all_16_subsets_mixed_batch_and_task_guards(self):
+        from xiaomi_lens.rag.observations import Layer,AUXILIARIES,SEGMENT,QUESTION,observe
+        from xiaomi_lens.model.qwen35_sam2_interpreter import condition_mask
+        from xiaomi_lens.model.physical_adapter import PhysicalTensorBatch
+        torch.manual_seed(42)
+        interpreter=Qwen35Sam2Interpreter(config=Qwen35Sam2Config(llm_backend="light_proxy",sam2_backend="light_proxy",
+                            sam2_image_size=64,adapter_base_channels=32,device="cpu",dtype="float32"),lazy_load=False)
+        interpreter.model.vlm.proxy_generation_mode="positive"
+        rng=np.random.default_rng(42)
+        rgb=rng.integers(10,200,(64,64,3),dtype=np.uint8)
+        aux={k:rgb if k=="RGB_pre" else rng.normal(size=(64,64)) for k in AUXILIARIES}
+        for n in range(16):
+            selected={k:aux[k] for j,k in enumerate(AUXILIARIES) if n&(1<<j)}
+            pred=interpreter.predict(rgb,prompt=SEGMENT,aux_modalities=selected)
+            self.assertEqual(set(pred.extra["gates"]),set(selected))
+            for logs in pred.extra["gates"].values():
+                self.assertTrue(all(0<=v["min"]<=v["max"]<=1 for v in logs))
+            if n==0:
+                baseline=pred
+        bad=interpreter.predict(rgb,prompt=SEGMENT,aux_modalities={"DEM":np.full((64,64),np.nan),"SAR":"unknown"})
+        np.testing.assert_array_equal(baseline.prob_map,bad.prob_map)
+        for task in ("T1","T4","T5"):
+            pred=interpreter.predict(rgb,prompt=QUESTION,task=task,rag_context={"physical_summary":"999 mm/yr"})
+            self.assertFalse(pred.mask.any())
+            self.assertNotIn("999",pred.answer)
+            self.assertIn("无法确定",pred.answer)
+            if task=="T1":
+                self.assertIn("判断状态", pred.answer)
+                self.assertTrue(pred.extra["prompt_meta"]["optical_subquestion"])
+        self.assertNotIn("定位区域", pred.answer)
+        parts=np.zeros((64,64),bool)
+        parts[1:4,1:4]=parts[33:36,33:36]=1
+        state=observe({"RGB":Layer(values=rgb,valid_mask=np.ones_like(parts)),
+                       "roads":Layer(values=np.indices(parts.shape)[1]*10,unit="m",valid_mask=np.ones_like(parts))})
+        self.assertEqual(condition_mask(parts,state,"距道路小于100米")[0].sum(),9)
+        self.assertEqual(condition_mask(parts,state,"距道路小于500米")[0].sum(),18)
+        valid=torch.ones(2,1,64,64)
+        valid[0]=0
+        valid[1,:,16:32,16:32]=0
+        vals=torch.rand(2,4,64,64)
+        mixed=PhysicalTensorBatch(dem_tensor=vals,dem_valid_mask=valid,insar_tensor=vals,insar_valid_mask=valid*0)
+        base=torch.randn(2,256,4,4)
+        high=[torch.randn(2,32,16,16),torch.randn(2,64,8,8)]
+        out,_=interpreter.model.physical_adapter.modulate_features(base,high,mixed)
+        self.assertTrue(torch.equal(base[0],out[0]))
+        self.assertTrue(torch.equal(base[1,:,1,1],out[1,:,1,1]))
+        self.assertFalse(torch.equal(base[1],out[1]))
+
+    def test_answer_only_dpo(self):
+        from xiaomi_lens.train.qwen35_sam2_train import dpo_loss
+        p=torch.tensor([-7.,-9.],requires_grad=True)
+        r=p.detach().clone().requires_grad_()
+        loss=dpo_loss(p,r)
+        self.assertAlmostEqual(loss.item(),np.log(2),places=6)
+        loss.backward()
+        self.assertIsNone(r.grad)
+        self.assertTrue(torch.isfinite(p.grad).all() and p.grad[0]<0<p.grad[1])
+        self.assertLess(dpo_loss(p-p.grad,r),loss)
 
 
 if __name__ == "__main__":

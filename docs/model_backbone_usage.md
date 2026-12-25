@@ -1,37 +1,31 @@
-# 创新点一：自研多源模型本体与统一解译接口
+# 滑坡统一解译模型
 
-[返回文档目录](README.md) · [项目共享上下文](project-context/README.md)
+[返回文档目录](README.md) · [上一节　同地点预览](anymod-demo.md) · [下一节　检索](rag_framework_usage.md)
 
-本模块实现多源遥感滑坡解译的统一模型抽象与创新点一自研架构（`Qwen3.5-4B + SAM-2 + PhysicalModalityAdapter`），在不改动 `Xiaomi-Lens-0` 基线、RAG 或大尺幅管线的前提下支持热切换。
+## 入口和使用范围
 
-## 模块布局
+- [统一接口与工厂](../src/xiaomi_lens/model/base_interpreter.py)保留原位置参数。额外观测经仅限关键字的 `aux_modalities` 传入。当前光学图为目标时相，`RGB_pre` 为前期。
+- [历史解释器](../src/xiaomi_lens/model/xiaomi_lens_interpreter.py)只作兼容对照，不支持的新图层有单独记录。原训练和推理入口保持独立。
+- [自研解释器](../src/xiaomi_lens/model/qwen35_sam2_interpreter.py)支持纯光学、地形、雷达形变、红外和前期光学图。分割需要回答中生成的区域标记。问答不产生额外目标，条件问题按可量测条件筛选预测结果。
+- [辅助图层处理](../src/xiaomi_lens/model/physical_adapter.py)使用有效区和已核实的单位。查看返回记录中的实际使用图层、未使用原因及可量测范围。
 
-- [base_interpreter.py](../src/xiaomi_lens/model/base_interpreter.py)：定义 `InterpreterPrediction`、`BaseLandslideInterpreter` 与 `build_interpreter("xiaomi_lens" | "qwen35_sam2")`，导入零 CUDA 初始化。
-- [xiaomi_lens_interpreter.py](../src/xiaomi_lens/model/xiaomi_lens_interpreter.py)：封装 `Xiaomi-Lens-0 + best.pt`，复用 `domain_runtime.py` 保持掩码数值一致并无侵入捕获连续概率图 `prob_map`。
-- [physical_adapter.py](../src/xiaomi_lens/model/physical_adapter.py)：特征级融合 DEM（高程/坡度/局部起伏/有效掩码）与 InSAR（0–255 相对偏移/相干性代理/有效掩码），以多尺度 FiLM + Cross-Gate 注入 SAM-2 stride-4/8/16 特征；模态缺失或全无效时严格退化为零残差。
-- [qwen35_sam2_interpreter.py](../src/xiaomi_lens/model/qwen35_sam2_interpreter.py)：扩展 `[SEG]` 特殊 token 及仅 2,560 维的零显存膨胀可训练词嵌入增量 `seg_token_embedding_delta`，投影驱动 SAM-2 多尺度解码；负样本/拒答输出全零掩码。支持 `official` 与 `light_proxy` 后端。
-- [qwen35_sam2_train.py](../src/xiaomi_lens/train/qwen35_sam2_train.py)：24 GB 单卡两阶段训练与无泄漏内部验证管线（Warmup + Cosine 学习率、定期/逐轮 `last.pt` 与 `best.pt`、`--resume` 断点续训、方案 A 均衡采样、多档 RAG 混合与 `--eval-val` 复核，严禁接触测试基准或引入边缘指标）。
-- [qwen35_sam2_stage1.yaml](../configs/qwen35_sam2_stage1.yaml) / [qwen35_sam2_stage2.yaml](../configs/qwen35_sam2_stage2.yaml)：Stage 1（4,304 多源正样本 × 2 轮）与 Stage 2 方案 A（4,304 多源 + 2,200 缺模态纯光学 + 270×6 负/拒答 = 8,124 条/轮 × 2 轮，留 30 条内部验证）。
-- [train_qwen35_sam2.sh](../scripts/train_qwen35_sam2.sh) 与 [check_model_interpreters.py](../tools/check_model_interpreters.py)：一键训练/验证脚本与纯 CPU 自检套件。
+复合问题把可见性判断和量值分开。前者使用同一个模型的形态描述，后者只从观测区计算。问答和报告不返回目标。请求定位时，像素框由本次预测掩膜生成，右下端点不包含在内。
 
-## 常用命令
+## 数据和训练
 
-1. **纯 CPU 三窗口回归自检**
-   ```bash
-   ./scripts/domain.sh tools/check_model_interpreters.py
-   ./scripts/domain.sh tools/check_rag_framework.py
-   ./scripts/domain.sh tools/check_large_scale_pipeline.py
-   ```
-2. **官方 `Qwen3.5-4B + SAM-2.1` 全链路冒烟（Stage 1/2 + 断点续训 + 内部验证）**
-   ```bash
-   ./scripts/train_qwen35_sam2.sh smoke-official
-   ```
-3. **正式两阶段单卡训练与验证集复核**
-   ```bash
-   ./scripts/train_qwen35_sam2.sh stage1
-   ./scripts/train_qwen35_sam2.sh stage2 --stage1-checkpoint outputs/qwen35_sam2_stage1/best.pt
-   ./scripts/train_qwen35_sam2.sh eval-val --checkpoint outputs/qwen35_sam2_stage2/best.pt
-   ```
+[训练脚本](../scripts/train_qwen35_sam2.sh)由[训练入口](../src/xiaomi_lens/train/qwen35_sam2_train.py)读取当前清单。适用来源见[数据策略](project-context/03-dataset-policy.md)。
+
+1. [第一阶段](../configs/qwen35_sam2_stage1.yaml)只用光学输入，训练分割投影和掩膜解码器。不会装入多源监督。
+2. [第二阶段](../configs/qwen35_sam2_stage2.yaml)加载兼容的第一阶段结果，按样本选择辅助观测，重建摘要、检索和监督。名额为零时该来源不入选，未设名额的合格来源不受数量限制。
+3. `stage2b` 单独启用，指定 `--checkpoint`、新 `--output`，可通过 `--pairs` 核对之前准备的训练对。只做两步程序化偏好检查。
+
+短跑使用 `stage1` 或 `stage2` 加 `--verify-steps --output 新目录`。第二阶段还要带 `--stage1-checkpoint` 指定兼容文件。完整训练需要独立许可。原有 `smoke` 包含轻量替身，不能代替真实运行。旧权重复用范围和新层状态以当次记录为准。
+
+[当前检查](anymod-checks.md) · [函数和配置路径](anymod-code.md)
+
+## 历史记录
+
+以下保留原日期与当时适用范围，旧配置和样本数不作为当前验收依据。
 
 ## 验证范围与边界（2026-12-10）
 

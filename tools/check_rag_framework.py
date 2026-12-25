@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -123,6 +124,7 @@ class RagFrameworkChecks(unittest.TestCase):
                 [image_path],
                 use_rule_rag=True,
                 use_case_rag=True,
+                preliminary_probability=.5, available_modalities=("RGB","DEM"), quantitative=("DEM",),
                 query_id="sample_A",
                 query_image_sha256="sha1",
                 query_dhash=0b1111,
@@ -183,7 +185,7 @@ class RagFrameworkChecks(unittest.TestCase):
                 rule_store=rules, case_store=CaseStore([pos_case, neg_case, abs_case])
             )
             gated_res = mixed_retriever.retrieve(
-                degraded_stats, [image_path], use_rule_rag=True, use_case_rag=True, top_k_cases=2
+                degraded_stats, [image_path], use_rule_rag=True, use_case_rag=True, preliminary_probability=.5, query_footprint=[86.,27.,86.1,27.1], top_k_cases=2
             )
             self.assertTrue(gated_res.abstention_gated)
             self.assertEqual([c["case_id"] for c in gated_res.cases], ["CA1"])
@@ -194,7 +196,7 @@ class RagFrameworkChecks(unittest.TestCase):
                 rule_store=rules, case_store=CaseStore([pos_case, neg_case])
             )
             empty_gated_res = pos_only_retriever.retrieve(
-                degraded_stats, [image_path], use_rule_rag=True, use_case_rag=True, top_k_cases=2
+                degraded_stats, [image_path], use_rule_rag=True, use_case_rag=True, preliminary_probability=.5, query_footprint=[86.,27.,86.1,27.1], top_k_cases=2
             )
             self.assertTrue(empty_gated_res.abstention_gated)
             self.assertEqual(empty_gated_res.cases, [])
@@ -206,14 +208,14 @@ class RagFrameworkChecks(unittest.TestCase):
                 use_rule_rag=True,
                 use_case_rag=True,
                 top_k_cases=2,
-                abstention_gating=False,
+                abstention_gating=False, preliminary_probability=.5, query_footprint=[86.,27.,86.1,27.1],
             )
             self.assertFalse(ungated_res.abstention_gated)
             self.assertEqual(len(ungated_res.cases), 2)
 
             # 场景 D：清晰正常样本不触发门控，且不混入 evidence_insufficient 原型。
             clear_res = mixed_retriever.retrieve(
-                clear_stats, [image_path], use_rule_rag=True, use_case_rag=True, top_k_cases=3
+                clear_stats, [image_path], use_rule_rag=True, use_case_rag=True, preliminary_probability=.5, query_footprint=[86.,27.,86.1,27.1], top_k_cases=3
             )
             self.assertFalse(clear_res.abstention_gated)
             returned_types = {c["case_type"] for c in clear_res.cases}
@@ -426,40 +428,17 @@ class RagFrameworkChecks(unittest.TestCase):
             Image.fromarray(clear_rgb).save(clear_img)
             Image.fromarray(occluded_rgb).save(occluded_img)
 
-            # 缺 DEM/InSAR 但光学清晰（如 GVLM_1.1_8bit）：不得误触发拒答门控，且仍检索到 R13 提示 InSAR 不可用。
-            clear_res = retriever.retrieve(
-                clear_stats,
-                [clear_img],
-                use_rule_rag=True,
-                use_case_rag=True,
-                top_k_rules=3,
-                top_k_cases=2,
-                query_id="gvlm_clear_optical_only",
-            )
+            # 旧库缺范围，不能再要求强制塞入两条未知范围的案例。
+            clear_res = retriever.retrieve(clear_stats,[clear_img],use_rule_rag=True,use_case_rag=True,
+                                           preliminary_probability=.5, query_footprint=[80,20,81,21])
             self.assertFalse(clear_res.abstention_gated)
-            self.assertIn("R13_ARTIFACT_DECORR_EXCLUSION", [r["rule_id"] for r in clear_res.rules])
-            self.assertEqual(len(clear_res.cases), 2)
-            self.assertTrue(
-                all(c["case_type"] != ABSTENTION_CASE_TYPE for c in clear_res.cases),
-                "清晰光学缺InSAR场景不应混入 evidence_insufficient 拒答原型",
-            )
-
-            # 缺 DEM/InSAR 且光学重度遮挡：必须触发拒答硬门控，仅返回 evidence_insufficient 原型。
-            occluded_res = retriever.retrieve(
-                occluded_stats,
-                [occluded_img],
-                use_rule_rag=True,
-                use_case_rag=True,
-                top_k_rules=3,
-                top_k_cases=2,
-                query_id="gvlm_occluded_optical_only",
-            )
+            self.assertNotIn("R13_ARTIFACT_DECORR_EXCLUSION",[r["rule_id"] for r in clear_res.rules])
+            self.assertEqual(clear_res.cases,[])
+            self.assertTrue(clear_res.rules)
+            occluded_res = retriever.retrieve(occluded_stats,[occluded_img],use_rule_rag=True,use_case_rag=True)
             self.assertTrue(occluded_res.abstention_gated)
-            self.assertGreaterEqual(len(occluded_res.cases), 1)
-            self.assertTrue(
-                all(c["case_type"] == ABSTENTION_CASE_TYPE for c in occluded_res.cases),
-                "重度遮挡缺模态场景必须仅返回 evidence_insufficient 拒答原型",
-            )
+            self.assertEqual(occluded_res.abstention_type,"quality_occlusion")
+            self.assertTrue(all(c["case_type"]==ABSTENTION_CASE_TYPE for c in occluded_res.cases))
 
     def test_formal_benchmark_v2_assets_on_disk(self) -> None:
         """核查 formal_benchmark_v2 落盘双库、物理摘要、补充切片、冻结基准与隔离审计契约。"""
@@ -513,6 +492,96 @@ class RagFrameworkChecks(unittest.TestCase):
         else:
             pass
         self.assertTrue(all(row.get("split") == "train" for row in supplement_rows))
+
+
+    def test_demo_identity_coverage(self):
+        from xiaomi_lens.rag.isolation import ExclusionIndex
+        protected = ExclusionIndex([{"phash":"e7e6061c3cf1c26c"}])
+        self.assertEqual(protected.conflict({"phash":0xe7e6061c3cf1c26d}),"phash近重复")
+        self.assertFalse(protected.conflict({"phash":"0000000000000000"}))
+
+    def test_r05_r06_actual_scope_and_trigger(self) -> None:
+        from xiaomi_lens.rag.observations import Layer, observe, QUESTION
+        from xiaomi_lens.rag.retriever import is_evidence_insufficient_stats
+        rgb = np.random.default_rng(8).integers(10,240,(24,24,3),dtype="uint8")
+        ok = np.ones(rgb.shape[:2],bool)
+        state = observe({"RGB":Layer(values=rgb,valid_mask=ok),
+                         "DEM":Layer(values=np.ones_like(ok),valid_mask=~ok,unit="m")})
+        self.assertEqual(state.stats["optical_valid_ratio"],1.)
+        self.assertNotIn("坡度",state.summary)
+        self.assertFalse(is_evidence_insufficient_stats({**state.stats,"valid_pixel_ratio":0}))
+        self.assertEqual(state.issues(QUESTION),{"InSAR":"modality_overreach"})
+        self.assertEqual(state.issues("坡度"),{"DEM":"quality_occlusion"})
+        optical = RuleCard("safe","optical_morphology","形态","观察亮斑")
+        banned = dataclasses.replace(optical,rule_id="dem",rule_text="禁用",priority=100,required_modalities=("DEM",))
+        wrong = dataclasses.replace(optical,rule_id="wrong",priority=200,hazard_types=("flood",))
+        good = CasePrototype("ok","train_1","train","area","regular","类比",[1]*8,[.2]*20,
+                             [97,24,98,25],"i","o",30)
+        bad = dataclasses.replace(good,case_id="bad",required_modalities=("InSAR",))
+        forged = dataclasses.replace(good,case_id="same",source_sample_id="self")
+        ret = BimodalRetriever(RuleStore([wrong,banned,optical]),CaseStore([bad,forged,good]))
+        def query(p,**kw):
+            return ret.retrieve(state.stats,[],use_rule_rag=True,use_case_rag=True,
+                query_visual=[.2]*20,query_id="self",question=QUESTION,top_k_cases=1,top_k_rules=1,
+                query_footprint=[80,25,81,26],preliminary_probability=p,**kw)
+        for p in (.98,None):
+            self.assertEqual(query(p).cases,[])
+        result = query(.5)
+        self.assertEqual([x["rule_id"] for x in result.rules],["safe"])
+        self.assertEqual([x["case_id"] for x in result.cases],["ok"])
+        self.assertEqual(result.abstention_type,"modality_overreach")
+        self.assertEqual(result.filtered_leakage_count,1)
+        self.assertFalse(query(.99,auxiliary_probability=.1,matched_calibration=True).cases)
+        conflict = query(.99,available_modalities=["RGB","DEM"],quantitative=["DEM"],
+                         auxiliary_probability=.1,matched_calibration=True)
+        self.assertEqual(conflict.trace["trigger"],"conflict")
+        self.assertEqual(len(conflict.cases),1)
+        self.assertEqual(BimodalRetriever().retrieve({},[],use_case_rag=True).cases,[])
+
+    def test_studio_v4_figure_table_and_rejections(self) -> None:
+        from xiaomi_lens.rag.knowledge import load_pack
+        from xiaomi_lens.rag.observations import file_sha
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            rgb=root/"test.png"
+            Image.new("RGB",(16,16),(120,40,80)).save(rgb)
+            image=file_sha(rgb)+".png"
+            rgb.rename(root/image)
+            parent=dict(rule_id="1",route_reviewed=True,source_pdf="book.pdf",source_section_or_page="12",
+                        title="图例",rule_text="外形",required_modalities=["RGB"],hazard_types=["landslide"],
+                        figure_examples=[dict(figure_id="f",verified=True,modality="DEM",asset_rel_path=image,
+                                              caption="地形图",visual_cues="高差")],
+                        structured_tables=[dict(table_id="t",verified=True,title="表",linearized_text="范围",
+                                                rows=[[1,2]],units="m",exceptions="无效区")])
+            chunks=[dict(chunk_id="rule/1"+suffix,chunk_type=kind,text_payload=text,source_ref="book.pdf",
+                         verified=True,source_page="12",required_modalities=["RGB"],hazard_types=["landslide"],
+                         image_paths=paths) for suffix,kind,text,paths in [
+                             ("","rule_text","图例\n外形",[]),("/figure/f","rule_figure","图例\n地形图\n高差",[image]),
+                             ("/table/t","rule_table","表\n范围",[])]]
+            audit={"leaks_found":0}
+            for key,obj in {"rules":{"rules":[parent]},"cases":{"cases":[]},"leakage_audit":audit}.items():
+                (root/f"{key}.json").write_text(json.dumps(obj))
+            def build(page):
+                chunks[0]["source_page"]=page
+                (root/"multimodal_chunks.jsonl").write_text("".join(json.dumps(x)+"\n" for x in chunks))
+                manifest=dict(schema="studio_knowledge_v4",pack_tier="official",test_only=False,
+                              all_assets_present=True,leakage=audit,chunks=3,cases=0,rules=1,assets=1,
+                              sha256={p.name:file_sha(p) for p in root.iterdir() if p.name!="knowledge_manifest.json"})
+                (root/"knowledge_manifest.json").write_text(json.dumps(manifest))
+            build("12")
+            rules,cases=load_pack(root)
+            result=BimodalRetriever(rules,cases).retrieve({},[root/image],use_rule_rag=True,
+                                                        available_modalities=("RGB","DEM"))
+            self.assertTrue(any(r.get("visual_similarity",0)>.9 for r in result.rules))
+            self.assertNotIn("地形图",str(rules.retrieve({})))
+            self.assertIn("无效区",str(result.rules))
+            build("13")
+            with self.assertRaises(ValueError):
+                load_pack(root)
+            build("12")
+            (root/image).write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                load_pack(root)
 
 
 if __name__ == "__main__":

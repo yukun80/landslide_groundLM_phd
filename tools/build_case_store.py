@@ -57,12 +57,15 @@ def classify_positive_case_type(
         return "常规多源一致滑坡", ["光学边界相对清晰", "地形起伏与滑体位置一致"]
 
 
+from xiaomi_lens.rag.isolation import ExclusionIndex, MULTI, benchmark_rows, demo_records, source_name
+
+
 def load_protected_records(paths: list[Path]) -> list[JsonObject]:
     """汇总测试集、验证集与正式/试点基准记录用于五重防泄漏比对。"""
     records: list[JsonObject] = []
     for file_path in paths:
         if not file_path.exists():
-            continue
+            raise FileNotFoundError(file_path)
         elif file_path.suffix == ".jsonl":
             for row in jsonlines(file_path):
                 if row.get("source") in (None, "multimodal-landslide-dataset"):
@@ -70,6 +73,9 @@ def load_protected_records(paths: list[Path]) -> list[JsonObject]:
                 else:
                     pass
         elif file_path.suffix == ".json":
+            if file_path.name == "snapshot.json":
+                records.extend(demo_records(file_path))
+                continue
             payload: object = json.loads(file_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and isinstance(payload.get("samples"), list):
                 records.extend(payload["samples"])
@@ -155,7 +161,7 @@ def main() -> None:
     train_rows = [
         row
         for row in jsonlines(args.train_jsonl)
-        if row["source"] == "multimodal-landslide-dataset"
+        if source_name(row)==MULTI and row.get("split")=="train"
     ]
     protected_paths = [
         args.test_jsonl,
@@ -164,7 +170,15 @@ def main() -> None:
         ROOT / "datasets/formal_benchmark_v2/benchmark.json",
         *list(args.extra_protected),
     ]
-    protected = load_protected_records(protected_paths)
+    benchmark_rows([ROOT / "datasets/formal_benchmark_v2/benchmark.json"])
+    protected = load_protected_records(protected_paths+list((ROOT/"outputs/anymod_demo").glob("*/snapshot.json")))
+    index = ExclusionIndex(protected,buffer_deg)
+    train_rows = [r for r in train_rows if r.get("footprint") and not index.conflict(r)]
+    parents = {r["id"]:r for r in train_rows}
+    def accept_derived(row):
+        return (source_name(row,parents)==MULTI and row.get("source_sample_id") in parents
+                and row.get("footprint") and not index.conflict(row))
+
 
     protected_ids: set[str] = set()
     protected_image_hashes: set[str] = set()
@@ -281,7 +295,7 @@ def main() -> None:
             row for row in jsonlines(args.train_neg_pool) if str(row.get("split", "")) == "train"
         ]
         neg_by_region: dict[str, list[JsonObject]] = collections.defaultdict(list)
-        for row in neg_pool:
+        for row in filter(accept_derived,neg_pool):
             neg_by_region[str(row["region_id"])].append(row)
 
         for region in REGIONS:
@@ -352,7 +366,7 @@ def main() -> None:
             and str(row.get("scene_type", "")) == ABSTENTION_CASE_TYPE
         ]
         abstain_by_region: dict[str, list[JsonObject]] = collections.defaultdict(list)
-        for row in abstain_pool:
+        for row in filter(accept_derived,abstain_pool):
             abstain_by_region[str(row["region_id"])].append(row)
 
         for region in REGIONS:

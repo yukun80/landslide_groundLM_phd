@@ -88,7 +88,11 @@ def extract_visual_descriptor(
         else:
             return repo_root / resolved
 
-    with Image.open(resolve_image_path(image_paths[-1])) as optical_image:
+    if isinstance(image_paths[-1],np.ndarray):
+        source_image = Image.fromarray(image_paths[-1])
+    else:
+        source_image = Image.open(resolve_image_path(image_paths[-1]))
+    with source_image as optical_image:
         rgb_array = (
             np.asarray(
                 optical_image.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR),
@@ -188,6 +192,15 @@ class CasePrototype:
     optical_sha256: str = ""
     dhash: int | None = None
     key_cues: list[str] = field(default_factory=list)
+    required_modalities: tuple[str, ...] = ("RGB",)
+    hazard_types: tuple[str, ...] = ("landslide",)
+    verified: bool = True
+    units: dict[str, str] = field(default_factory=dict)
+    event_id: str = ""
+    phash: int | None = None
+    source_ref: str = ""
+    image_paths: tuple[str, ...] = ()
+    source_page: str = ""
 
     def to_dict(self) -> CaseDict:
         return asdict(self)
@@ -268,6 +281,11 @@ class CaseStore:
                     image_sha256=str(raw_entry.get("image_sha256", "")),
                     optical_sha256=str(raw_entry.get("optical_sha256", "")),
                     dhash=parsed_dhash,
+                    required_modalities=tuple(raw_entry.get("required_modalities", [])),
+                    hazard_types=tuple(raw_entry.get("hazard_types", [])),
+                    verified=bool(raw_entry.get("route_reviewed",raw_entry.get("verified", False))),
+                    units=dict(raw_entry.get("units", {})),
+                    event_id=str(raw_entry.get("event_id", "")),
                     key_cues=key_cues,
                 )
             )

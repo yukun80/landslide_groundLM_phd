@@ -366,6 +366,11 @@ def export_hazards_and_cards(
             "peak_probability": round(peak_prob, 4),
             "prior_sources": list(prior_sources_set),
             "source_window_ids": list(source_window_ids),
+            "evidence":[{"window_id":rec.window_id,"roi_ids":rec.evidence.get("roi_ids",[rec.roi_id]),
+                         "summary":rec.physical_summary,
+                         "modalities":rec.evidence.get("active_modalities",[]),
+                         "citations":rec.evidence.get("detail",{}).get("prompt_meta",{}).get("citations",[])}
+                        for rec in overlapping_records],
             "surrounding_elements_at_risk": list(exposure_elements),
             "five_section_summary": {k: v for k, v in merged_sections.items()},
             "primary_answer": primary_answer,
@@ -450,14 +455,8 @@ def roundtrip_geojson_pixel_error(
                 else:
                     native_geom = transform_geom(src_crs, target_crs, geom)
                 poly = shape(native_geom)
-                min_x, min_y, max_x, max_y = poly.bounds
-                corners_geo = [
-                    (min_x, max_y),
-                    (max_x, max_y),
-                    (max_x, min_y),
-                    (min_x, min_y),
-                ]
-                px_coords = [inv_affine * pt for pt in corners_geo]
+                polygons=poly.geoms if poly.geom_type=="MultiPolygon" else [poly]
+                px_coords=[inv_affine*pt[:2] for part in polygons for pt in part.exterior.coords]
                 reproj_xyxy = [
                     min(pt[0] for pt in px_coords),
                     min(pt[1] for pt in px_coords),

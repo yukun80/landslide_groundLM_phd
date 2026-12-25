@@ -24,6 +24,9 @@ from .base_interpreter import (
     load_rgb_array,
     load_single_channel_array,
 )
+from ..rag.observations import (
+    ALIASES, SEGMENT, Layer, Observation, limitation, observe, read_layer, fingerprint,
+)
 from .losses import MaskLoss
 from .physical_adapter import (
     PhysicalModalityAdapter,
@@ -67,6 +70,8 @@ class Qwen35Sam2Config:
     sam2_embed_dim: int = 256
     high_res_channels: tuple[int, int] = (32, 64)
     adapter_base_channels: int = 64
+    scale_mm_year: float = 10.
+    maximum_mm_year: float = 200.
     num_seg_prompt_tokens: int = 2
     mask_threshold: float = 0.5
     max_new_tokens: int = 320
@@ -852,7 +857,7 @@ class Qwen35Sam2LandslideModel(nn.Module):
             self.lora_injected = True
 
     def configure_training_stage(self, stage: int, gradient_checkpointing: bool = True) -> None:
-        """按阶段冻结与解冻参数：Stage 1 仅训适配器+投影+解码器；Stage 2 叠加语言 LoRA。"""
+        """按阶段冻结与解冻参数：Stage 1 仅训投影与解码器，Stage 2 叠加辅助分支和语言 LoRA。"""
         if stage not in (1, 2):
             raise ValueError(f"训练阶段必须为 1 或 2，实际为 {stage}")
         else:
@@ -864,7 +869,7 @@ class Qwen35Sam2LandslideModel(nn.Module):
         self.sam2_module.set_mask_decoder_trainable(True)
 
         for param in self.physical_adapter.parameters():
-            param.requires_grad_(True)
+            param.requires_grad_(stage == 2)
             param.data = param.data.float()
         for param in self.seg_projector.parameters():
             param.requires_grad_(True)
@@ -1010,6 +1015,7 @@ class Qwen35Sam2LandslideModel(nn.Module):
         """单样本前向训练，兼容正样本分割与负样本/拒答纯语言监督。"""
         input_ids = vlm_inputs["input_ids"]
         if stage == 1:
+            physical_batch = None
             with torch.no_grad():
                 last_hidden = self.extract_vlm_hidden_states(vlm_inputs, rgb_sam2_tensor)
             lm_loss: torch.Tensor | None = None
@@ -1078,6 +1084,95 @@ class Qwen35Sam2LandslideModel(nn.Module):
             return self.vlm.forward_hidden(vlm_inputs["input_ids"], rgb_hint=rgb_sam2_tensor)
 
 
+PHYSICAL_VERSION = "optical-gate-v2"
+
+
+def make_observation(rgb,dem=None,insar=None,aux_modalities=None,spacing=None) -> Observation:
+    if isinstance(rgb, Layer):
+        optical = rgb
+    elif isinstance(rgb,(str,Path)) and Path(rgb).suffix.lower() in (".tif",".tiff"):
+        optical = read_layer(rgb)
+        optical.values = load_rgb_array(optical.values)
+    else:
+        values = load_rgb_array(rgb)
+        mask = np.ones(values.shape[:2],bool)
+        if isinstance(rgb,np.ndarray) and rgb.shape == values.shape:
+            mask &= np.isfinite(rgb).all(-1)
+        optical = Layer(values=values,valid_mask=mask)
+    layers = {"RGB":optical}
+    for key,source in {"DEM":dem,"InSAR":insar,**(aux_modalities or {})}.items():
+        if source is None:
+            continue
+        name = ALIASES.get(key.lower(),key)
+        if name == "RGB" or name in layers:
+            raise ValueError(f"重复图层 {name}")
+        if name not in ("DEM","InSAR","IR","RGB_pre","roads"):
+            layers[name] = optical  # 仅登记被忽略的名称，不解引用未知文件
+        elif isinstance(source,Layer):
+            layers[name] = source
+        elif isinstance(source,(str,Path)):
+            layers[name] = read_layer(source)
+        else:
+            value = np.asarray(source) if name in ("IR","RGB_pre") else load_single_channel_array(source)
+            layers[name] = Layer(values=value,valid_mask=np.ones(value.shape[:2],bool))
+    basis = np.diag([spacing[0],-spacing[1]]) if spacing else None
+    return observe(layers,basis=basis)
+
+
+def condition_mask(mask, state, prompt):
+    """只选择满足条件的预测连通域，距离用域内最近点，速率用域内均值。"""
+    from scipy.ndimage import label
+    components,n = label(mask)
+    tests = []
+    for name,pattern in (("roads",r"道路.{0,5}?(小于|大于|低于|超过|<|>)\s*([\d.]+)\s*米"),
+                         ("InSAR",r"(?:速率|形变).{0,5}?(小于|大于|低于|超过|<|>)\s*(-?[\d.]+)\s*(?:mm/yr|毫米/年)"),
+                         ("DEM",r"坡度.{0,3}?(小于|大于|低于|超过|<|>)\s*([\d.]+)\s*[度°]")):
+        match = re.search(pattern,prompt,re.I)
+        if not match:
+            if re.search(
+                {"roads":"道路","InSAR":"形变|速率","DEM":"坡度"}[name],prompt):
+                return np.zeros_like(mask),"无法量测此条件"
+            continue
+        tests.append((name,match[1],float(match[2])))
+    if not tests:
+        return np.zeros_like(mask),"不支持此条件"
+    chosen = np.zeros_like(mask)
+    for i in range(1,n+1):
+        region = components==i
+        facts = observe(state.layers,region,basis=state.basis).stats
+        for name,op,limit in tests:
+            value = facts.get({"roads":"nearest_road_m","InSAR":"mean_los_mm_yr","DEM":"mean_slope_deg"}[name])
+            if value is None or not (value<limit if op in ("小于","低于","<") else value>limit):
+                break
+        else:
+            chosen |= region
+    return chosen,None
+
+
+def evidence_prompt(state, prompt, retriever=None, query=None):
+    """只使用当前有效层重建上下文。检索端只接收查询身份、范围和初判。"""
+    result = None
+    if retriever is not None:
+        allowed = {"query_id","query_source_id","query_footprint","query_event","query_dhash","query_phash",
+                   "preliminary_probability","auxiliary_probability","matched_calibration","adaptive_trigger",
+                   "query_optical_sha256","query_image_sha256","query_visual","excluded_ids","top_k_rules","top_k_cases"}
+        from ..rag.case_store import extract_visual_descriptor
+        query = dict(query or {})
+        rgb = state.layers["RGB"]
+        query["query_visual"] = extract_visual_descriptor([np.where(rgb.valid_mask[...,None],rgb.values,0).astype("uint8")])
+        result = retriever.retrieve(state.stats,[],use_rule_rag=True,use_case_rag=True,
+            available_modalities=tuple(state.layers),quantitative=state.quantitative,supplied=state.supplied,
+            question=prompt.removeprefix(SEGMENT),**{k:v for k,v in (query or {}).items() if k in allowed})
+    text,meta = format_rag_prompt(result,prompt=prompt,seg_token="[SEG]")
+    if state.stats["optical_occluded"]:
+        text+="\n光学观测严重遮挡，无法判断时说明原因。"
+    if len(state.layers)>1:
+        text += "\n本次观测（仅用于相应区域）" + state.summary
+    meta.update(prompt_sha256=fingerprint(text),trace=result.trace if result else {},
+                citations=([v["rule_id"] for v in result.rules]+[v["case_id"] for v in result.cases]) if result else [])
+    return text,meta
+
+
 class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
     """自研 Qwen3.5-4B + SAM-2 + PhysicalModalityAdapter 统一解译器实现。"""
 
@@ -1094,7 +1189,7 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
         sam2_checkpoint_path: str | None = None,
         device: str | None = None,
         dtype: str | None = None,
-        pixel_resolution_meters: tuple[float, float] = (10.0, 10.0),
+        pixel_resolution_meters: tuple[float, float] | None = None,
         preloaded_model: Qwen35Sam2LandslideModel | None = None,
     ) -> None:
         base_config = config if config is not None else Qwen35Sam2Config()
@@ -1111,6 +1206,7 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
             sam2_embed_dim=base_config.sam2_embed_dim,
             high_res_channels=base_config.high_res_channels,
             adapter_base_channels=base_config.adapter_base_channels,
+            scale_mm_year=base_config.scale_mm_year, maximum_mm_year=base_config.maximum_mm_year,
             num_seg_prompt_tokens=base_config.num_seg_prompt_tokens,
             mask_threshold=base_config.mask_threshold,
             max_new_tokens=base_config.max_new_tokens,
@@ -1128,6 +1224,7 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
         )
         self.checkpoint = Path(checkpoint) if checkpoint is not None else None
         self.model_name = model_name
+        self.weight_status = "preloaded" if preloaded_model else "untrained"
         self.pixel_resolution_meters = pixel_resolution_meters
         self.model: Qwen35Sam2LandslideModel | None = preloaded_model
         if not lazy_load and self.model is None:
@@ -1158,7 +1255,20 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
                     model.inject_language_lora()
                 else:
                     pass
-                model.load_trainable_state_dict(trainable)
+                revised = state.get("physical_version") == PHYSICAL_VERSION
+                stage = int(state.get("stage",2 if any("lora_" in k for k in trainable) else 1))
+                if not revised:
+                    logger.warning("历史权重，仅复用语言及分割参数，忽略整个旧物理编码器，新插件未经训练")
+                    trainable = {k:v for k,v in trainable.items() if not k.startswith("physical_adapter.")}
+                model.configure_training_stage(stage,gradient_checkpointing=False)
+                expected={k for k,param in model.named_parameters() if param.requires_grad}
+                if not set(trainable)<=expected:
+                    raise ValueError("权重含非本阶段可训练参数")
+                missing,unexpected = model.load_trainable_state_dict(trainable)
+                required = [k for k in missing if revised or not k.startswith("physical_adapter.")]
+                if required or unexpected:
+                    raise ValueError(f"权重不兼容，缺项 {required[:4]}，多余 {unexpected[:4]}")
+                self.weight_status = ("v2_stage"+str(stage) if revised else "historical_transfer_untrained_adapter")
             else:
                 pass
             model.move_modules_to_device(self.config.device)
@@ -1173,20 +1283,65 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
         insar: ImageInput | None = None,
         rag_context: RagContextInput = None,
         prompt: str = "",
+        *,
+        aux_modalities: dict | None = None,
+        observation: Observation | None = None,
+        task: str | None = None,
+        retriever=None,
+        query: dict | None = None,
     ) -> InterpreterPrediction:
-        """执行多源特征级融合解译，输出掩码、连续概率图与五段式地学推理文本。"""
         start_seconds = time.monotonic()
         model = self.load_model()
-        rgb_array = load_rgb_array(rgb)
-        dem_array = load_single_channel_array(dem)
-        insar_array = load_single_channel_array(insar)
+        state = observation or make_observation(rgb,dem,insar,aux_modalities,self.pixel_resolution_meters)
+        optical = state.layers["RGB"]
+        rgb_array = np.where(optical.valid_mask[...,None],optical.values,0).astype(np.uint8)
         orig_height, orig_width = rgb_array.shape[:2]
-
-        composed_prompt, prompt_meta = format_rag_prompt(
-            rag_context=rag_context,
-            prompt=prompt,
-            seg_token=self.config.seg_token,
+        prompt = prompt or SEGMENT
+        if task is None:
+            task = ("T3" if re.search("条件|小于|大于|超过",prompt) else "T5" if "报告" in prompt else
+                    "T2" if re.search("分割|标记|定位|SEG|勾画",prompt) else
+                    "T1" if re.search("是否|能否|有无",prompt) else "T4")
+        issues = state.issues(prompt.removeprefix(SEGMENT))
+        base = SEGMENT if task=="T2" and prompt.startswith(SEGMENT) else prompt
+        # 将可见性判断单独交给训练过的结构化提问。量值和拒答仍逐项取自同一观测。
+        # T1、T4、T5 即使生成了定位标记也不调用掩膜解码器。
+        optical_part = bool(
+            task in ("T1", "T4", "T5") and "RGB" not in issues
+            and (re.search(r"(能否看出|是否存在|有无|看得到|可见形态|能否识别).*滑坡|滑坡.{0,5}形态", prompt)
+                 or task == "T5" and "滑坡" in prompt)
         )
+        if optical_part:
+            base = SEGMENT
+        if task in ("T2","T3") and "[SEG]" not in base:
+            base += "\n"+SEGMENT
+        query=dict(query or {})
+        preliminary=None
+        if (retriever is not None and retriever.case_store and retriever.case_store.cases and task in ("T2","T3")
+                and "preliminary_probability" not in query and not state.stats["optical_occluded"]):
+            # 独立的无检索初判。概率来自同区域的分割头，未校准，不从最终文字倒推。
+            initial=self.predict(rgb,prompt=prompt,observation=state,task=task)
+            region=initial.mask & optical.valid_mask
+            if region.any():
+                query["preliminary_probability"]=float(initial.prob_map[region].mean())
+            preliminary=dict(source="分割概率，未校准",seconds=initial.seconds,
+                             probability=query.get("preliminary_probability"))
+        composed_prompt,prompt_meta = evidence_prompt(state,base,retriever,query)
+        if preliminary:
+            prompt_meta["preliminary"]=preliminary
+        # 保持历史位置参数。只有旧式直接调用可接收经检索接口过滤的结果，升级入口始终重算。
+        from ..rag.retriever import RetrievalResult
+        if (isinstance(rag_context,RetrievalResult) and observation is None and aux_modalities is None
+                and retriever is None and set(rag_context.active_modalities)==set(state.layers)
+                and not issues and all(set(x.get("required_modalities",()))<=set(state.layers)
+                    and set(x.get("quantitative",()))<=state.quantitative
+                    and (not x.get("trigger_conditions") or set(x["trigger_conditions"])<=set(state.stats))
+                    for x in rag_context.rules+rag_context.cases)):
+            composed_prompt,prompt_meta = format_rag_prompt(rag_context,prompt=base,seg_token=self.config.seg_token)
+            composed_prompt += "\n"+state.summary
+        elif rag_context is not None:
+            prompt_meta["discarded_legacy_context"] = True
+        prompt_meta["optical_subquestion"] = optical_part
+        prompt_meta["question_sha256"] = fingerprint([task, prompt])
         target_device = torch.device(self.config.device)
         rgb_sam2_tensor = rgb_array_to_sam2_tensor(
             rgb_array=rgb_array,
@@ -1194,18 +1349,12 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
             device=target_device,
             dtype=torch.float32,
         )
-        if dem_array is not None or insar_array is not None:
-            physical_batch: PhysicalTensorBatch | None = build_physical_feature_tensor(
-                target_height=self.config.sam2_image_size,
-                target_width=self.config.sam2_image_size,
-                dem_elevation_meters=dem_array,
-                insar_encoded_values=insar_array,
-                pixel_resolution_meters=self.pixel_resolution_meters,
-                device=target_device,
-                dtype=torch.float32,
-            )
-        else:
-            physical_batch = None
+        model.physical_adapter.last_gates = {}
+        physical_batch = None
+        if set(state.layers) - {"RGB","roads"}:
+            physical_batch = build_physical_feature_tensor(
+                self.config.sam2_image_size,self.config.sam2_image_size,device=target_device,observation=state,
+                scale_mm_year=self.config.scale_mm_year,maximum_mm_year=self.config.maximum_mm_year)
 
         with torch.inference_mode():
             if self.config.llm_backend == "qwen3_5":
@@ -1224,7 +1373,8 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
                     device=target_device,
                 )
 
-            forbids_mask = answer_forbids_mask(raw_answer)
+            forbids_mask = (answer_forbids_mask(raw_answer) or task not in ("T2","T3")
+                            or "RGB" in issues or (task=="T3" and bool(issues)))
             if seg_hidden is None or seg_hidden.shape[0] == 0 or forbids_mask:
                 prob_map = np.zeros((orig_height, orig_width), dtype=np.float32)
                 mask_bool = np.zeros((orig_height, orig_width), dtype=np.bool_)
@@ -1246,18 +1396,56 @@ class Qwen35Sam2Interpreter(BaseLandslideInterpreter):
                 mask_bool = (prob_map >= self.config.mask_threshold).astype(np.bool_)
                 mask_count = int(seg_hidden.shape[0])
 
-        cleaned_answer = clean_model_answer(raw_answer, self.config.seg_token)
-        elapsed_seconds = max(0.0, time.monotonic() - start_seconds)
-        formal_eligible = (
-            self.config.llm_backend == "qwen3_5" and self.config.sam2_backend == "official"
-        )
+        prob_map[~optical.valid_mask] = 0
+        mask_bool &= optical.valid_mask
+        unsupported = None
+        if task=="T3" and not forbids_mask:
+            mask_bool,unsupported = condition_mask(mask_bool,state,prompt)
+            prob_map[~mask_bool] = 0
+        if not mask_bool.any():
+            mask_count=0
+        region = observe(state.layers,mask_bool,basis=state.basis) if mask_bool.any() else state
+        cleaned_answer = clean_model_answer(raw_answer,self.config.seg_token)
+        if observation is not None or aux_modalities is not None or issues or task!="T2":
+            # 历史模型会生成无来源的面积、量值或案例。只呈现可见描述，数值由当前区域计算。
+            lines = (s.strip() for s in cleaned_answer.splitlines())
+            kept = [s for s in lines if s and not re.search(
+                "定位区域|bbox|形变|速率|沉降|活动|海拔|坡度|坡向|高程|距离|米|道路|°|%|InSAR|DEM|案例|规则|成因|降雨",s,re.I)]
+            if (task=="T4" and issues and not re.search("滑坡|形态|能否|看出",prompt)
+                    or "RGB" in issues or task=="T3" and (issues or unsupported)):
+                kept = []
+            if task=="T3" and not issues and not unsupported:
+                kept = [f"按条件筛选后的预测区共 {int(mask_bool.sum())} 个像素。"]
+            if len(region.layers)>1 and task in ("T1","T2","T4","T5"):
+                kept.append(region.summary)
+            if "坡向" in prompt and "downslope_aspect_deg" in region.stats:
+                kept.append(f"下坡方向 {region.stats['downslope_aspect_deg']:.1f}°（从北顺时针）。")
+            if unsupported:
+                kept.append(unsupported)
+            kept.extend(limitation(k,v,state.supplied) for k,v in issues.items())
+            if task=="T5" and prompt_meta.get("citations"):
+                kept.append("参考 " + "、".join(prompt_meta["citations"]))
+            if task=="T5" and issues:
+                kept.append("建议补充同地点、同时段且量纲明确的观测。")
+            cleaned_answer = "\n".join(kept)
+        location = None
+        if mask_bool.any() and re.search("位置|定位|框|坐标", prompt):
+            y, x = np.where(mask_bool)
+            location = [int(x.min()), int(y.min()), int(x.max()+1), int(y.max()+1)]
+        elapsed_seconds = max(0.0,time.monotonic()-start_seconds)
         extra: dict[str, JsonValue] = {
             "llm_backend": self.config.llm_backend,
             "sam2_backend": self.config.sam2_backend,
-            "formal_metrics_eligible": formal_eligible,
-            "has_dem": dem_array is not None,
-            "has_insar": insar_array is not None,
+            "formal_metrics_eligible": False,
+            "weight_status": self.weight_status,
+            "task":task,"issues":issues,"unsupported":unsupported,
+            "supplied":sorted(state.supplied),"active_modalities":sorted(state.layers),
+            "quantitative":sorted(state.quantitative),"rejected":state.rejected,
+            "coverage":state.stats,"region":region.summary,"regional_stats":region.stats,"gates":model.physical_adapter.last_gates,
+            "has_dem":"DEM" in state.layers,
+            "has_insar":"InSAR" in state.layers,
             "prompt_meta": prompt_meta,
+            "pixel_bbox_xyxy": location,
             "status_forbids_mask": forbids_mask,
             "prediction_positive": bool(mask_bool.any()),
         }

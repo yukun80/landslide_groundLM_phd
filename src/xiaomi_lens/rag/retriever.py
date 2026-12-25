@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,6 +16,8 @@ from .case_store import (
     extract_physical_vector,
     extract_visual_descriptor,
 )
+from .isolation import perceptual_code, reserved
+from .observations import reasons_for
 from .rule_store import RuleRecord, RuleStore
 
 CaseMatch = dict[str, str | float | list[str]]
@@ -34,7 +37,7 @@ def cosine_similarity(vector_a: list[float], vector_b: list[float]) -> float:
 def is_evidence_insufficient_stats(physical_stats: dict[str, StatValue]) -> bool:
     """判断物理统计摘要是否满足光学重度遮挡或全通道有效覆盖不足，避免清晰光学缺InSAR误触发拒答。"""
     optical_occluded = bool(physical_stats.get("optical_occluded", False))
-    valid_pixel_ratio_raw = physical_stats.get("valid_pixel_ratio")
+    valid_pixel_ratio_raw = physical_stats.get("optical_valid_ratio",physical_stats.get("valid_pixel_ratio"))
     low_valid_ratio = (
         float(valid_pixel_ratio_raw) < 0.35
         if isinstance(valid_pixel_ratio_raw, int | float)
@@ -53,6 +56,9 @@ class RetrievalResult:
     anti_leakage_verified: bool = True
     abstention_gated: bool = False
     retrieval_ms: float = 0.0
+    trace: dict = field(default_factory=dict)
+    abstention_type: str | None = None
+    active_modalities: tuple[str,...] = ()
 
     def to_dict(self) -> dict[str, bool | int | float | list[RuleRecord] | list[CaseMatch]]:
         return asdict(self)
@@ -96,92 +102,97 @@ class BimodalRetriever:
         query_dhash: int | None = None,
         query_footprint: list[float] | None = None,
         query_keywords: list[str] | None = None,
+        available_modalities=("RGB",), quantitative=(), supplied=None, question="", hazard="landslide",
+        preliminary_probability=None, auxiliary_probability=None, matched_calibration=False,
+        adaptive_trigger=True, query_phash=None, query_event="", query_visual=None, excluded_ids=(),
     ) -> RetrievalResult:
         start_time_seconds = time.monotonic()
         rules: list[RuleRecord] = []
         cases: list[CaseMatch] = []
         filtered_leakage_count = 0
 
-        if use_rule_rag:
-            if self.rule_store is None:
-                raise ValueError("启用了 use_rule_rag=True，但未加载 RuleStore（rules.json）")
-            else:
-                rules = self.rule_store.retrieve(
-                    query_phys_stats, top_k=top_k_rules, query_keywords=query_keywords
-                )
-        else:
-            pass
-
+        available = set(available_modalities)
+        quantitative = set(quantitative) & available
+        reasons = reasons_for(question, set(supplied if supplied is not None else available), available, quantitative)
         evidence_insufficient = is_evidence_insufficient_stats(query_phys_stats)
-        has_high_priority_abstention_rule = any(
-            bool(rule.get("abstention_hint", False))
-            and float(rule.get("priority", 0.0)) >= self.abstention_priority_threshold
-            for rule in rules
-        )
-        abstention_gated = bool(
-            abstention_gating and has_high_priority_abstention_rule and evidence_insufficient
-        )
-
-        if use_case_rag:
-            if self.case_store is None:
-                raise ValueError("启用了 use_case_rag=True，但未加载 CaseStore（cases.json）")
-            else:
-                pass
+        abstention_gated = bool(abstention_gating and evidence_insufficient)
+        rejected = {}
+        probability = preliminary_probability
+        entropy = None
+        gap = None
+        if probability is not None and 0 <= probability <= 1:
+            entropy = -sum(p*math.log2(p) for p in (probability,1-probability) if p>0)
+            if (matched_calibration and auxiliary_probability is not None and 0 <= auxiliary_probability <= 1
+                    and quantitative & {"DEM","InSAR"}):
+                gap = abs(probability-auxiliary_probability)
+        # 预先固定的开发阈值，不是精度标定结果。
+        trigger = ("ablation" if not adaptive_trigger else "conflict" if gap is not None and gap>=.5
+                   else "uncertain" if entropy is not None and entropy>=.8
+                   else "unavailable" if entropy is None else "confident")
+        trace = dict(trigger=trigger, entropy=entropy, probability_gap=gap, rejected=rejected, issues=reasons,
+                     thresholds={"entropy":.8,"gap":.5,"source":"固定开发值，未标定"})
+        visual = (list(query_visual) if query_visual is not None else
+                  extract_visual_descriptor(query_image_paths[-1:],repo_root=self.repo_root) if query_image_paths else [])
+        if use_rule_rag and self.rule_store is not None:
+            rules = self.rule_store.retrieve(query_phys_stats,top_k=top_k_rules,query_keywords=query_keywords,
+                available_modalities=available,quantitative=quantitative,hazard=hazard,rejected=rejected,
+                visual_vector=visual)
+        if (use_case_rag and self.case_store is not None and
+                trigger in ("ablation","conflict","uncertain")):
             query_physical_vector = extract_physical_vector(query_phys_stats)
-            query_visual_vector = extract_visual_descriptor(
-                query_image_paths, repo_root=self.repo_root
-            )
-
             candidates: list[tuple[float, CaseMatch]] = []
             for case in self.case_store.cases:
-                leaked, _reason = self.case_store.is_leaked(
-                    case,
-                    query_id=query_id,
-                    query_source_id=query_source_id,
-                    query_image_sha256=query_image_sha256,
-                    query_optical_sha256=query_optical_sha256,
-                    query_dhash=query_dhash,
-                    query_footprint=query_footprint,
-                    buffer_deg=self.leakage_buffer_deg,
-                )
-                if leaked:
+                leaked, reason = self.case_store.is_leaked(
+                    case,query_id=query_id,query_source_id=query_source_id,
+                    query_image_sha256=query_image_sha256,query_optical_sha256=query_optical_sha256,
+                    query_dhash=query_dhash,query_footprint=query_footprint,buffer_deg=self.leakage_buffer_deg)
+                if (leaked or case.source_sample_id in excluded_ids or reserved(case.to_dict())
+                        or (query_event and case.event_id == query_event)
+                        or (query_phash is not None and case.phash is not None
+                            and (perceptual_code(query_phash)^perceptual_code(case.phash)).bit_count()<=4)):
                     filtered_leakage_count += 1
+                    rejected[case.case_id] = reason or "来源隔离"
                     continue
-                else:
-                    pass
-
-                # 拒答硬门控激活时仅允许返回 evidence_insufficient 拒答原型，清晰光学或部分缺模态时屏蔽拒答原型防错注。
-                if abstention_gated:
-                    if case.case_type != ABSTENTION_CASE_TYPE:
-                        continue
-                    else:
-                        pass
-                elif not evidence_insufficient and case.case_type == ABSTENTION_CASE_TYPE:
+                if (not case.verified or hazard not in case.hazard_types or not case.required_modalities
+                        or not set(case.required_modalities).issubset(available)
+                        or (set(case.required_modalities) & {"InSAR","DEM"} and case.units and
+                            not (set(case.required_modalities)&{"InSAR","DEM"}).issubset(quantitative))
+                        or not query_footprint or not case.footprint
+                        or not (case.optical_sha256 or case.image_sha256)):
+                    rejected[case.case_id] = "审核、空间或模态不足"
                     continue
-                else:
-                    pass
-
-                phys_similarity = cosine_similarity(query_physical_vector, case.physical_vector)
-                vis_similarity = cosine_similarity(query_visual_vector, case.visual_vector)
-                score = round(
-                    self.weight_phys * phys_similarity + self.weight_vis * vis_similarity, 4
-                )
-                candidates.append(
-                    (
-                        score,
-                        {
-                            "case_id": case.case_id,
-                            "source_sample_id": case.source_sample_id,
-                            "region_id": case.region_id,
-                            "case_type": case.case_type,
-                            "summary_text": case.summary_text,
-                            "key_cues": case.key_cues,
-                            "score": score,
-                            "phys_sim": round(phys_similarity, 4),
-                            "vis_sim": round(vis_similarity, 4),
-                        },
-                    )
-                )
+                if ((abstention_gated and case.case_type != ABSTENTION_CASE_TYPE)
+                        or (not evidence_insufficient and case.case_type == ABSTENTION_CASE_TYPE)):
+                    rejected[case.case_id] = "质量不匹配"
+                    continue
+                # 旧向量最后四个视觉分量混合了辅助灰度。只比较 RGB 段。
+                vis_similarity = phys_similarity = None
+                numerator = denominator = 0.
+                if (len(visual)>=16 and len(case.visual_vector)>=16 and any(visual[:16])
+                        and any(case.visual_vector[:16])):
+                    vis_similarity = cosine_similarity(visual[:16],case.visual_vector[:16])
+                    numerator += self.weight_vis * vis_similarity
+                    denominator += self.weight_vis
+                fields = [(2,"mean_slope_deg","deg"),(3,"p90_slope_deg","deg"),(4,"relief_m","m"),
+                          (5,"steep_ratio_gt25","ratio")]
+                comparable = [i for i,k,u in fields if "DEM" in quantitative and "DEM" in case.required_modalities
+                              and k in query_phys_stats and case.units.get(k)==u and i<len(case.physical_vector)]
+                if comparable:
+                    left = [query_physical_vector[i] for i in comparable]
+                    right = [case.physical_vector[i] for i in comparable]
+                    if any(left) and any(right):
+                        phys_similarity = cosine_similarity(left,right)
+                        numerator += self.weight_phys * phys_similarity
+                        denominator += self.weight_phys
+                if denominator<=0:
+                    rejected[case.case_id] = "没有共同可比项"
+                    continue
+                score = round(numerator/denominator,6)
+                candidates.append((score,dict(case_id=case.case_id,source_sample_id=case.source_sample_id,
+                     region_id=case.region_id,case_type=case.case_type,summary_text=case.summary_text,
+                     source_ref=case.source_ref or case.source_sample_id,source_page=case.source_page,
+                     key_cues=case.key_cues,score=score,phys_sim=phys_similarity,vis_sim=vis_similarity,
+                     required_modalities=case.required_modalities)))
 
             candidates.sort(key=lambda pair: (-pair[0], str(pair[1]["case_id"])))
             picked: list[CaseMatch] = []
@@ -215,6 +226,10 @@ class BimodalRetriever:
         else:
             pass
 
+        trace["hits"] = [dict(id=row["rule_id"],source=row.get("source_pdf"),page=row.get("source_section_or_page"),
+                              kind=row.get("chunk_type"),score=row.get("score"),visual=row.get("visual_similarity")) for row in rules]
+        trace["hits"].extend(dict(id=row["case_id"],score=row["score"],physical=row["phys_sim"],visual=row["vis_sim"],
+                                  source=row["source_ref"]) for row in cases)
         elapsed_ms = round((time.monotonic() - start_time_seconds) * 1000.0, 2)
         return RetrievalResult(
             use_rule_rag=use_rule_rag,
@@ -222,7 +237,9 @@ class BimodalRetriever:
             rules=rules,
             cases=cases,
             filtered_leakage_count=filtered_leakage_count,
-            anti_leakage_verified=True,
+            anti_leakage_verified=bool(not cases or query_footprint),
             abstention_gated=abstention_gated,
-            retrieval_ms=elapsed_ms,
+            retrieval_ms=elapsed_ms,trace=trace,
+            active_modalities=tuple(sorted(available)),
+            abstention_type="quality_occlusion" if abstention_gated else next(iter(reasons.values()),None),
         )

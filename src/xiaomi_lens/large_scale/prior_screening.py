@@ -23,6 +23,8 @@ from xiaomi_lens.local_demo.geoio import (
     same_grid,
 )
 from xiaomi_lens.model.base_interpreter import JsonValue
+from xiaomi_lens.rag.observations import Layer, align, terrain, metric_basis
+from rasterio.warp import transform as project
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +33,10 @@ PriorMode = Literal[
     "dem_plus_sar_proxy",
     "bitemporal_sar_proxy",
     "dem_only",
-    "insar_only",
+    "insar_only","optical_only","other_aux",
 ]
 
 METERS_PER_DEGREE = 111320.0
-DEFAULT_PIXEL_RESOLUTION_METERS = 10.0
 SINGLE_BAND_DIRECT_MAX_PIXELS = 4_500_000
 
 
@@ -85,8 +86,9 @@ class PriorRegionOfInterest:
     wgs84_bbox: list[float] | None
     prior_mode: PriorMode
     block_count: int
-    mean_slope_degrees: float = 0.0
-    relief_meters: float = 0.0
+    downslope_aspect_deg: float | None = None
+    mean_slope_degrees: float | None = None
+    relief_meters: float | None = None
     dominant_gradient_xy: list[float] = field(default_factory=lambda: [0.0, 0.0])
 
     def to_contract_dict(self) -> dict[str, JsonValue]:
@@ -103,8 +105,9 @@ class PriorRegionOfInterest:
             "wgs84_bbox": wgs84_value,
             "prior_mode": self.prior_mode,
             "block_count": int(self.block_count),
-            "mean_slope_degrees": round(float(self.mean_slope_degrees), 2),
-            "relief_meters": round(float(self.relief_meters), 2),
+            "downslope_aspect_deg": self.downslope_aspect_deg,
+            "mean_slope_degrees": self.mean_slope_degrees,
+            "relief_meters": self.relief_meters,
             "dominant_gradient_xy": [
                 round(float(self.dominant_gradient_xy[0]), 4),
                 round(float(self.dominant_gradient_xy[1]), 4),
@@ -125,6 +128,7 @@ class PriorScreeningResult:
     valid_block_mask: np.ndarray
     skipped_block_ratio: float
     rois: list[PriorRegionOfInterest]
+    active_modalities: tuple[str,...] = ("RGB",)
 
 
 def inspect_optical_metadata(optical_path: Path) -> OpticalImageMetadata:
@@ -181,40 +185,55 @@ def resolve_prior_mode(
     elif has_insar:
         return "insar_only", ["insar_relative_deviation"]
     else:
-        raise ValueError(
-            "物理先验粗筛至少需要 DEM、InSAR 或双时相 SAR 栅格之一，当前全部缺失"
-        )
+        return "optical_only", ["optical_thumbnail_contrast"]
 
 
-def pixel_resolution_meters(
-    transform_coeffs: list[float] | None,
-    crs_wkt: str | None,
-    center_latitude_degrees: float = 30.0,
-) -> tuple[float, float]:
-    """根据地理仿射参数估算像元米制分辨率，用于 DEM 坡度计算。"""
-    if transform_coeffs is None or len(transform_coeffs) < 6:
-        return DEFAULT_PIXEL_RESOLUTION_METERS, DEFAULT_PIXEL_RESOLUTION_METERS
+def grid_layer(meta,window,values,valid):
+    transform=Affine(*meta["transform"])*Affine.translation(*window[:2]) if meta["transform"] and meta["crs"] else None
+    return Layer(values=values,valid_mask=valid,transform=transform,crs=meta["crs"])
+
+
+def read_registered(dataset,meta,window,*,bands=(1,)):
+    """仅读取覆盖目标的带一像元邻域的源窗口，按有效权重投影到主图。"""
+    x,y,w,h=window
+    empty=np.zeros((h,w),bool)
+    rgb=grid_layer(meta,window,empty,empty)
+    if rgb.transform is None or not dataset.crs:
+        if dataset.shape!=(meta["height"],meta["width"]) or bool(dataset.crs)!=bool(meta["crs"]):
+            raise ValueError("无配准依据")
+        crop=Window(x,y,w,h)
     else:
-        pixel_dx = abs(float(transform_coeffs[0]))
-        pixel_dy = abs(float(transform_coeffs[4]))
-        if pixel_dx <= 0.0 or pixel_dy <= 0.0:
-            return DEFAULT_PIXEL_RESOLUTION_METERS, DEFAULT_PIXEL_RESOLUTION_METERS
-        else:
-            is_geographic = False
-            if crs_wkt is not None:
-                is_geographic = CRS.from_wkt(crs_wkt).is_geographic
-            elif max(pixel_dx, pixel_dy) < 0.01:
-                is_geographic = True
-            else:
-                is_geographic = False
-            if is_geographic:
-                cos_lat = max(0.2, abs(math.cos(math.radians(center_latitude_degrees))))
-                return (
-                    max(0.5, pixel_dx * METERS_PER_DEGREE * cos_lat),
-                    max(0.5, pixel_dy * METERS_PER_DEGREE),
-                )
-            else:
-                return max(0.5, pixel_dx), max(0.5, pixel_dy)
+        corners=[rgb.transform*xy for xy in ((0,0),(w,0),(0,h),(w,h))]
+        xx,yy=project(rgb.crs,dataset.crs,*zip(*corners))
+        xs,ys=zip(*[~dataset.transform*xy for xy in zip(xx,yy)])
+        left,top=max(0,math.floor(min(xs))-1),max(0,math.floor(min(ys))-1)
+        right,bottom=min(dataset.width,math.ceil(max(xs))+1),min(dataset.height,math.ceil(max(ys))+1)
+        if right<=left or bottom<=top:
+            return rgb
+        crop=Window(left,top,right-left,bottom-top)
+    data=dataset.read(list(bands),window=crop,masked=True)
+    tags=dataset.tags()
+    values=data.data[0] if len(bands)==1 else np.moveaxis(data.data,0,-1)
+    layer=Layer(values=values.astype("f") if len(bands)==1 else values,
+        valid_mask=~np.ma.getmaskarray(data).any(0),
+        crs=dataset.crs.to_wkt() if dataset.crs else None,
+        transform=dataset.window_transform(crop) if dataset.crs else None,
+        unit=tags.get("unit") or dataset.units[0],direction=tags.get("direction"),
+        scale=float(tags["scale"]) if tags.get("scale") else None)
+    return align(layer,rgb)
+
+
+def slope_direction(layer):
+    basis=metric_basis(layer)
+    _,slope,aspect=terrain(layer,basis)
+    valid=np.isfinite(aspect)
+    if not valid.any():
+        return None,[0.,0.]
+    east,north=np.sin(aspect[valid]).mean(),np.cos(aspect[valid]).mean()
+    if np.hypot(east,north)<.1:
+        return None,[0.,0.]
+    vector=np.linalg.solve(basis,[east,north])
+    return float(np.degrees(np.arctan2(east,north))%360),(vector/np.linalg.norm(vector)).tolist()
 
 
 def inspect_auxiliary_grid(path: Path) -> dict[str, object]:
@@ -356,118 +375,28 @@ def compute_optical_valid_block_mask(
         return valid_block_mask
 
 
-def compute_dem_block_metrics(
-    dem_block: np.ndarray,
-    valid_mask: np.ndarray,
-    pixel_dx_meters: float,
-    pixel_dy_meters: float,
-    config: ScreeningConfig,
-) -> tuple[float, float, float, float, float]:
-    """计算块级 DEM 物理先验分、平均坡度、起伏度与主下坡梯度向量。"""
-    valid_ratio = float(valid_mask.mean()) if valid_mask.size > 0 else 0.0
-    if valid_ratio < config.min_valid_coverage_ratio or dem_block.size < 4:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
-    else:
-        valid_values = dem_block[valid_mask]
-        mean_elevation = float(valid_values.mean())
-        relief_meters = float(valid_values.max() - valid_values.min())
-        filled = np.where(valid_mask, dem_block, mean_elevation)
-        grad_y, grad_x = np.gradient(filled, pixel_dy_meters, pixel_dx_meters)
-        slope_degrees = np.rad2deg(np.arctan(np.hypot(grad_x, grad_y)))
-        valid_slopes = slope_degrees[valid_mask]
-        mean_slope = float(valid_slopes.mean())
-        p90_slope = float(np.percentile(valid_slopes, 90))
-        steep_ratio = float((valid_slopes > 25.0).mean())
-        # 下坡方向为负高程梯度方向，用于后续动态视窗沿坡脚承灾体方向外扩。
-        downslope_x = float(-grad_x[valid_mask].mean())
-        downslope_y = float(-grad_y[valid_mask].mean())
-        if p90_slope < config.flat_slope_p90_degrees and relief_meters < config.flat_relief_meters:
-            return 0.0, mean_slope, relief_meters, downslope_x, downslope_y
-        else:
-            slope_term = min(1.0, mean_slope / config.slope_saturation_degrees)
-            relief_term = min(1.0, relief_meters / config.relief_saturation_meters)
-            steep_term = min(1.0, steep_ratio / config.steep_ratio_saturation)
-            dem_score = float(np.clip(0.45 * slope_term + 0.30 * relief_term + 0.25 * steep_term, 0.0, 1.0))
-            return dem_score, mean_slope, relief_meters, downslope_x, downslope_y
-
-
-def compute_insar_scene_baseline(
-    insar_path: Path,
-    optical_meta: OpticalImageMetadata,
-) -> tuple[float, float, np.ndarray | None, np.ndarray | None]:
-    """估算全景 InSAR 中值与鲁棒尺度，小图直接复用 geoio.read_single_band。"""
-    total_pixels = optical_meta["width"] * optical_meta["height"]
-    if total_pixels <= SINGLE_BAND_DIRECT_MAX_PIXELS:
-        full_array, full_valid, _ = read_single_band(insar_path)
-        if full_valid.any():
-            values = full_array[full_valid]
-            scene_median = float(np.median(values))
-            scene_mad = float(np.median(np.abs(values - scene_median)))
-            robust_scale = max(1.4826 * scene_mad, float(np.std(values)) * 0.5, 4.0)
-            return scene_median, robust_scale, full_array, full_valid
-        else:
-            return 0.0, 4.0, full_array, full_valid
-    else:
-        with rasterio.open(insar_path) as dataset:
-            step = max(1, int(math.ceil(max(dataset.width, dataset.height) / 1024.0)))
-            out_height = max(1, dataset.height // step)
-            out_width = max(1, dataset.width // step)
-            sampled = dataset.read(1, out_shape=(out_height, out_width)).astype(np.float32)
-            valid = (dataset.read_masks(1, out_shape=(out_height, out_width)) > 0) & np.isfinite(sampled)
-            if dataset.nodata is not None and math.isfinite(float(dataset.nodata)):
-                valid &= sampled != float(dataset.nodata)
-            else:
-                pass
-            if valid.any():
-                values = sampled[valid]
-                scene_median = float(np.median(values))
-                scene_mad = float(np.median(np.abs(values - scene_median)))
-                robust_scale = max(1.4826 * scene_mad, float(np.std(values)) * 0.5, 4.0)
-                return scene_median, robust_scale, None, None
-            else:
-                return 0.0, 4.0, None, None
-
-
-def compute_insar_block_score(
-    insar_block: np.ndarray,
-    valid_mask: np.ndarray,
-    scene_median: float,
-    robust_scale: float,
-    coherence_block: np.ndarray | None,
-    config: ScreeningConfig,
-) -> float:
-    """计算块级 InSAR 相对偏移异常得分，并用相干性或高频噪点比执行失相干门控。"""
-    valid_ratio = float(valid_mask.mean()) if valid_mask.size > 0 else 0.0
-    if valid_ratio < config.min_valid_coverage_ratio or insar_block.size < 4:
-        return 0.0
-    else:
-        valid_values = insar_block[valid_mask]
-        if coherence_block is not None and coherence_block.shape == insar_block.shape:
-            coh_valid = valid_mask & np.isfinite(coherence_block)
-            mean_coherence = float(coherence_block[coh_valid].mean()) if coh_valid.any() else 0.0
-            if mean_coherence < config.coherence_min_threshold:
-                return 0.0
-            else:
-                pass
-        else:
-            pass
-        filled = np.where(valid_mask, insar_block, float(np.median(valid_values)))
-        smoothed = ndimage.uniform_filter(filled, size=3, mode="nearest")
-        block_std = float(valid_values.std())
-        if block_std >= 1.0:
-            high_freq_ratio = float(
-                np.clip(np.abs(filled - smoothed)[valid_mask].mean() / block_std, 0.0, 1.0)
-            )
-            if high_freq_ratio >= config.insar_noise_suppression_threshold:
-                return 0.0
-            else:
-                pass
-        else:
-            pass
-        smoothed_deviation = np.abs(smoothed - scene_median)[valid_mask]
-        p95_deviation = float(np.percentile(smoothed_deviation, 95))
-        normalized_z = p95_deviation / max(robust_scale, 1.0)
-        return float(np.clip((normalized_z - 1.0) / 3.0, 0.0, 1.0))
+def auxiliary_score(name,layer,config):
+    values=layer.values[layer.valid_mask].astype(float)
+    if not values.size:
+        return 0.
+    if name=="DEM" and layer.unit=="m":
+        relief=np.ptp(values)/config.relief_saturation_meters
+        slope=terrain(layer,metric_basis(layer))[1]
+        finite=slope[np.isfinite(slope)]
+        if not finite.size:
+            return float(min(1.,relief))
+        angles=np.degrees(finite)
+        if np.percentile(angles,90)<config.flat_slope_p90_degrees and np.ptp(values)<config.flat_relief_meters:
+            return 0.
+        # 保留原地形筛选权重，统一到有效邻域的梯度。
+        steep=min(1.,np.mean(angles>25)/config.steep_ratio_saturation)
+        slope_term=min(1.,angles.mean()/config.slope_saturation_degrees)
+        return float(.45*slope_term+.30*min(1.,relief)+.25*steep)
+    if name=="InSAR" and layer.velocity:
+        return float(min(1.,np.percentile(np.abs(values*layer.scale),95)/40))
+    # 未定量的产品只用局地纹理差，不解释为速度或高差。
+    lo,hi=np.percentile(values,[5,95])
+    return float((hi-lo)/(abs(lo)+abs(hi)+1e-6))
 
 
 def compute_bitemporal_sar_block_grid(
@@ -582,6 +511,7 @@ def screen_physical_priors(
     sar_pre_path: Path | None = None,
     sar_post_path: Path | None = None,
     config: ScreeningConfig | None = None,
+    *, ir_path=None, rgb_pre_path=None, prompt="",
 ) -> PriorScreeningResult:
     """分块计算物理先验热力图并聚合为候选滑坡核心区域，自动跳过平坦和无效区。"""
     effective_config = config if config is not None else ScreeningConfig()
@@ -598,261 +528,78 @@ def screen_physical_priors(
     heatmap_rows = int(math.ceil(image_height / block_size))
     heatmap_cols = int(math.ceil(image_width / block_size))
 
-    center_lat = 30.0
-    if optical_meta["transform"] is not None:
-        center_lat = float(optical_meta["transform"][5]) + 0.5 * image_height * float(
-            optical_meta["transform"][4]
-        )
-    else:
-        pass
-    pixel_dx_meters, pixel_dy_meters = pixel_resolution_meters(
-        optical_meta["transform"],
-        optical_meta["crs"],
-        center_latitude_degrees=center_lat,
-    )
-
-    valid_block_mask = compute_optical_valid_block_mask(
-        optical_path,
-        optical_meta,
-        heatmap_rows,
-        heatmap_cols,
-        effective_config,
-    )
-    dem_score_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    dem_slope_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    dem_relief_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    dem_grad_x_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    dem_grad_y_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    insar_score_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-    sar_score_grid = np.zeros((heatmap_rows, heatmap_cols), dtype=np.float32)
-
-    if dem_path is not None:
-        is_same_dem = is_same_raster_grid(optical_meta, dem_path)
-        with rasterio.open(dem_path) as dem_ds:
-            dem_dx, dem_dy = (
-                (pixel_dx_meters, pixel_dy_meters)
-                if is_same_dem
-                else pixel_resolution_meters(
-                    list(dem_ds.transform)[:6],
-                    dem_ds.crs.to_wkt() if dem_ds.crs is not None else None,
-                    center_latitude_degrees=center_lat,
-                )
-            )
-            for row_idx in range(heatmap_rows):
-                win_y = row_idx * block_size
-                win_height = min(block_size, image_height - win_y)
-                for col_idx in range(heatmap_cols):
-                    if not valid_block_mask[row_idx, col_idx]:
-                        continue
-                    else:
-                        pass
-                    win_x = col_idx * block_size
-                    win_width = min(block_size, image_width - win_x)
-                    dem_arr, dem_valid = read_aligned_band_window(
-                        dem_ds,
-                        is_same_dem,
-                        optical_meta,
-                        (win_x, win_y, win_width, win_height),
-                        halo_pixels=1,
-                    )
-                    score, mean_slope, relief_m, grad_x, grad_y = compute_dem_block_metrics(
-                        dem_arr, dem_valid, dem_dx, dem_dy, effective_config
-                    )
-                    dem_score_grid[row_idx, col_idx] = score
-                    dem_slope_grid[row_idx, col_idx] = mean_slope
-                    dem_relief_grid[row_idx, col_idx] = relief_m
-                    dem_grad_x_grid[row_idx, col_idx] = grad_x
-                    dem_grad_y_grid[row_idx, col_idx] = grad_y
-    else:
-        pass
-
-    if insar_path is not None:
-        is_same_insar = is_same_raster_grid(optical_meta, insar_path)
-        scene_median, robust_scale, cached_insar, cached_valid = compute_insar_scene_baseline(
-            insar_path, optical_meta
-        )
-        coh_ds = rasterio.open(coherence_path) if coherence_path is not None else None
-        is_same_coh = (
-            is_same_raster_grid(optical_meta, coherence_path)
-            if coherence_path is not None
-            else False
-        )
-        try:
-            with rasterio.open(insar_path) as insar_ds:
-                for row_idx in range(heatmap_rows):
-                    win_y = row_idx * block_size
-                    win_height = min(block_size, image_height - win_y)
-                    for col_idx in range(heatmap_cols):
-                        if not valid_block_mask[row_idx, col_idx]:
-                            continue
-                        else:
-                            pass
-                        win_x = col_idx * block_size
-                        win_width = min(block_size, image_width - win_x)
-                        if cached_insar is not None and cached_valid is not None and is_same_insar:
-                            ins_arr = cached_insar[win_y : win_y + win_height, win_x : win_x + win_width]
-                            ins_valid = cached_valid[win_y : win_y + win_height, win_x : win_x + win_width]
-                        else:
-                            ins_arr, ins_valid = read_aligned_band_window(
-                                insar_ds,
-                                is_same_insar,
-                                optical_meta,
-                                (win_x, win_y, win_width, win_height),
-                                halo_pixels=0,
-                            )
-                        coh_arr: np.ndarray | None = None
-                        if coh_ds is not None:
-                            coh_arr, _ = read_aligned_band_window(
-                                coh_ds,
-                                is_same_coh,
-                                optical_meta,
-                                (win_x, win_y, win_width, win_height),
-                                halo_pixels=0,
-                            )
-                        else:
-                            pass
-                        insar_score_grid[row_idx, col_idx] = compute_insar_block_score(
-                            ins_arr,
-                            ins_valid,
-                            scene_median,
-                            robust_scale,
-                            coh_arr,
-                            effective_config,
-                        )
-        finally:
-            if coh_ds is not None:
-                coh_ds.close()
-            else:
-                pass
-    else:
-        pass
-
-    if sar_pre_path is not None and sar_post_path is not None:
-        sar_score_grid = compute_bitemporal_sar_block_grid(
-            sar_pre_path,
-            sar_post_path,
-            optical_meta,
-            heatmap_rows,
-            heatmap_cols,
-            effective_config,
-        )
-    else:
-        pass
-
-    if prior_mode == "dem_insar":
-        # 陡坡与形变协同触发，同时允许强 InSAR 形变异常在缓坡隐蔽区独立触发。
-        weighted_sum = (
-            effective_config.dem_score_weight * dem_score_grid
-            + effective_config.insar_score_weight * insar_score_grid
-        )
-        prior_heatmap = np.maximum(weighted_sum, 0.85 * insar_score_grid)
-    elif prior_mode == "dem_plus_sar_proxy":
-        weighted_sum = (
-            effective_config.dem_score_weight * dem_score_grid
-            + effective_config.insar_score_weight * sar_score_grid
-        )
-        prior_heatmap = np.maximum(weighted_sum, 0.85 * sar_score_grid)
-    elif prior_mode == "bitemporal_sar_proxy":
-        prior_heatmap = sar_score_grid
-    elif prior_mode == "dem_only":
-        prior_heatmap = dem_score_grid
-    else:
-        prior_heatmap = insar_score_grid
-
-    prior_heatmap = np.where(valid_block_mask, np.clip(prior_heatmap, 0.0, 1.0), 0.0).astype(
-        np.float32
-    )
-    active_blocks = prior_heatmap >= effective_config.score_threshold
-    if effective_config.morph_close_iterations > 0 and active_blocks.any():
-        closed_blocks = ndimage.binary_closing(
-            active_blocks,
-            structure=np.ones((3, 3), dtype=np.bool_),
-            iterations=effective_config.morph_close_iterations,
-        )
-        active_blocks = closed_blocks & valid_block_mask
-    else:
-        pass
-
-    labeled_blocks, component_count = ndimage.label(
-        active_blocks, structure=np.ones((3, 3), dtype=np.int32)
-    )
-    rois: list[PriorRegionOfInterest] = []
-    selected_block_mask = np.zeros_like(active_blocks)
-    candidate_records: list[tuple[float, int, list[int], int, float, float, list[float]]] = []
-
-    for comp_id in range(1, component_count + 1):
-        comp_mask = labeled_blocks == comp_id
-        comp_block_count = int(comp_mask.sum())
-        peak_score = float(prior_heatmap[comp_mask].max())
-        mean_score = float(prior_heatmap[comp_mask].mean())
-        if (
-            comp_block_count < effective_config.min_component_blocks
-            and peak_score < effective_config.high_confidence_block_threshold
-        ):
-            continue
-        else:
-            pass
-        selected_block_mask |= comp_mask
-        ys, xs = np.nonzero(comp_mask)
-        x0 = int(xs.min()) * block_size
-        y0 = int(ys.min()) * block_size
-        x1 = min(image_width, (int(xs.max()) + 1) * block_size)
-        y1 = min(image_height, (int(ys.max()) + 1) * block_size)
-        combined_score = 0.6 * peak_score + 0.4 * mean_score
-        mean_slope = float(dem_slope_grid[comp_mask].mean()) if dem_path is not None else 0.0
-        max_relief = float(dem_relief_grid[comp_mask].max()) if dem_path is not None else 0.0
-        grad_vec = (
-            [float(dem_grad_x_grid[comp_mask].mean()), float(dem_grad_y_grid[comp_mask].mean())]
-            if dem_path is not None
-            else [0.0, 0.0]
-        )
-        candidate_records.append(
-            (combined_score, comp_block_count, [x0, y0, x1 - x0, y1 - y0], comp_id, mean_slope, max_relief, grad_vec)
-        )
-
-    candidate_records.sort(key=lambda record: (-record[0], record[2][1], record[2][0]))
-    for idx, record in enumerate(candidate_records, start=1):
-        score_val, block_cnt, core_xywh, _, mean_slope, max_relief, grad_vec = record
-        pixel_xyxy = [
-            core_xywh[0],
-            core_xywh[1],
-            core_xywh[0] + core_xywh[2],
-            core_xywh[1] + core_xywh[3],
-        ]
-        rois.append(
-            PriorRegionOfInterest(
-                roi_id=f"roi_{idx:03d}",
-                core_window_xywh=core_xywh,
-                prior_score=round(score_val, 4),
-                prior_sources=list(prior_sources),
-                wgs84_bbox=extract_wgs84_bbox(pixel_xyxy, optical_meta),
-                prior_mode=prior_mode,
-                block_count=block_cnt,
-                mean_slope_degrees=mean_slope,
-                relief_meters=max_relief,
-                dominant_gradient_xy=grad_vec,
-            )
-        )
-
-    total_valid_blocks = int(valid_block_mask.sum())
-    selected_blocks = int(selected_block_mask.sum())
-    skipped_ratio = (
-        1.0 - (selected_blocks / total_valid_blocks)
-        if total_valid_blocks > 0
-        else 1.0
-    )
-    logger.info(
-        f"物理先验粗筛完成: prior_mode={prior_mode} rois={len(rois)} "
-        f"skipped_block_ratio={skipped_ratio:.3f}"
-    )
-    return PriorScreeningResult(
-        prior_mode=prior_mode,
-        prior_sources=prior_sources,
-        block_size_pixels=block_size,
-        heatmap_rows=heatmap_rows,
-        heatmap_cols=heatmap_cols,
-        prior_heatmap=prior_heatmap,
-        valid_block_mask=valid_block_mask,
-        skipped_block_ratio=round(float(skipped_ratio), 4),
-        rois=rois,
-    )
+    from contextlib import ExitStack
+    valid=compute_optical_valid_block_mask(optical_path,optical_meta,heatmap_rows,heatmap_cols,effective_config)
+    scores={}
+    supplied={"DEM":dem_path,"InSAR":insar_path,"IR":ir_path,"RGB_pre":rgb_pre_path}
+    with ExitStack() as stack:
+        datasets={k:stack.enter_context(rasterio.open(v)) for k,v in supplied.items() if v is not None}
+        coherence=stack.enter_context(rasterio.open(coherence_path)) if coherence_path and insar_path else None
+        for name,dataset in datasets.items():
+            grid=np.zeros(valid.shape,np.float32)
+            available=False
+            for i,j in zip(*valid.nonzero()):
+                x,y=int(j)*block_size,int(i)*block_size
+                window=(x,y,min(image_width-x,block_size),min(image_height-y,block_size))
+                try:
+                    layer=read_registered(dataset,optical_meta,window,bands=(1,2,3) if name=="RGB_pre" else (1,))
+                    if name=="InSAR" and coherence:
+                        quality=read_registered(coherence,optical_meta,window)
+                        layer.valid_mask &= quality.valid_mask & (quality.values>=effective_config.coherence_min_threshold)
+                except (ValueError,IndexError) as exc:
+                    logger.warning("%s 配准或质量依据不足 %s",name,exc)
+                    break
+                if not layer.valid_mask.any():
+                    continue
+                available=True
+                if name=="RGB_pre":
+                    after,mask=read_window(optical_path,optical_meta,window=window)
+                    kept=mask & layer.valid_mask
+                    if kept.any():
+                        change=np.abs(np.asarray(after,dtype=float)-layer.values)
+                        grid[i,j]=min(1.,np.percentile(change[kept],95)/100.)
+                else:
+                    grid[i,j]=auxiliary_score(name,layer,effective_config)
+            if available:
+                scores[name]=grid
+    if sar_pre_path and sar_post_path:
+        scores["SAR_change"]=compute_bitemporal_sar_block_grid(
+            sar_pre_path,sar_post_path,optical_meta,heatmap_rows,heatmap_cols,effective_config)
+    prior_mode,sources=resolve_prior_mode(dem_path if "DEM" in scores else None,
+        insar_path if "InSAR" in scores else None,sar_pre_path,sar_post_path)
+    if scores and prior_mode=="optical_only":
+        prior_mode="other_aux"
+    union=np.zeros_like(valid,dtype=np.float32)
+    selected=np.zeros_like(valid)
+    rois=[]
+    if not scores:
+        from .pipeline import screen_optical_thumbnail_rois,OpticalScreeningConfig
+        rois=screen_optical_thumbnail_rois(optical_path,optical_meta,OpticalScreeningConfig(),prompt=prompt)
+        for roi in rois:
+            x,y,w,h=roi.core_window_xywh
+            where=np.s_[y//block_size:math.ceil((y+h)/block_size),x//block_size:math.ceil((x+w)/block_size)]
+            union[where]=np.maximum(union[where],roi.prior_score)
+            selected[where]=True
+    for name,grid in scores.items():
+        grid=np.where(valid,grid,0.)
+        union=np.maximum(union,grid)
+        active=valid & (grid>=effective_config.score_threshold)
+        if effective_config.morph_close_iterations>0:
+            active |= ndimage.binary_closing(active,iterations=effective_config.morph_close_iterations)&valid
+        labels,count=ndimage.label(active,np.ones((3,3)))
+        for number,slices in enumerate(ndimage.find_objects(labels),1):
+            component=labels[slices]==number
+            peak=float(grid[slices][component].max())
+            if component.sum()<effective_config.min_component_blocks and peak<effective_config.high_confidence_block_threshold:
+                continue
+            selected[slices] |= component
+            sy,sx=slices
+            x,y=sx.start*block_size,sy.start*block_size
+            right,bottom=min(image_width,sx.stop*block_size),min(image_height,sy.stop*block_size)
+            rois.append(PriorRegionOfInterest(roi_id=f"{name}_{number:04d}",prior_score=peak,
+                core_window_xywh=[x,y,right-x,bottom-y],prior_sources=[name],prior_mode=prior_mode,
+                wgs84_bbox=extract_wgs84_bbox([x,y,right,bottom],optical_meta),block_count=int(component.sum())))
+    return PriorScreeningResult(prior_mode=prior_mode,prior_sources=list(scores) or sources,
+        block_size_pixels=block_size,heatmap_rows=heatmap_rows,heatmap_cols=heatmap_cols,
+        prior_heatmap=union,valid_block_mask=valid,rois=rois,
+        active_modalities=("RGB",*scores),skipped_block_ratio=1-float((selected&valid).sum())/max(1,valid.sum()))

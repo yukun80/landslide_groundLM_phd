@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict, replace
+import re
+from .dynamic_window import model_dependencies
+from .prior_screening import read_registered,slope_direction
+from ..rag.observations import fingerprint,file_sha
 import json
 import logging
 import math
@@ -77,6 +81,9 @@ class LargeScaleScene:
     label_path: Path | None = None
     hidden_label_path: Path | None = None
     description: str = ""
+    ir_path: Path | None = None
+    rgb_pre_path: Path | None = None
+    roads_path: Path | None = None
 
     @classmethod
     def from_gvlm_scene_dir(cls, scene_dir: Path) -> LargeScaleScene:
@@ -221,6 +228,7 @@ def screen_optical_thumbnail_rois(
     optical_path: Path,
     optical_meta: OpticalImageMetadata,
     config: OpticalScreeningConfig,
+    prompt: str = "",
 ) -> list[PriorRegionOfInterest]:
     """策略 2：仅依赖低倍率光学 RGB 缩略图的色调裸露反差与纹理粗筛，不使用物理先验。"""
     thumb_image, thumb_valid = read_window(
@@ -258,14 +266,22 @@ def screen_optical_thumbnail_rois(
     std_mad = max(1.4826 * float(np.median(np.abs(valid_std - std_median))), 4.0)
     texture_z = np.clip((local_std - std_median) / (std_mad * config.zscore_saturation), 0.0, 1.0)
 
-    score_map = np.where(
-        thumb_valid,
-        0.55 * bare_z + 0.30 * bright_z + 0.15 * texture_z,
-        0.0,
-    ).astype(np.float32)
+    # 明亮裸露、低反差纹理、承灾体语境采用预先指定的不同的特征权重。
+    weights=(.55,.30,.15)
+    if re.search("隐蔽|低反差|植被|暗色",prompt):
+        weights=(.20,.10,.70)
+    elif re.search("道路|房屋|居民|建筑|河流",prompt):
+        weights=(.30,.45,.25)
+    score=weights[0]*bare_z+weights[1]*bright_z+weights[2]*texture_z
+    score_map=np.where(thumb_valid,score,0.).astype(np.float32)
+    for scale in (2,4):
+        # 低分辨率金字塔逐层补回聚集弱响应，保持原始候选。
+        small=ndimage.uniform_filter(score_map,size=scale,mode="nearest")[::scale,::scale]
+        projected=small.repeat(scale,0).repeat(scale,1)[:thumb_h,:thumb_w]
+        score_map=np.maximum(score_map,np.where(thumb_valid,projected,0))
     active = score_map >= config.score_threshold
     if config.morph_close_iterations > 0 and active.any():
-        active = (
+        active |= (
             ndimage.binary_closing(
                 active,
                 structure=np.ones((5, 5), dtype=np.bool_),
@@ -311,7 +327,7 @@ def screen_optical_thumbnail_rois(
                 prior_score=round(score_val, 4),
                 prior_sources=["optical_thumbnail_contrast"],
                 wgs84_bbox=extract_wgs84_bbox(xyxy, optical_meta),
-                prior_mode="dem_only",
+                prior_mode="optical_only",
                 block_count=comp_pixels,
             )
         )
@@ -336,92 +352,17 @@ def classify_hidden_gt_components(
     hidden_label_path: Path | None,
     config: LargeScalePipelineConfig,
 ) -> tuple[list[tuple[int, np.ndarray, bool, float]], str]:
-    """将真值滑坡连通目标划分为常规目标与低光学对比度隐蔽目标。"""
-    effective_gt = gt_mask & valid_mask
-    labeled, comp_count = ndimage.label(effective_gt, structure=np.ones((3, 3), dtype=np.int32))
-    explicit_hidden: np.ndarray | None = None
-    if hidden_label_path is not None and hidden_label_path.exists():
-        explicit_hidden = read_ground_truth_mask(hidden_label_path, gt_mask.shape)
-    else:
-        pass
-
-    components: list[tuple[int, list[int], int, float, bool]] = []
-    for comp_id in range(1, comp_count + 1):
-        comp_mask = labeled == comp_id
-        area_px = int(comp_mask.sum())
-        if area_px < config.min_gt_component_pixels:
-            continue
-        else:
-            pass
-        ys, xs = np.nonzero(comp_mask)
-        x0 = int(xs.min())
-        y0 = int(ys.min())
-        x1 = int(xs.max()) + 1
-        y1 = int(ys.max()) + 1
-
-        pad = 24
-        rx0 = max(0, x0 - pad)
-        ry0 = max(0, y0 - pad)
-        rx1 = min(optical_meta["width"], x1 + pad)
-        ry1 = min(optical_meta["height"], y1 + pad)
-        crop_img, crop_valid = read_window(
-            optical_path,
-            optical_meta,
-            window=(rx0, ry0, rx1 - rx0, ry1 - ry0),
-        )
-        crop_rgb = np.asarray(crop_img, dtype=np.float32)
-        local_target = comp_mask[ry0:ry1, rx0:rx1] & crop_valid
-        local_ring = (~effective_gt[ry0:ry1, rx0:rx1]) & crop_valid
-        if local_target.any() and local_ring.any():
-            target_rgb_mean = crop_rgb[local_target].mean(axis=0)
-            ring_rgb_mean = crop_rgb[local_ring].mean(axis=0)
-            contrast_l2 = float(np.linalg.norm(target_rgb_mean - ring_rgb_mean))
-        else:
-            contrast_l2 = 0.0
-        is_explicit_hidden = bool(
-            explicit_hidden is not None and (explicit_hidden & comp_mask).any()
-        )
-        components.append((comp_id, [x0, y0, x1, y1], area_px, contrast_l2, is_explicit_hidden))
-
-    if explicit_hidden is not None:
-        criterion = "explicit_hidden_label_mask"
-        results = [
-            (comp_id, labeled == comp_id, is_exp_hidden, contrast)
-            for comp_id, _, _, contrast, is_exp_hidden in components
-        ]
-        return results, criterion
-    else:
-        below_threshold = [
-            comp for comp in components if comp[3] < config.hidden_optical_contrast_threshold
-        ]
-        if below_threshold:
-            criterion = f"optical_rgb_l2_contrast_lt_{config.hidden_optical_contrast_threshold}"
-            results = [
-                (
-                    comp_id,
-                    labeled == comp_id,
-                    contrast < config.hidden_optical_contrast_threshold,
-                    contrast,
-                )
-                for comp_id, _, _, contrast, _ in components
-            ]
-            return results, criterion
-        elif len(components) >= 4:
-            contrasts = [comp[3] for comp in components]
-            q25 = float(np.percentile(contrasts, 25))
-            criterion = f"lowest_quartile_optical_contrast_le_{q25:.2f}"
-            results = [
-                (comp_id, labeled == comp_id, contrast <= q25, contrast)
-                for comp_id, _, _, contrast, _ in components
-            ]
-            return results, criterion
-        else:
-            criterion = "no_low_contrast_targets_detected"
-            results = [
-                (comp_id, labeled == comp_id, False, contrast)
-                for comp_id, _, _, contrast, _ in components
-            ]
-            return results, criterion
+    """隐蔽目标只读取独立标注，低反差不产生真值。"""
+    if hidden_label_path is None or not hidden_label_path.is_file():
+        return [],"N/A，缺少独立隐蔽标注"
+    labels,n=ndimage.label(gt_mask&valid_mask,np.ones((3,3)))
+    hidden=read_ground_truth_mask(hidden_label_path,gt_mask.shape)
+    regions=[]
+    for i in range(1,n+1):
+        region=labels==i
+        if region.sum()>=config.min_gt_component_pixels:
+            regions.append((i,region,bool((region&hidden).any()),0.))
+    return regions,"explicit"
 
 
 def compute_large_scale_metrics(
@@ -438,10 +379,6 @@ def compute_large_scale_metrics(
     config: LargeScalePipelineConfig,
 ) -> dict[str, JsonValue]:
     """严格计算大尺幅核心评测指标，绝不包含任何边缘检测指标。"""
-    safe_seconds = max(total_seconds, 1e-6)
-    megapixels = (optical_meta["width"] * optical_meta["height"]) / 1_000_000.0
-    effective_fps = brute_force_windows_total / safe_seconds
-    effective_mpix_per_sec = megapixels / safe_seconds
     skipped_tile_ratio = (
         max(0.0, 1.0 - (windows_executed / float(brute_force_windows_total)))
         if brute_force_windows_total > 0
@@ -453,8 +390,6 @@ def compute_large_scale_metrics(
         "screening_seconds": round(float(screening_seconds), 4),
         "inference_seconds": round(float(inference_seconds), 4),
         "fusion_seconds": round(float(fusion_seconds), 4),
-        "effective_fps": round(float(effective_fps), 4),
-        "effective_megapixels_per_second": round(float(effective_mpix_per_sec), 4),
         "windows_executed": int(windows_executed),
         "brute_force_windows_total": int(brute_force_windows_total),
         "skipped_tile_ratio": round(float(skipped_tile_ratio), 4),
@@ -468,78 +403,18 @@ def compute_large_scale_metrics(
         tp = int((pred_mask & truth_mask).sum())
         fp = int((pred_mask & ~truth_mask).sum())
         fn = int((~pred_mask & truth_mask).sum())
-        tn = int((~pred_mask & ~truth_mask & master_valid_mask).sum())
-        union_pos = tp + fp + fn
-        union_bg = tn + fp + fn
-        landslide_iou = float(tp / union_pos) if union_pos > 0 else 1.0
-        background_iou = float(tn / union_bg) if union_bg > 0 else 1.0
-        f1_denom = 2 * tp + fp + fn
-        overall_f1 = float(2 * tp / f1_denom) if f1_denom > 0 else 1.0
-        precision = float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0
-        recall = float(tp / (tp + fn)) if (tp + fn) > 0 else 0.0
-
-        components, hidden_criterion = classify_hidden_gt_components(
-            gt_mask=gt_mask,
-            valid_mask=master_valid_mask,
-            optical_path=scene.optical_path,
-            optical_meta=optical_meta,
-            hidden_label_path=scene.hidden_label_path,
-            config=config,
-        )
-        total_targets = len(components)
-        recalled_targets = 0
-        hidden_total = 0
-        hidden_recalled = 0
-        for _, comp_mask, is_hidden, _ in components:
-            comp_area = int(comp_mask.sum())
-            hit_pixels = int((pred_mask & comp_mask).sum())
-            is_hit = (hit_pixels / float(comp_area)) >= config.target_recall_overlap_threshold
-            if is_hit:
-                recalled_targets += 1
-            else:
-                pass
-            if is_hidden:
-                hidden_total += 1
-                if is_hit:
-                    hidden_recalled += 1
-                else:
-                    pass
-            else:
-                pass
-
-        target_recall = (
-            float(recalled_targets / total_targets) if total_targets > 0 else 1.0
-        )
-        hidden_recall: JsonValue = (
-            round(float(hidden_recalled / hidden_total), 4)
-            if hidden_total > 0
-            else None
-        )
-        metrics.update(
-            {
-                "overall_mIoU": round(landslide_iou, 4),
-                "mean_binary_class_iou": round(0.5 * (landslide_iou + background_iou), 4),
-                "overall_F1": round(overall_f1, 4),
-                "pixel_precision": round(precision, 4),
-                "pixel_recall": round(recall, 4),
-                "target_count": int(total_targets),
-                "targets_recalled": int(recalled_targets),
-                "target_recall": round(target_recall, 4),
-                "hidden_target_count": int(hidden_total),
-                "hidden_targets_recalled": int(hidden_recalled),
-                "hidden_landslide_recall": hidden_recall,
-                "hidden_target_criterion": hidden_criterion,
-            }
-        )
+        union=tp+fp+fn
+        components,criterion=classify_hidden_gt_components(
+            gt_mask,master_valid_mask,scene.optical_path,optical_meta,scene.hidden_label_path,config)
+        hidden=[region for _,region,is_hidden,_ in components if is_hidden]
+        hits=sum((pred_mask&region).sum()/region.sum()>=config.target_recall_overlap_threshold for region in hidden)
+        metrics.update(overall_mIoU=round(tp/union,4) if union else None,
+                       overall_F1=round(2*tp/(2*tp+fp+fn),4) if union else None,
+                       hidden_landslide_recall=round(hits/len(hidden),4) if hidden else None,
+                       hidden_target_criterion=criterion if hidden else "N/A，缺少独立标注或分母为空")
     else:
-        metrics.update(
-            {
-                "overall_mIoU": None,
-                "overall_F1": None,
-                "hidden_landslide_recall": None,
-            }
-        )
-
+        metrics.update(overall_mIoU=None,overall_F1=None,hidden_landslide_recall=None,
+                       missing="N/A，无独立参考标注")
     assert_no_edge_metrics(metrics)
     return metrics
 
@@ -553,105 +428,62 @@ def run_large_scale_strategy(
     retriever: BimodalRetriever | None = None,
     prompt_override: str = "",
     eval_only: bool = False,
+    *, model_identity=None,
 ) -> StrategyRunResult:
     """运行单个大景解译策略并导出 GeoTIFF、GeoJSON、隐患卡片与公平评测指标。"""
     effective_config = config if config is not None else LargeScalePipelineConfig()
     strategy_dir = output_dir / strategy_name
-    strategy_dir.mkdir(parents=True, exist_ok=True)
+    if not eval_only:
+        strategy_dir.mkdir(parents=True,exist_ok=True)
+    t_screen_start=time.monotonic()
+    task=effective_config.dynamic_window.task
+    if re.search("道路|房屋|承灾体|村庄|居民|建筑|周边环境|河流",prompt_override):
+        task="T3" if re.search("小于|大于|超过|筛选",prompt_override) else "T5"
+    dynamic=replace(effective_config.dynamic_window,task=task,coherence_min=effective_config.screening.coherence_min_threshold)
     optical_meta = inspect_optical_metadata(scene.optical_path)
     master_valid_mask = build_master_valid_mask(
         scene.optical_path,
         optical_meta,
         tile_pixels=effective_config.aggregation.valid_read_tile_pixels,
     )
+    if not 0<=effective_config.brute_force_overlap_pixels<effective_config.brute_force_tile_pixels:
+        raise ValueError("逐窗扫描需要合理的重叠宽度")
     brute_force_plans = build_brute_force_plans(optical_meta, master_valid_mask, effective_config)
     brute_force_total = len(brute_force_plans)
 
-    t_screen_start = time.monotonic()
-    if strategy_name == "brute_force_sliding_window":
-        window_plans = brute_force_plans
-        prior_mode = "brute_force_grid"
-        prior_sources = ["brute_force_grid"]
-        rois_count = len(window_plans)
-    elif strategy_name == "optical_coarse_to_fine":
-        opt_rois = screen_optical_thumbnail_rois(
-            scene.optical_path,
-            optical_meta,
-            effective_config.optical_screening,
-        )
-        block_size = effective_config.screening.block_size_pixels
-        opt_rows = int(math.ceil(optical_meta["height"] / block_size))
-        opt_cols = int(math.ceil(optical_meta["width"] / block_size))
-        opt_active_blocks = np.zeros((opt_rows, opt_cols), dtype=np.bool_)
-        for roi in opt_rois:
-            rx, ry, rw, rh = roi.core_window_xywh
-            r0 = max(0, ry // block_size)
-            r1 = min(opt_rows, int(math.ceil((ry + rh) / float(block_size))))
-            c0 = max(0, rx // block_size)
-            c1 = min(opt_cols, int(math.ceil((rx + rw) / float(block_size))))
-            opt_active_blocks[r0:r1, c0:c1] = True
-        raw_plans = [
-            expand_roi_window(
-                roi,
-                optical_meta,
-                effective_config.dynamic_window,
-                active_block_mask=opt_active_blocks,
-                block_size_pixels=block_size,
-            )
-            for roi in opt_rois
-        ]
-        window_plans = merge_overlapping_window_plans(
-            raw_plans,
-            optical_meta,
-            effective_config.dynamic_window,
-            overlap_merge_threshold=0.35,
-            active_block_mask=opt_active_blocks,
-            block_size_pixels=block_size,
-        )
-        prior_mode = "optical_thumbnail_only"
-        prior_sources = ["optical_thumbnail_contrast"]
-        rois_count = len(window_plans)
-    elif strategy_name == "physical_prior_coarse_to_fine":
-        screening_result = screen_physical_priors(
-            optical_path=scene.optical_path,
-            dem_path=scene.dem_path,
-            insar_path=scene.insar_path,
-            coherence_path=scene.coherence_path,
-            sar_pre_path=scene.sar_pre_path,
-            sar_post_path=scene.sar_post_path,
-            config=effective_config.screening,
-        )
-        active_blocks = screening_result.prior_heatmap >= effective_config.screening.score_threshold
-        raw_plans = [
-            expand_roi_window(
-                roi,
-                optical_meta,
-                effective_config.dynamic_window,
-                active_block_mask=active_blocks,
-                block_size_pixels=screening_result.block_size_pixels,
-            )
-            for roi in screening_result.rois
-        ]
-        window_plans = merge_overlapping_window_plans(
-            raw_plans,
-            optical_meta,
-            effective_config.dynamic_window,
-            overlap_merge_threshold=0.45,
-            active_block_mask=active_blocks,
-            block_size_pixels=screening_result.block_size_pixels,
-        )
-        prior_mode = screening_result.prior_mode
-        prior_sources = list(screening_result.prior_sources)
-        rois_count = len(window_plans)
+    coarse_mode="optical_only"
+    if strategy_name=="brute_force_sliding_window":
+        window_plans=brute_force_plans
+        prior_mode="brute_force_grid"
+        prior_sources=["brute_force_grid"]
+    elif strategy_name in ("optical_coarse_to_fine","physical_prior_coarse_to_fine"):
+        rois=screen_optical_thumbnail_rois(scene.optical_path,optical_meta,effective_config.optical_screening,prompt_override)
+        prior_sources=["optical_thumbnail_contrast"]
+        prior_mode="optical_only"
+        if strategy_name=="physical_prior_coarse_to_fine" and any(
+                [scene.dem_path,scene.insar_path,scene.ir_path,scene.rgb_pre_path,scene.sar_pre_path and scene.sar_post_path]):
+            result=screen_physical_priors(scene.optical_path,scene.dem_path,scene.insar_path,scene.coherence_path,
+                scene.sar_pre_path,scene.sar_post_path,effective_config.screening,
+                ir_path=scene.ir_path,rgb_pre_path=scene.rgb_pre_path,prompt=prompt_override)
+            if result.prior_mode!="optical_only":
+                coarse_mode="optical_plus_aux_union"
+                prior_mode=result.prior_mode
+                prior_sources+=result.prior_sources
+                rois.extend(result.rois)
+        window_plans=[]
+        for roi in rois:
+            if (coarse_mode=="optical_plus_aux_union" and task in ("T3","T4","T5") and "DEM" in prior_sources):
+                with rasterio.open(scene.dem_path) as dem:
+                    layer=read_registered(dem,optical_meta,roi.core_window_xywh)
+                    roi.downslope_aspect_deg,roi.dominant_gradient_xy=slope_direction(layer)
+            # 独立外扩与分块，不作全局候选截断。精细预测在母图聚合。
+            plan=expand_roi_window(roi,optical_meta,dynamic)
+            plan.coarse_mode=coarse_mode
+            window_plans.append(plan)
     else:
-        raise ValueError(f"未知的大尺幅策略名称: {strategy_name}")
-    screening_seconds = time.monotonic() - t_screen_start
-
-    plans_payload: list[dict[str, JsonValue]] = [plan.to_contract_dict() for plan in window_plans]
-    (strategy_dir / "roi_plans.json").write_text(
-        json.dumps(plans_payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        raise ValueError(f"未知筛选策略 {strategy_name}")
+    rois_count=len(window_plans)
+    screening_seconds=time.monotonic()-t_screen_start
 
     t_infer_start = time.monotonic()
     window_records: list[WindowInterpretationRecord] = interpret_window_plans(
@@ -667,16 +499,27 @@ def run_large_scale_strategy(
         sar_pre_path=scene.sar_pre_path,
         sar_post_path=scene.sar_post_path,
         retriever=retriever,
-        config=effective_config.dynamic_window,
+        config=dynamic,ir_path=scene.ir_path,rgb_pre_path=scene.rgb_pre_path,roads_path=scene.roads_path,
+        policy=asdict(effective_config),model_identity=model_identity,
         prompt_override=prompt_override,
         eval_only=eval_only,
     )
     wall_infer_seconds = time.monotonic() - t_infer_start
-    recorded_infer_seconds = float(sum(rec.seconds for rec in window_records))
-    # 若命中缓存（如 eval_only 或续跑），采用落盘真实推理累计耗时以保证效率指标公平可复现。
-    has_cached = any(rec.from_cache for rec in window_records)
-    inference_seconds = recorded_infer_seconds if has_cached else max(wall_infer_seconds, recorded_infer_seconds)
-
+    has_cached=eval_only or any(rec.from_cache for rec in window_records)
+    inference_seconds=wall_infer_seconds
+    plans_path=strategy_dir/"roi_plans.json"
+    by_roi = {}
+    for rec in window_records:
+        for roi_id in rec.evidence["roi_ids"]:
+            by_roi.setdefault(roi_id, set()).update(rec.evidence["active_modalities"])
+    for plan in window_plans:
+        plan.active_modalities = sorted(by_roi[plan.roi_id])
+    payload=[plan.to_contract_dict() for plan in window_plans]
+    if eval_only:
+        if payload!=json.loads(plans_path.read_text()):
+            raise ValueError("视窗证据与本次输入不一致")
+    else:
+        plans_path.write_text(json.dumps(payload,ensure_ascii=False,indent=2))
     t_fuse_start = time.monotonic()
     aggregator = GeoGridAggregator(
         optical_meta=optical_meta,
@@ -687,20 +530,25 @@ def run_large_scale_strategy(
         prob_map = np.load(rec.prob_map_path).astype(np.float32)
         aggregator.add_window_prediction(rec.window_xywh, prob_map)
     fused_prob, fused_mask = aggregator.finalize()
-    fused_mask_path = write_fused_mask_geotiff(
-        fused_mask,
-        optical_meta,
-        strategy_dir / "fused_mask.tif",
-    )
-    hazards_geojson_path, hazard_cards_path, _ = export_hazards_and_cards(
-        fused_mask=fused_mask,
-        fused_prob=fused_prob,
-        optical_meta=optical_meta,
-        window_records=window_records,
-        output_dir=strategy_dir,
-        config=effective_config.aggregation,
-    )
-    roundtrip_err = roundtrip_geojson_pixel_error(hazards_geojson_path, optical_meta)
+    fused_mask_path=strategy_dir/"fused_mask.tif"
+    hazards_geojson_path=strategy_dir/"hazards.geojson"
+    hazard_cards_path=strategy_dir/"hazard_cards.json"
+    if not eval_only:
+        write_fused_mask_geotiff(fused_mask,optical_meta,fused_mask_path)
+        hazards_geojson_path,hazard_cards_path,_=export_hazards_and_cards(
+            fused_mask,fused_prob,optical_meta,window_records,strategy_dir,config=effective_config.aggregation)
+    else:
+        with rasterio.open(fused_mask_path) as ds:
+            if not np.array_equal(ds.read(1),fused_mask):
+                raise ValueError("母图回拼与已保存结果不同")
+    files=[hazards_geojson_path,hazard_cards_path,fused_mask_path,plans_path]
+    receipt=strategy_dir/"aggregation.json"
+    checks={p.name:file_sha(p) for p in files}
+    if eval_only and json.loads(receipt.read_text())!=checks:
+        raise ValueError("合并成果受损")
+    if not eval_only:
+        receipt.write_text(json.dumps(checks))
+    roundtrip_err=roundtrip_geojson_pixel_error(hazards_geojson_path,optical_meta) if optical_meta["crs"] else None
     fusion_seconds = time.monotonic() - t_fuse_start
     total_seconds = screening_seconds + inference_seconds + fusion_seconds
 
@@ -717,6 +565,13 @@ def run_large_scale_strategy(
         brute_force_windows_total=brute_force_total,
         config=effective_config,
     )
+    metrics.update(coarse_mode=coarse_mode,formal_metrics_eligible=False,cache_replay=has_cached,
+                   empty_reason=None if window_plans else "有效区内无候选",
+                   score_sha=fingerprint([checks,asdict(effective_config),
+                       [file_sha(p) if p and p.exists() else None for p in (scene.label_path,scene.hidden_label_path)]]))
+    if has_cached:
+        for key in ("total_seconds","screening_seconds","inference_seconds","fusion_seconds"):
+            metrics[key]=None
     metrics["prior_mode"] = prior_mode
     metrics["prior_sources"] = list(prior_sources)
     metrics["rois_count"] = int(rois_count)
@@ -752,6 +607,7 @@ def run_three_strategy_comparison(
     retriever: BimodalRetriever | None = None,
     prompt_override: str = "",
     eval_only: bool = False,
+    *,model_identity=None,
 ) -> dict[str, JsonValue]:
     """在同一大景、同一解释器底座与同一后处理口径下公平执行三方案对比并落盘结果。"""
     active_strategies: list[StrategyName] = (
@@ -764,11 +620,13 @@ def run_three_strategy_comparison(
         ]
     )
     scene_out = output_dir / scene.scene_id
-    scene_out.mkdir(parents=True, exist_ok=True)
+    if not eval_only:
+        scene_out.mkdir(parents=True, exist_ok=True)
     optical_meta = inspect_optical_metadata(scene.optical_path)
 
     strategy_summaries: dict[str, JsonValue] = {}
     resolved_model_name = interpreter.model_name if interpreter is not None else ""
+    identity=model_identity or (model_dependencies(interpreter) if interpreter is not None else None)
     for strategy in active_strategies:
         run_result = run_large_scale_strategy(
             scene=scene,
@@ -778,7 +636,7 @@ def run_three_strategy_comparison(
             config=config,
             retriever=retriever,
             prompt_override=prompt_override,
-            eval_only=eval_only,
+            eval_only=eval_only, model_identity=identity,
         )
         if not resolved_model_name and run_result.roi_logs_path.exists():
             first_line = run_result.roi_logs_path.read_text(encoding="utf-8").splitlines()
@@ -798,7 +656,12 @@ def run_three_strategy_comparison(
             },
         }
 
+    reference=strategy_summaries.get("brute_force_sliding_window",{}).get("total_seconds")
+    for row in strategy_summaries.values():
+        elapsed=row["total_seconds"]
+        row["speedup"]=round(reference/elapsed,4) if reference and elapsed else None
     comparison_payload: dict[str, JsonValue] = {
+        "formal_metrics_eligible":False,
         "schema_version": "large_scale_comparison_v1",
         "scene_id": scene.scene_id,
         "scene_description": scene.description,
@@ -816,6 +679,8 @@ def run_three_strategy_comparison(
     }
     assert_no_edge_metrics(comparison_payload)
     metrics_path = scene_out / "comparison_metrics.json"
+    if eval_only:
+        return comparison_payload
     metrics_path.write_text(
         json.dumps(comparison_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -843,10 +708,75 @@ def create_interpreter_from_backend(
             lazy_load=True,
         )
     elif normalized == "qwen35_sam2":
-        return build_interpreter(
-            "qwen35_sam2",
-            checkpoint=checkpoint,
-            max_new_tokens=max_new_tokens,
-        )
+        interpreter=build_interpreter("qwen35_sam2",checkpoint=checkpoint)
+        interpreter.config.max_new_tokens=max_new_tokens
+        interpreter.config.max_seq_len=max_seq_len
+        return interpreter
     else:
         raise ValueError(f"不支持的大尺幅解释器后端: {backend!r}")
+
+
+def preview_crop(layers, backend, directory, seed=42, *, eval_only=False):
+    """把同一真实裁剪的有效观测转到光学网格。固定问题，分开比较两种输入下的三种策略。"""
+    from PIL import Image, ImageDraw
+    from .dynamic_window import model_dependencies
+
+    paths={}
+    for name,layer in layers.items():
+        if name not in ("RGB","DEM","InSAR","IR","RGB_pre"):
+            continue
+        path=directory/(name+".tif")
+        paths[name]=path
+        if eval_only:
+            if not path.exists():
+                raise FileNotFoundError(path)
+            continue
+        directory.mkdir(parents=True,exist_ok=True)
+        values=layer.values
+        bands=values[None] if values.ndim==2 else values.transpose(2,0,1)
+        if name=="RGB":
+            bands=np.concatenate([bands,layer.valid_mask.astype("uint8")[None]*255])
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+            with rasterio.open(path,"w",driver="GTiff",height=values.shape[0],width=values.shape[1],
+                    count=len(bands),dtype=values.dtype,crs=layer.crs,transform=layer.transform) as dst:
+                dst.write(bands)
+                if name=="RGB":
+                    from rasterio.enums import ColorInterp
+                    dst.colorinterp=(ColorInterp.red,ColorInterp.green,ColorInterp.blue,ColorInterp.alpha)
+                else:
+                    dst.write_mask(layer.valid_mask.astype("uint8")*255)
+                dst.update_tags(**{k:str(v) for k,v in vars(layer).items()
+                                   if k in ("unit","direction","scale") and v is not None})
+    groups={"RGB":{}}
+    if len(paths)>1:
+        groups["multi"]={key.lower()+"_path":path for key,path in paths.items() if key!="RGB"}
+    results={}
+    cfg=LargeScalePipelineConfig()
+    cfg.dynamic_window.seed=seed
+    primary="physical_prior_coarse_to_fine"
+    if eval_only:
+        first = directory/"RGB"/"brute_force_sliding_window"/"window_run.json"
+        identity = model_dependencies(None, json.loads(first.read_text())["model"])
+    else:
+        identity = model_dependencies(backend)
+    for name,extra in groups.items():
+        scene=LargeScaleScene(scene_id=name,optical_path=paths["RGB"],description="小样本裁剪区",**extra)
+        comparison=run_three_strategy_comparison(scene,backend,directory,config=cfg,eval_only=eval_only,
+                            prompt_override="请分割光学图中可见的滑坡",model_identity=identity)
+        image=Image.fromarray(layers["RGB"].values)
+        draw=ImageDraw.Draw(image)
+        for strategy,row in comparison["strategies"].items():
+            for key in ("hazards_geojson","hazard_cards_json"):
+                json.loads(Path(row["artifacts"][key]).read_text())
+            with rasterio.open(row["artifacts"]["fused_mask_tif"]) as src:
+                if not set(np.unique(src.read(1)))<={0,1,255} or src.shape!=layers["RGB"].valid_mask.shape:
+                    raise ValueError("母图掩膜编码或网格异常")
+        plans=json.loads((directory/name/primary/"roi_plans.json").read_text())
+        for plan in plans:
+            for field,color in (("expanded_window_xywh","#3cfce6"),("core_window_xywh","#ffae43")):
+                x,y,w,h=plan[field]
+                draw.rectangle((x,y,x+w-1,y+h-1),outline=color,width=1)
+        if not eval_only:
+            image.save(directory/(name+".png"))
+        results[name]={"count":len(plans),"rows":comparison["strategies"]}
+    return results

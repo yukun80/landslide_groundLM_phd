@@ -244,6 +244,10 @@ def build_synthetic_multisource_scene(root_dir: Path) -> LargeScaleScene:
     hidden_path = root_dir / "synthetic_hidden_label.tif"
     write_single(dem_path, dem, "float32", -9999.0)
     write_single(insar_path, insar, "float32", -9999.0)
+    with rasterio.open(dem_path,"r+") as src:
+        src.update_tags(unit="m")
+    with rasterio.open(insar_path,"r+") as src:
+        src.update_tags(unit="mm/yr",scale="1",direction="toward")
     write_single(label_path, label, "uint8", None)
     write_single(hidden_path, hidden_label, "uint8", None)
 
@@ -306,6 +310,7 @@ def test_synthetic_multisource_three_strategy_comparison() -> None:
                 context_margin_ratio=0.35,
                 min_context_margin_pixels=96,
                 downslope_extra_margin_pixels=80,
+                task="T5",
             ),
         )
         out_dir = temp_path / "out"
@@ -348,6 +353,9 @@ def test_synthetic_multisource_three_strategy_comparison() -> None:
             f"动态视窗未能保留坡脚道路/房屋承灾体: {all_exposure}"
         )
         roi_plans = json.loads((phys_dir / "roi_plans.json").read_text(encoding="utf-8"))
+        optical_plans=json.loads((phys_dir.parent/"optical_coarse_to_fine"/"roi_plans.json").read_text())
+        assert {tuple(p["core_window_xywh"]) for p in optical_plans}<={tuple(p["core_window_xywh"]) for p in roi_plans}
+        assert any("InSAR" in p["prior_sources"] for p in roi_plans)
         reg_plan = min(roi_plans, key=lambda p: p["core_window_xywh"][0])
         core_x, _, core_w, _ = reg_plan["core_window_xywh"]
         exp_x, _, exp_w, _ = reg_plan["expanded_window_xywh"]
@@ -477,12 +485,120 @@ def test_gvlm_missing_dem_bitemporal_sar_proxy() -> None:
     )
 
 
+def test_rgb_prompt_cache_and_rotation():
+    from xiaomi_lens.large_scale.pipeline import run_large_scale_strategy,screen_optical_thumbnail_rois
+    from xiaomi_lens.large_scale.prior_screening import resolve_prior_mode,slope_direction
+    from xiaomi_lens.rag.observations import Layer
+    from PIL import Image
+    assert resolve_prior_mode(None,None,None,None)[0]=="optical_only"
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        pixels=np.full((128,128,3),90,np.uint8)
+        rgb=root/"rgb.png"
+        Image.fromarray(pixels).save(rgb)
+        backend=SyntheticMultiSourceInterpreter()
+        strategy="physical_prior_coarse_to_fine"
+        scene=LargeScaleScene(scene_id="optical",optical_path=rgb)
+        config=LargeScalePipelineConfig()
+        def run(model=backend,**options):
+            return run_large_scale_strategy(scene,strategy,model,root/"runs",config=config,**options)
+        empty=run()
+        assert not empty.windows_executed and empty.metrics["empty_reason"]
+        assert json.loads(empty.hazards_geojson_path.read_text())["features"]==[]
+        pixels[0:32,0:40]=[230,152,85]
+        # 与裸土块分离的无色纹理，专门检验不同提示能否改变候选。
+        pixels[78:101,78:101]=(35+80*(np.indices((23,23)).sum(0)%2))[...,None]
+        Image.fromarray(pixels).save(rgb)
+        meta=inspect_optical_metadata(rgb)
+        bare=screen_optical_thumbnail_rois(rgb,meta,config.optical_screening,"裸土")
+        dark=screen_optical_thumbnail_rois(rgb,meta,config.optical_screening,"低反差")
+        assert bare and [r.core_window_xywh for r in bare]!=[r.core_window_xywh for r in dark]
+        result=run()
+        plans=json.loads((result.fused_mask_path.parent/"roi_plans.json").read_text())
+        assert [p["core_window_xywh"] for p in plans]==[r.core_window_xywh for r in bare]
+        assert all(p["downslope_aspect_deg"] is None and p["coarse_mode"]=="optical_only" for p in plans)
+        assert result.windows_executed and result.metrics["overall_F1"] is None
+        assert run(None,eval_only=True).metrics["total_seconds"] is None
+        pixels[40:60,80:100]=[230,152,85]
+        Image.fromarray(pixels).save(rgb)
+        repeated=run()
+        linked=json.loads((repeated.fused_mask_path.parent/"roi_plans.json").read_text())
+        assert len(linked)>1 and repeated.windows_executed==1
+        recent=json.loads(repeated.roi_logs_path.read_text().splitlines()[-1])
+        assert set(recent["evidence"]["roi_ids"])=={p["roi_id"] for p in linked}
+        assert run(None,eval_only=True).metrics["total_seconds"] is None
+        def reject(**kwargs):
+            try:
+                run(None,eval_only=True,**kwargs)
+            except (ValueError,FileNotFoundError):
+                return
+            raise AssertionError("复算误用旧缓存")
+        reject(prompt_override="另一个提示")
+        config.dynamic_window.knowledge_version="changed"
+        reject()
+        config.dynamic_window.knowledge_version=""
+        pixels[-1,-1]=85
+        Image.fromarray(pixels).save(rgb)
+        reject()
+        weights=root/"weights.bin"
+        weights.write_bytes(b"one")
+        backend.checkpoint=weights
+        run()
+        weights.write_bytes(b"two")
+        reject()
+        dem=root/"dem.tif"
+        transform=Affine.translation(500000,3400000)*Affine.scale(2,-2)
+        def raster(path,data):
+            with rasterio.open(path,"w",driver="GTiff",height=128,width=128,count=1,dtype="float32",
+                               nodata=-9999,transform=transform,crs="EPSG:32648") as dst:
+                dst.write(data.astype("f"),1)
+                dst.update_tags(unit="m")
+        x=np.indices((128,128))[1]
+        raster(dem,-x)
+        with rasterio.open(root/"rgb.tif","w",driver="GTiff",height=128,width=128,count=3,dtype="uint8",
+                           transform=transform,crs="EPSG:32648") as dst:
+            dst.write(pixels.transpose(2,0,1))
+        scene.optical_path=root/"rgb.tif"
+        scene.dem_path=dem
+        config.dynamic_window.task="T5"
+        result=run()
+        assert result.metrics["coarse_mode"]=="optical_plus_aux_union"
+        plans=json.loads((result.fused_mask_path.parent/"roi_plans.json").read_text())
+        assert abs(plans[0]["downslope_aspect_deg"]-90)<1
+        scene.dem_path=None
+        reject()
+        result=run()
+        last=json.loads(result.roi_logs_path.read_text().splitlines()[-1])
+        assert "高程" not in last["physical_summary"] and last["evidence"]["active_modalities"]==["RGB"]
+        Path(last["mask_path"]).write_bytes(b"incomplete")
+        reject()
+        for grid in (transform,transform*Affine.rotation(90),transform*Affine.scale(-1,1)):
+            yy,xx=np.indices(x.shape)
+            height=-(grid.a*xx+grid.b*yy)
+            aspect,direction=slope_direction(Layer(values=height,valid_mask=x>=0,unit="m",transform=grid,crs="EPSG:32648"))
+            assert abs(aspect-90)<1 and grid.a*direction[0]+grid.b*direction[1]>0
+        pre=np.ones((128,128))
+        after=pre.copy()
+        after[32:96,32:96]=50
+        raster(root/"pre.tif",pre)
+        raster(root/"post.tif",after)
+        sar=screen_physical_priors(scene.optical_path,sar_pre_path=root/"pre.tif",sar_post_path=root/"post.tif",
+                                    config=ScreeningConfig(block_size_pixels=16))
+        assert sar.prior_mode=="bitemporal_sar_proxy" and "InSAR" not in sar.active_modalities and sar.rois
+        print("[PASS] R07/R08 RGB、空结果、提示、旋转翻转、双时相 SAR、切换观测和复算拒绝")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.WARNING)
+    import sys
+    if "--gvlm-compat" in sys.argv:
+        test_gvlm_missing_dem_bitemporal_sar_proxy()
+        return
     test_zero_torch_and_model_coupling_ast()
+    test_rgb_prompt_cache_and_rotation()
     test_synthetic_multisource_three_strategy_comparison()
     test_oversized_roi_subdivision_and_fusion_modes()
-    test_gvlm_missing_dem_bitemporal_sar_proxy()
+    print("SKIP GVLM，留出兼容检查使用 --gvlm-compat 单独启动")
     print("ALL_LARGE_SCALE_CHECKS_PASSED")
 
 

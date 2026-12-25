@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from xiaomi_lens.rag.observations import fingerprint,file_sha
 import logging
 from pathlib import Path
 from typing import Literal
@@ -79,6 +80,8 @@ class OpticalScreeningYamlConfig(BaseModel):
 
 
 class DynamicWindowYamlConfig(BaseModel):
+    task: Literal["T2","T3","T4","T5"] = "T2"
+    seed: int = 42
     min_window_edge_pixels: int = 512
     max_single_window_edge_pixels: int = 1024
     context_margin_ratio: float = 0.35
@@ -96,6 +99,9 @@ class AggregationYamlConfig(BaseModel):
 
 
 class SceneEntryYamlConfig(BaseModel):
+    ir_path: str | None = None
+    rgb_pre_path: str | None = None
+    roads_path: str | None = None
     gvlm_dir: str | None = None
     optical_path: str | None = None
     dem_path: str | None = None
@@ -158,6 +164,8 @@ def build_scene_from_entry(scene_id: str, entry: SceneEntryYamlConfig) -> LargeS
             scene_id=scene_id,
             optical_path=optical_path,
             dem_path=resolve_repo_path(entry.dem_path),
+            ir_path=resolve_repo_path(entry.ir_path),rgb_pre_path=resolve_repo_path(entry.rgb_pre_path),
+            roads_path=resolve_repo_path(entry.roads_path),
             insar_path=resolve_repo_path(entry.insar_path),
             coherence_path=resolve_repo_path(entry.coherence_path),
             sar_pre_path=resolve_repo_path(entry.sar_pre_path),
@@ -195,72 +203,40 @@ def crop_geotiff_to_window(
         with rasterio.open(destination_path, "w", **profile) as dst:
             dst.write(data)
             dst.colorinterp = src.colorinterp
+            dst.update_tags(**src.tags())
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=False):
+                dst.write_mask(src.dataset_mask(window=win))
     return destination_path
 
 
 def prepare_cropped_scene(
     scene: LargeScaleScene,
     crop_xywh: list[int],
-    crop_cache_dir: Path,
+    crop_cache_dir: Path, *, eval_only=False,
 ) -> LargeScaleScene:
-    """生成带完整地理坐标的子景 GeoTIFF，供显存安全冒烟对比与复算使用。"""
-    x0, y0, width, height = crop_xywh
-    tag = f"{scene.scene_id}_crop_{x0}_{y0}_{width}_{height}"
-    target_dir = crop_cache_dir / tag
-    target_dir.mkdir(parents=True, exist_ok=True)
-    with rasterio.open(scene.optical_path) as opt_ds:
-        opt_crs_wkt = opt_ds.crs.to_wkt() if opt_ds.crs is not None else None
-        opt_width = int(opt_ds.width)
-        opt_height = int(opt_ds.height)
-    assert 0 <= x0 < x0 + width <= opt_width, f"裁剪 x 范围越界: {crop_xywh} vs {opt_width}"
-    assert 0 <= y0 < y0 + height <= opt_height, f"裁剪 y 范围越界: {crop_xywh} vs {opt_height}"
-
-    cropped_optical = crop_geotiff_to_window(
-        scene.optical_path, crop_xywh, target_dir / "optical.tif"
-    )
-    cropped_label = (
-        crop_geotiff_to_window(
-            scene.label_path, crop_xywh, target_dir / "label.tif", fallback_crs_wkt=opt_crs_wkt
-        )
-        if scene.label_path is not None
-        else None
-    )
-    cropped_dem: Path | None = None
-    if scene.dem_path is not None:
-        with rasterio.open(scene.dem_path) as d_ds:
-            if d_ds.width == opt_width and d_ds.height == opt_height:
-                cropped_dem = crop_geotiff_to_window(
-                    scene.dem_path, crop_xywh, target_dir / "dem.tif"
-                )
-            else:
-                cropped_dem = scene.dem_path
-    else:
-        pass
-    cropped_insar: Path | None = None
-    if scene.insar_path is not None:
-        with rasterio.open(scene.insar_path) as i_ds:
-            if i_ds.width == opt_width and i_ds.height == opt_height:
-                cropped_insar = crop_geotiff_to_window(
-                    scene.insar_path, crop_xywh, target_dir / "insar.tif"
-                )
-            else:
-                cropped_insar = scene.insar_path
-    else:
-        pass
-
-    return LargeScaleScene(
-        scene_id=tag,
-        optical_path=cropped_optical,
-        dem_path=cropped_dem,
-        insar_path=cropped_insar,
-        coherence_path=scene.coherence_path,
-        # 低分辨率地理配准 SAR 栅格天然通过地理范围窗口对齐，无需重裁剪破坏原始像元统计。
-        sar_pre_path=scene.sar_pre_path,
-        sar_post_path=scene.sar_post_path,
-        label_path=cropped_label,
-        hidden_label_path=None,
-        description=f"{scene.description} | 地理裁剪子景 xywh={crop_xywh}",
-    )
+    """独立裁剪原值和有效区，按源内容隔离裁剪缓存，复算时只读。"""
+    x,y,w,h=crop_xywh
+    with rasterio.open(scene.optical_path) as source:
+        shape=source.shape
+        if not (0<=x<x+w<=source.width and 0<=y<y+h<=source.height):
+            raise ValueError("裁剪范围越界")
+    def crop(name,path):
+        if not path:
+            return None
+        with rasterio.open(path) as src:
+            if src.shape!=shape:
+                return path
+        key=fingerprint(["crop-v2",file_sha(path),crop_xywh])
+        target=crop_cache_dir/key/(name+".tif")
+        if eval_only:
+            if not target.exists():
+                raise FileNotFoundError(target)
+            return target
+        if not target.is_file():
+            crop_geotiff_to_window(path,crop_xywh,target)
+        return target
+    return LargeScaleScene(scene_id=scene.scene_id+f"_crop_{x}_{y}_{w}_{h}",
+        **{k:crop(k,v) for k,v in vars(scene).items() if k.endswith("_path")},description="真实裁剪区")
 
 
 def format_comparison_markdown(comparison: dict[str, JsonValue]) -> str:
@@ -273,19 +249,12 @@ def format_comparison_markdown(comparison: dict[str, JsonValue]) -> str:
         f"- 影像尺寸：`{comparison['image_width_pixels']} x {comparison['image_height_pixels']}` | 坐标系：`{comparison['crs_name']}`",
         f"- 解释器底座：`{comparison['model_name']}` | DEM：`{comparison['dem_present']}` | InSAR：`{comparison['insar_present']}` | 双时相 SAR：`{comparison['bitemporal_sar_present']}`",
         "",
-        "| 策略 | 先验模式 | 执行窗口 / 暴力总数 | 跳过比例 | 总耗时 (s) | 有效 FPS (tiles/s) | 整体 mIoU | 整体 F1 | 目标召回率 | 隐蔽滑坡召回率 | GeoJSON 误差 (px) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 策略 | 模式 | 总秒数 | 加速比 | 整景 mIoU | F1 | 隐蔽召回率 |",
+        "|---|---|---:|---:|---:|---:|---:|",
     ]
-    for name, item in strategies_raw.items():
-        assert isinstance(item, dict)
-        lines.append(
-            f"| `{name}` | `{item.get('prior_mode')}` | "
-            f"{item.get('windows_executed')} / {item.get('brute_force_windows_total')} | "
-            f"{item.get('skipped_tile_ratio')} | {item.get('total_seconds')} | "
-            f"{item.get('effective_fps')} | {item.get('overall_mIoU')} | "
-            f"{item.get('overall_F1')} | {item.get('target_recall')} | "
-            f"{item.get('hidden_landslide_recall')} | {item.get('geojson_roundtrip_error_pixels')} |"
-        )
+    for name,item in strategies_raw.items():
+        fields=["coarse_mode","total_seconds","speedup","overall_mIoU","overall_F1","hidden_landslide_recall"]
+        lines.append("| "+name+" | "+" | ".join("N/A" if item.get(k) is None else str(item[k]) for k in fields)+" |")
     return "\n".join(lines) + "\n"
 
 
@@ -343,6 +312,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="覆盖配置中的模型权重路径",
     )
+    parser.add_argument("--prompt",default="")
+    parser.add_argument("--knowledge-pack",type=Path)
     parser.add_argument(
         "--strategies",
         type=str,
@@ -395,11 +366,11 @@ def main() -> None:
     )
     assert output_dir is not None
     if args.crop_xywh is not None:
-        scene = prepare_cropped_scene(scene, list(args.crop_xywh), output_dir / "_cropped_scenes")
+        scene = prepare_cropped_scene(scene, list(args.crop_xywh), output_dir / "_cropped_scenes",eval_only=args.eval_only)
     else:
         pass
 
-    if args.enable_rag:
+    if args.enable_rag or args.knowledge_pack:
         cfg.rag.enabled = True
     else:
         pass
@@ -422,6 +393,7 @@ def main() -> None:
             morph_close_iterations=cfg.optical_screening.morph_close_iterations,
         ),
         dynamic_window=DynamicWindowConfig(
+            task=cfg.dynamic_window.task,seed=cfg.dynamic_window.seed,
             min_window_edge_pixels=cfg.dynamic_window.min_window_edge_pixels,
             max_single_window_edge_pixels=cfg.dynamic_window.max_single_window_edge_pixels,
             context_margin_ratio=cfg.dynamic_window.context_margin_ratio,
@@ -467,30 +439,33 @@ def main() -> None:
         args.checkpoint if args.checkpoint is not None else cfg.interpreter.checkpoint
     )
     interpreter: BaseLandslideInterpreter | None = None
-    if not args.eval_only:
-        interpreter = create_interpreter_from_backend(
-            backend=backend_name,
-            checkpoint=checkpoint_path,
-            max_new_tokens=cfg.interpreter.max_new_tokens,
-            max_seq_len=cfg.interpreter.max_seq_len,
-            rgb_only=cfg.interpreter.rgb_only,
-        )
+    # 构造懒加载对象，使复算也能比较指定权重与模型配置。
+    interpreter=create_interpreter_from_backend(backend_name,checkpoint_path,cfg.interpreter.max_new_tokens,
+                                                cfg.interpreter.max_seq_len,cfg.interpreter.rgb_only)
+    if args.knowledge_pack:
+        from xiaomi_lens.rag.knowledge import load_pack
+        retriever=BimodalRetriever(*load_pack(args.knowledge_pack))
+        pipeline_cfg.dynamic_window.knowledge_version=file_sha(args.knowledge_pack/"knowledge_manifest.json")
     else:
-        pass
-    retriever = build_retriever_from_config(cfg.rag)
-
+        retriever=build_retriever_from_config(cfg.rag)
+    if not args.eval_only and backend_name=="qwen35_sam2":
+        from xiaomi_lens.train.qwen35_sam2_train import seed_everything
+        seed_everything(cfg.dynamic_window.seed)
+        interpreter.load_model()
     comparison = run_three_strategy_comparison(
         scene=scene,
         interpreter=interpreter,
         output_dir=output_dir,
         strategies=strategies,
         config=pipeline_cfg,
+        prompt_override=args.prompt,
         retriever=retriever,
         eval_only=args.eval_only,
     )
     summary_md = format_comparison_markdown(comparison)
     summary_path = output_dir / scene.scene_id / "comparison_summary.md"
-    summary_path.write_text(summary_md, encoding="utf-8")
+    if not args.eval_only:
+        summary_path.write_text(summary_md, encoding="utf-8")
     print(summary_md)
     print(f"完整对比指标已保存至: {output_dir / scene.scene_id / 'comparison_metrics.json'}")
 
