@@ -1,35 +1,22 @@
-# 项目文档入口
+# 多模态遥感滑坡统一解译研究仓库
 
-本项目以 `Xiaomi-Lens-0` 滑坡领域微调管线为完整对照基线，构建**任意模态自适应**的滑坡多任务统一解译框架（动态门控融合、模态感知自校准 RAG、光学保底+多源增益大景由粗到精），并配套独立标注与知识库构建软件 `apps/geohazard_studio/`。
+本仓库在完整保留 `Xiaomi-Lens-0` 微调基线的前提下，构建任意模态自适应的滑坡多任务统一解译框架（`src/xiaomi_lens/`），并配套独立离线标注与知识库构建软件（`apps/geohazard_studio/`）。
 
-## 共享上下文与多窗口协作（新窗口必读）
+## 核心入口
 
-- **[项目共享上下文入口](docs/project-context/README.md)**：任意模态三大创新点、T1～T6 与模态递进评测、基线保护及黄金测试集规划。
-- [GeoHazard Studio V1.0 · 本地标注、空间核验与知识库导出](apps/geohazard_studio/README.md)（已完成首轮本地验收，外部服务与人工审核待核验）。
-- [专利软著布局与独立标注软件规划](docs/project-context/05-ip-and-studio-plan.md)：发明专利新版主线、2 软著边界与 `apps/geohazard_studio/` 契约。
-- [本地历史数据集审计与清理记录](docs/project-context/dataset-audit.md)：已清理 4 套冗余集与终态核验。
-- [未处理原始数据分层接入路线图](docs/project-context/raw-datasets-roadmap.md)：外部原始库只读保护与按分层接入策略。
-- [五窗口多智能体协作蓝图与子窗口提示词](docs/multi_agent_roadmap.md)：S/A/B/C/D 白名单、契约与启动顺序。
-- [项目协作与文档规则](AGENTS.md)：启动必读、任意模态优雅降级红线、目录隔离与文档同步闭环。
+- **[项目总纲 SPEC.md](SPEC.md)**。给 AI 与研发协作看的现行大纲，定义研究目标、五条红线、模块边界、外部契约、数据集分层与当前阶段。
+- **[项目百科 docs/wiki/](docs/wiki/README.md)**。给人阅读与学习的现行实现手册，按最新代码梳理系统架构、三大创新模块、评测方法与标注软件原理。
+- **[协作规则 AGENTS.md](AGENTS.md)**。AI 迭代闭环（更新 `SPEC.md` -> 实现 -> 同步 `docs/wiki/`）与交付前校验命令。
+- **[GeoHazard Studio 标注软件](apps/geohazard_studio/README.md)**。独立离线标注、SAM-2 精修、v5 模态白名单文本生成与知识库打包软件。
+- **[Xiaomi-Lens-0 基线源码教程](docs/xiaomi-lens-0/README.md)**。原位保留的 73 份基线算法逐层学习文档与函数速查。
+- **[历史归档 docs/archive/](docs/archive/README.md)**。V1 基线、数据集清理审计与标注软件早期版本的精简只读记录。
 
-## 创新点模块说明
+## 常用校验命令
 
-- [创新点一：自研多源模型本体与统一解译接口](docs/model_backbone_usage.md)
-- [多源遥感滑坡双模态 RAG 统一框架](docs/rag_framework_usage.md)
+```bash
+# 全仓文档结构、链接、防回流与受保护基线哈希检查
+python3 tools/check_docs.py
 
-## Xiaomi-Lens-0 基线与滑坡领域微调
-
-- **[从学习总览开始](docs/xiaomi-lens-0/README.md)**：先看哪里、后看哪里。
-- [代码目录](Xiaomi-Lens-0-raw)：保留中文注释的基线算法代码。
-- [原项目中文说明](Xiaomi-Lens-0-raw/README_CN.md)：原有介绍与使用说明。
-- [模型准备、数据抽取、训练、预测与评估](docs/domain-finetuning/README.md)
-- [中文描述改进 v2：逐图复核、两版答案与检查结论](docs/description-v2/README.md)
-- [全量正样本制作与逐图文字](docs/domain-finetuning/full-dataset/README.md)
-- [全量测试集与本地推理页面](docs/local-inference/README.md)
-
-## 文档索引与维护
-
-- [文档目录](docs/README.md)：完整文档导航与专题索引。
-- [维护检查单](docs/maintenance.md)：修改功能后同步核对与定期人工检查。
-
-新增说明统一放在最外层 `docs/`，本页只提供精简入口。
+# 标注软件目录隔离、API 注册与内部文档链接检查
+(cd apps/geohazard_studio && .venv/bin/python -m scripts.check_isolation)
+```

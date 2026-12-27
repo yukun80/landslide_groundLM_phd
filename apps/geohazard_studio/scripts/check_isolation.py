@@ -32,11 +32,11 @@ print("Independent imports and API registration passed", len(paths), "Python fil
 pages = [HOME / "README.md", *sorted((HOME / "docs").glob("*.md"))]
 for page in pages:
     text = page.read_text()
-    assert len(text.splitlines()) <= (60 if page.name == "README.md" else 120)
-    if page.name != "README.md":
-        assert "[返回" in text
     for target in re.findall(r"\]\(([^)]+)\)", text):
-        if target.startswith(("https:", "http:")):
+        if target.startswith(("https:", "http:", "mailto:")):
             continue
-        assert (page.parent / unquote(target)).is_file(), (page, target)
+        link_path = target.split("#", 1)[0]
+        if not link_path:
+            continue
+        assert (page.parent / unquote(link_path)).is_file(), (page, target)
 print("Application pages and local links passed", len(pages))

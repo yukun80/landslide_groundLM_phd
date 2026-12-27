@@ -1,6 +1,6 @@
 # GeoHazard Studio V1.0 数据与接口
 
-[返回软件首页](../README.md) · [上一节 · v5 文本管线](v5-pipeline.md) · [下一节 · V2 验收](acceptance-report-v2.md)
+[返回软件首页](../README.md) · [上一节 · v5 文本管线](v5-pipeline.md)
 
 ## 图内编号与稳定引用
 
@@ -8,7 +8,7 @@
 - numbering.py 按当前实例列表和灾种生成显示号，单图详情返回 instance_labels 与 label_points。画布和编号图用同一块多边形内部的点。请求 gis 和 som 可带 v 和 hazard，旧版本或错灾种须重载。
 - 旧库未标明编号方式时，按每个灾种已有的文字有效性保留旧号。普通刷新不会转换有效图文。observations 的 renumber=true 只允许可写且确有跳号的旧记录。切换不改掩膜、不重置掩膜确认，旧文字和案例须复核。
 - 文字保存时用 answer_numbers 保存当时序号与实例的对应。沿用过期原文时，明确引用的号码要在当前图上存在，人工核对后再传 confirmed_numbers=true。历史样本没有可靠记录时不反推旧号。
-- 对外的实例文件、统计、条件分割、精修确认清单均使用本灾种图上号码。instance_numbering 记录本版图上号码到内部编号的对应，审计记录保留当时选择。案例和版本化导出均复核编号。[实测记录](acceptance-numbering.md)
+- 对外的实例文件、统计、条件分割、精修确认清单均使用本灾种图上号码。instance_numbering 记录本版图上号码到内部编号的对应，审计记录保留当时选择。案例和版本化导出均复核编号。
 
 ## 独立结构
 
@@ -102,4 +102,4 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - 数据库版本 6。从版本 5 升级时在 workspace/backups/before-v6-* 自动留档，仅更新列表摘要。更早版本沿用 before-v5-* 留档。cohort_plans 保留原编号和抽样配方，deleted_at 为空时名称唯一。cohort_events 按名单和变更次数保存操作、时间和名称。cohort_members 始终保留。
 - GET /api/cohorts 只返回可用名单。GET /api/cohorts/trash 返回回收站摘要。GET /api/cohorts/{id}/delete-preview 返回草稿与核验数量、直接关联任务和引用关系。调用 DELETE /api/cohorts/{id}?fingerprint=预演摘要 时在同一写入事务内复查状态，过期时重新确认。
 - POST /api/cohorts/{id}/restore 接收回收站记录的 revision 与可选 name。恢复时保留原始成员，不重新抽样，冲突或重复操作均拒绝。批处理创建、恢复、重试、指定范围导出及名单引用会检查可用性。
-- 旧批次和已发布文件继续按原编号追溯。选择全库时仍依据样本状态判定资格。名单变更通过浏览器同源页面通知更新，服务端独立检查请求。详见[工作集回收站验收](cohort-trash.md)。
+- 旧批次和已发布文件继续按原编号追溯。选择全库时仍依据样本状态判定资格。名单变更通过浏览器同源页面通知更新，服务端独立检查请求。

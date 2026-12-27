@@ -1,6 +1,6 @@
 # 灾种字典、提示词与同图多灾种
 
-[返回软件首页](../README.md) · [上一节 · 动态接入与合并](incremental.md) · [下一节 · V3 验收](acceptance-report-v3.md)
+[返回软件首页](../README.md) · [上一节 · 动态接入与合并](incremental.md)
 
 ## 在界面管理灾种
 

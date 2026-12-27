@@ -24,4 +24,4 @@
 - [函数速查](functions/README.md)：按源文件查看类和函数。
 - [配置与示例](config/README.md)：字段、样本与启动选项。
 - [检查记录](checks/README.md)：历史验证及本次整理检查。
-- [维护检查单](../maintenance.md)：以后修改时同步更新说明。
+- [协作与维护规则](../../AGENTS.md)：以后修改时同步更新说明。
