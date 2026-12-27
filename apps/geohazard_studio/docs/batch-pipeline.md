@@ -1,10 +1,10 @@
 # 批量生产与版本核验
 
-[返回软件首页](../README.md) · [上一节 · 操作手册](guide.md) · [下一节 · 本地模型](local-models.md)
+[返回软件首页](../README.md) · [上一节 · 操作手册](guide.md) · [下一节 · v5 文本管线](v5-pipeline.md)
 
 ## 已有工作集批量研判
 
-在“批量任务”选“指定工作集”，先[逐张确认掩膜](mask-refinement.md)，再选仅处理文字和本地双模型。详见[操作与显存管理](local-models.md)。按需填写[研判配方](../recipes/assessment.yaml)的工作集编号，在本目录执行以下命令。省略 provider 时使用本地事实模板。
+在“批量任务”选“指定工作集”，先[逐张确认掩膜](mask-refinement.md)，再选仅处理文字与 OpenAI-Compatible 模型配置。详见[v5 文本标注管线](v5-pipeline.md)。按需填写[研判配方](../recipes/assessment.yaml)的工作集编号，在本目录执行以下命令。省略 provider 时使用本地事实模板。
 
 ```bash
 python -m scripts.run_batch_pipeline preview recipes/assessment.yaml
@@ -61,7 +61,7 @@ STUDIO_TEST_PROFILE=demo12 STUDIO_OFFLINE=1 python -m scripts.check_demo
 |B 候选|mask_policy 可取 keep、required 或 candidate。candidate 在缺掩码或得分低于 threshold（默认 0.6）时调用分割服务。refine_sam2 可追加框选精修。|
 |B 替换|默认只存候选。auto_replace_low_quality 需主动开启，候选占比在 0.05%～85% 且置信度不低于 0.7 才可替换。已编辑或已核验的工作层跳过自动替换。|
 |C 统计|浮点高程、形变按各自有效区处理。无坐标记录 skipped_no_crs，有坐标且 enable_osm 关闭记录 disabled_by_config。默认不开启 OSM。|
-|D 文字|进入文字阶段前，仍需核对的掩膜会令批次暂停。目录可选 local、qwen 或 xiaomi。双模型和 DeepSeek 读图需先入库，再按工作集或全量做文字研判。只使用已复核且适用的规则，用 rule_ids 指定时最多 12 条。自动起草不替代人工审核。|
+|D 文字|进入文字阶段前，仍需核对的掩膜会令批次暂停。支持 local 本地事实模板及 provider_profiles.example.json 中配置的 OpenAI-Compatible 通道（默认 bailian_qwen4_max）。自动起草不替代人工审核。|
 
 所有来源先完成同一阶段，再进入下一阶段。每个工作区一次只运行一个批次，单项串行。使用不同模型时选“文字生成前自动暂停”或设 pause_before_text 为 true，停止分割服务、启动视觉服务后继续。独立进程和多个测试区不共享显存调度器。
 
@@ -80,7 +80,7 @@ python -m scripts.run_batch_pipeline retry JOB --items 2 7
 
 同一批次可用 POST /api/jobs、GET /api/jobs/{job} 与 POST /api/jobs/{job}/pause、resume、retry 操作。开始时提交 recipe 字符串。失败项可通过 seq 指定。轮询加 compact=true，完整明细用 GET /api/jobs/{job}/items，按 state、page 和 page_size 查询。记录保存在 batch_jobs 和 batch_job_items，统计与响应保存在 cache。jobs 下保留批次排查清单。
 
-历史配方中的 Gemini、OpenAI 和两条本地看图再交给 DeepSeek 写作的流程已停用。含这些选项的任务只能查看，不能继续或重试。请按[当前选项](local-models.md)新建任务，软件不会自动换用其他服务。
+历史配方中的 Gemini、OpenAI、DeepSeek 及旧版双本地模型（dual_local/qwen/xiaomi）均已停用。含这些选项的任务只能查看，不能继续或重试。请按[v5 文本标注管线](v5-pipeline.md)新建任务，软件不会自动换用其他服务。
 
 ## 从银标到金标（按批次）
 

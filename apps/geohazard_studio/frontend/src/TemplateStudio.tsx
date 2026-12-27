@@ -3,14 +3,11 @@ import { api, Hazard } from "./api";
 import type { ToolProps } from "./StudioTools";
 
 const names: Record<string, string> = {
-  local_visual_obs: "本地视觉观察",
-  cloud_vlm_direct: "DeepSeek 看图",
-  t1_t4_qa: "T1 至 T4 问答",
-  t5_report: "T5 规范报告",
+  visual_slot_extract: "纯光学视觉槽位引导",
 };
 export function TemplateStudio({ config, notify, reload }: ToolProps) {
   const [code, pick] = useState("landslide"),
-    [phase, choose] = useState("local_visual_obs"),
+    [phase, choose] = useState("visual_slot_extract"),
     [library, load] = useState<any>(),
     [text, edit] = useState(""),
     [custom, set] = useState<Hazard>(),
@@ -248,9 +245,7 @@ export function TemplateStudio({ config, notify, reload }: ToolProps) {
                 {library.guard}
                 {library.format}
               </p>
-              {phase === "local_visual_obs" && (
-                <p>双模型的观察环节改用以下格式。{library.observation}</p>
-              )}
+              <p>{library.observation}</p>
             </div>
             <div className="actions">
               <button

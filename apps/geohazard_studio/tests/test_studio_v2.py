@@ -213,9 +213,8 @@ def test_migration_is_idempotent(rgb, monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "provider,kinds,mode",
     [
-        ("qwen", ["qwen"], "local"),
-        ("xiaomi", ["xiaomi"], "local"),
-        ("deepseek_vision", ["deepseek_vision"], "cloud"),
+        ("local_openai", ["local_openai"], "local_openai_v5"),
+        ("bailian_qwen4_max", ["bailian_qwen4_max"], "openai_v5"),
     ],
 )
 def test_routes_and_refusal(rgb, monkeypatch, provider, kinds, mode):
@@ -226,8 +225,7 @@ def test_routes_and_refusal(rgb, monkeypatch, provider, kinds, mode):
     def trace(request):
         kind = request.url.path[1:]
         seen.append(kind)
-        if kind == "deepseek_vision":
-            assert b"image_url" in request.content
+        assert b"image_url" in request.content
         return simulate(request)
 
     monkeypatch.setattr(model, "simulate", trace)
@@ -237,7 +235,9 @@ def test_routes_and_refusal(rgb, monkeypatch, provider, kinds, mode):
     assert ann.set_osm(rgb, True)["status"] == "skipped_no_crs"
     result = ann.refresh(rgb, provider, True)
     assert result["mode"] == mode and seen == kinds and rgb.simulated
-    assert all(key in result["answers"]["T4"] for key in ("DEM", "InSAR"))
+    assert "InSAR" in result["answers"]["T4"] and (
+        "DEM" in result["answers"]["T4"] or "高程" in result["answers"]["T4"]
+    )
     assert ann.refresh(rgb, provider, True)["cached"] and seen == kinds
     f = ann.observe(rgb)
     for text in ("距道路 21 米", "实例 666", "东经 120", "坡度 30°", "发现形变"):
@@ -263,8 +263,8 @@ def test_malformed_response_no_approval(rgb, monkeypatch):
     monkeypatch.setattr(
         model, "simulate", lambda _: httpx.Response(200, json={"choices": []})
     )
-    with pytest.raises(ValueError, match="无法解析"):
-        ann.refresh(rgb, "qwen", True)
+    with pytest.raises(ValueError, match="choices"):
+        ann.refresh(rgb, "local_openai", True)
     assert db.get(rgb.id).text_warning and not rgb.reviewed_hash
     with pytest.raises(ValueError, match="模拟服务"):
         model.validate_payload({"studio_mock": True}, False)
@@ -384,7 +384,7 @@ def test_budget_resume_no_double_charge(rgb, tmp_path, monkeypatch):
     confirm_pool()
     job = batch.create_job(
         batch.Recipe(
-            scope_mode="all_active", provider="deepseek_vision", confirm_upload=True
+            scope_mode="all_active", provider="bailian_qwen4_max", confirm_upload=True
         )
     )
     assert batch.status(job)["total"] == 1
@@ -394,22 +394,20 @@ def test_budget_resume_no_double_charge(rgb, tmp_path, monkeypatch):
         seen.append(url)
         payload = model.simulate(
             httpx.Request(
-                "POST", "http://simulation.invalid/deepseek_vision", json=kwargs["json"]
+                "POST", "http://simulation.invalid/bailian_qwen4_max", json=kwargs["json"]
             )
         ).json()
         return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.setenv("STUDIO_OFFLINE", "0")
-    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
-    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "fixture")
     batch.run(job)
     assert batch.status(job)["state"] == "budget_stop" and not seen
     batch.run(job, max_paid_calls=1)
     assert batch.status(job)["state"] == "completed"
     s = db.records(job)[0]
-    assert ann.refresh(s, "deepseek_vision", False, job, 1, confirm_upload=True)[
+    assert ann.refresh(s, "bailian_qwen4_max", False, job, 1, confirm_upload=True)[
         "cached"
     ]
     with db.connect() as con:
@@ -463,14 +461,14 @@ def test_pause_for_model_switch_and_offline_guard(rgb, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="独立测试"):
         batch.create_job(recipe)
     with pytest.raises(ValueError, match="离线"):
-        model.request_json(
-            "deepseek_vision",
-            "https://example.invalid",
-            {"job": job},
-            {},
-            False,
-            job,
-            1,
+        model.OpenAICompatibleClient("bailian_qwen4_max").call_json(
+            "test",
+            [],
+            prompt_hash="h",
+            schema_version="v5.0",
+            simulated=False,
+            job=job,
+            maximum=1,
         )
 
 

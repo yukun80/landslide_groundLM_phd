@@ -16,8 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validat
 from backend import db
 from backend.core import (
     assessment,
-    local_runtime,
     mask_refinement,
+    provider_profiles as profiles,
     source_plan,
 )
 from backend.core import cohort_planner as cohorts
@@ -68,10 +68,16 @@ class Dataset(BaseModel):
     threshold: float = Field(default=0.6, ge=0, le=1)
     max_fragments: int = Field(default=100, ge=1)
     consistency: bool = False
-    provider: Literal["qwen", "xiaomi", "local"] | None = None
+    provider: str | None = None
 
     @model_validator(mode="after")
     def validate_split(self):
+        if self.provider is not None and not profiles.is_valid_draft_provider(
+            self.provider
+        ):
+            raise ValueError(f"模型通道 {self.provider} 已停用或未配置")
+        else:
+            pass
         if self.hazard_type:
             require(self.hazard_type)
         if self.selected_rgb and (
@@ -106,7 +112,7 @@ class Dataset(BaseModel):
 
 
 def retired_provider(recipe):
-    retired = {"qwen_deepseek", "xiaomi_deepseek", "gemini", "openai", "deepseek"}
+    retired = profiles.RETIRED_PROVIDERS
     sources = recipe.get("source_options")
     datasets = recipe.get("datasets")
     groups = [recipe, recipe.get("options")]
@@ -175,8 +181,21 @@ class Recipe(BaseModel):
             )
         ) and "max_samples" not in self.model_fields_set:
             self.max_samples = 1000000
-        if self.provider in ("dual_local", "deepseek_vision"):
+        if not profiles.is_valid_draft_provider(self.provider):
+            raise ValueError(f"模型通道 {self.provider} 已停用或未配置")
+        else:
+            pass
+        is_paid_provider = (
+            self.provider != "local" and profiles.get_profile(self.provider).is_paid
+        )
+        if (
+            is_paid_provider
+            and not self.refinement_only
+            and self.scope_mode != "datasets"
+        ):
             self.assessment_only = True
+        else:
+            pass
         if self.refinement_only and (
             self.scope_mode == "datasets"
             or self.catalog_only
@@ -204,7 +223,7 @@ class Recipe(BaseModel):
                     "批量研判仅处理已有工作集或活跃样本，请移除目录和分割选项"
                 )
             if (
-                self.provider == "deepseek_vision"
+                is_paid_provider
                 and not self.simulate
                 and not self.confirm_upload
                 and not (info.context or {}).get("preview")
@@ -1007,9 +1026,6 @@ def process(job: str, recipe: Recipe, retry=None) -> None:
                         else "pending_review"
                     )
             error = ""
-        except local_runtime.ServiceUnavailable as exc:
-            change_state(job, "paused", str(exc))
-            return
         except BudgetStop as exc:
             change_state(job, "budget_stop", str(exc))
             return
@@ -1143,7 +1159,7 @@ def run(
     def worker() -> None:
         try:
             # 保持一个空闲连接，避免每次提交后关闭 WAL 并重复写回整个文件。
-            with db.connect() as anchor, local_runtime.session():
+            with db.connect() as anchor:
                 anchor.execute("select 1 from batch_jobs limit 1").fetchall()
                 process(job, recipe, retry)
         except Exception as exc:

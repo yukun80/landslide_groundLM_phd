@@ -12,9 +12,10 @@ from backend import db
 from backend.core import (
     annotations,
     assessment,
-    local_runtime,
+    evidence_schema,
     mask_refinement,
     numbering,
+    provider_profiles as profiles,
 )
 from backend.core import batch_runner as batch
 from backend.core import osm_gis_engine as gis
@@ -31,7 +32,6 @@ from backend.core.instance_engine import (
     store_candidate,
 )
 from backend.core.leakage_audit import audit_scope, declare
-from backend.core.llm_providers import deepseek_model
 from backend.core.model_requests import segment
 from backend.core.quality_triage import BLOCKED
 from backend.core.raster_engine import render
@@ -95,22 +95,14 @@ def settings() -> dict:
             k: os.getenv(k, "")
             for k in ["GDCLD_ROOT", "MULTI_ROOT", "GVLM_ROOT", "IMPORT_ROOT"]
         },
-        "deepseek": deepseek_model(),
-        "assessment_version": 1,
+        "assessment_version": 2,
         "refinement_version": 4,
-        "managed_models": local_runtime.managed(),
         "interactive_limit": int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
-        "providers": {
-            "local": True,
-            "xiaomi": local_runtime.available("XIAOMI"),
-            "qwen": local_runtime.available("QWEN"),
-            "dual_local": all(
-                local_runtime.available(kind) for kind in ("QWEN", "XIAOMI")
-            ),
-            "deepseek_vision": bool(os.getenv("DEEPSEEK_API_KEY"))
-            and not offline()
-            and deepseek_model()[0] == "deepseek-flash",
-        },
+        "default_profile": profiles.default_profile_name(),
+        "profiles": profiles.public_profile_summaries(),
+        "provider_labels": profiles.provider_labels(),
+        "providers": profiles.provider_availability(),
+        "slot_enums": evidence_schema.slot_enum_catalog(),
     }
 
 
@@ -324,6 +316,28 @@ def save_mask(sid: str, change: MaskChange) -> dict:
     )
 
 
+class EvidenceChange(BaseModel):
+    revision: int
+    version: int
+    visual: evidence_schema.VisualEvidence
+    scene: Literal[
+        "regular", "hidden_conflict", "negative_confusion", "evidence_insufficient"
+    ] | None = None
+
+
+@router.put("/samples/{sid}/evidence")
+def update_evidence(sid: str, change: EvidenceChange) -> dict:
+    s = db.get(sid)
+    updated = annotations.update_visual_evidence(
+        s,
+        version=change.version,
+        revision=change.revision,
+        visual=change.visual,
+        scene=change.scene,
+    )
+    return annotations.presentation(updated)
+
+
 @router.put("/samples/{sid}/review")
 def review(sid: str, change: ReviewChange) -> dict:
     s = db.get(sid)
@@ -345,8 +359,7 @@ def model_sample(sid: str) -> SampleRecord:
 
 @router.post("/sam2/encode")
 def encode(prompt: Prompt) -> dict:
-    with local_runtime.segmentation_slot():
-        return sam.encode(model_sample(prompt.id))
+    return sam.encode(model_sample(prompt.id))
 
 
 @router.post("/sam2/predict")
@@ -366,8 +379,7 @@ def predict(prompt: InteractivePrompt, simulate: bool = False) -> dict:
         result = segment(s, True, prompt.points, prompt.box)
         result.update(device="simulation", predict_ms=0, cache="offline")
     else:
-        with local_runtime.segmentation_slot():
-            result = sam.predict(s, prompt)
+        result = sam.predict(s, prompt)
     result["candidate"] = store_candidate(
         s, result["mask"], "sam2", result["score"], simulate, positive_points=positive
     )

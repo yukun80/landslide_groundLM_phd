@@ -38,7 +38,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 6:
+        if version > 7:
             raise ValueError("此工作区由更高版本创建")
         legacy = (
             not version
@@ -166,7 +166,10 @@ def init() -> None:
                 "SELECT record FROM samples WHERE id IN (SELECT id FROM catalog WHERE json_extract(summary,'$.mask_state') IS NULL)"
             ):
                 index(con, SampleRecord.model_validate_json(row[0]))
-            con.execute("PRAGMA user_version=6")
+        if version < 7:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            con.execute("PRAGMA user_version=7")
 
 
 def active_cohort(con: sqlite3.Connection, cohort_id: str) -> sqlite3.Row:
@@ -193,6 +196,7 @@ def is_complete(s: SampleRecord, code: str, reviewed: bool = False) -> bool:
         revision = s.basis_revision
         verified = s.reviewed_hash
         warning = s.text_warning
+        schema_ver = s.text_schema_version
     else:
         from backend.schemas import Derived, Review
 
@@ -205,11 +209,13 @@ def is_complete(s: SampleRecord, code: str, reviewed: bool = False) -> bool:
         revision = state.get("hazard_revision")
         verified = state["reviewed_hash"]
         warning = state.get("text_warning")
+        schema_ver = str(state.get("text_schema_version") or "")
+    required_tasks = ("T1", "T2", "T4", "T5") if schema_ver else tuple(f"T{i}" for i in range(1, 6))
     if (
         warning
         or not ref
         or review.status == "Rejected"
-        or not all(review.answers.get(f"T{i}", "").strip() for i in range(1, 6))
+        or not all(review.answers.get(k, "").strip() for k in required_tasks)
     ):
         return False
     if (reviewed or review.status in ("Approved", "Abstain")) and (
@@ -324,7 +330,18 @@ def index(con: sqlite3.Connection, s: SampleRecord) -> None:
             "prompt_components",
             "prompt_template_id",
             "prompt_template_version",
+            "text_schema_version",
         }
+    )
+    summary["review_queue"] = (
+        str(s.gate_report.get("review_queue", ""))
+        if isinstance(s.gate_report, dict)
+        else ""
+    )
+    summary["policy_role"] = (
+        "cross_domain_eval_only"
+        if ("landslide4sense" in s.source.lower() or "gvlm" in s.source.lower())
+        else "dev_and_train"
     )
     summary["mask_state"] = mask_state(s)
     summary["drafting"] = draft_state(
@@ -659,6 +676,11 @@ def _selection(
         params.append(mask_filter)
     if drafting == "running":
         clauses.append(in_progress)
+    elif drafting == "attention":
+        clauses.append("not " + in_progress)
+        clauses.append(
+            "json_extract(summary,'$.review_queue') IN ('high_value_conflict','soft_flagged','gate_failed')"
+        )
     elif drafting:
         clauses.append("not " + in_progress)
         clauses.append(
@@ -762,7 +784,12 @@ def page(
         counts = dict(
             con.execute(
                 """SELECT count(*) total,count(*) FILTER (WHERE status IN ('Approved','Abstain')) passed,
-           count(*) FILTER (WHERE status IN ('Pending','Edit')) pending,coalesce(sum(hard),0) hard,coalesce(sum(geo),0) geo,coalesce(sum(multi),0) multi"""
+           count(*) FILTER (WHERE status IN ('Pending','Edit')) pending,
+           count(*) FILTER (WHERE json_extract(summary,'$.drafting') IN ('ready','disputed','manual','verified')) ready,
+           count(*) FILTER (WHERE json_extract(summary,'$.review_queue') IN ('high_value_conflict','soft_flagged','gate_failed')) attention,
+           count(*) FILTER (WHERE json_extract(summary,'$.drafting')='manual') manual_edited,
+           count(*) FILTER (WHERE json_extract(summary,'$.mask_state')='confirmed') mask_confirmed,
+           coalesce(sum(hard),0) hard,coalesce(sum(geo),0) geo,coalesce(sum(multi),0) multi"""
                 + where,
                 params,
             ).fetchone()

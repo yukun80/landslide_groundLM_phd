@@ -1,6 +1,5 @@
 """多模态知识工坊和工作集入口。"""
 
-import base64
 import os
 import re
 from typing import Literal
@@ -12,10 +11,10 @@ from pydantic import BaseModel
 from backend import db
 from backend.core import cohort_planner as cohorts
 from backend.core import knowledge_importer as importer
-from backend.core import knowledge_pack, local_runtime, rag_workshop
+from backend.core import knowledge_pack, provider_profiles as profiles, rag_workshop
 from backend.core.adapters import generic
 from backend.core.benchmark_exporter import ScopedExport, scoped
-from backend.core.llm_providers import call_model
+from backend.core.llm_providers import call_profile_json
 from backend.schemas import VisionProvider
 from backend.settings import offline
 
@@ -53,25 +52,22 @@ class Screenshot(BaseModel):
 
 @router.post("/knowledge/tables/draft")
 def table_draft(body: Screenshot):
-    if (
-        body.provider == "deepseek_vision"
-        and not body.simulate
-        and not body.confirm_upload
-    ):
+    cfg = profiles.get_profile(body.provider)
+    if cfg.is_paid and not body.simulate and not body.confirm_upload:
         raise ValueError("请先确认上传截图")
-    if body.provider not in ("qwen", "xiaomi") and offline() and not body.simulate:
+    if cfg.is_paid and offline() and not body.simulate:
         raise ValueError("离线工作区请直接粘贴 Markdown 或 CSV")
     path = importer.asset(body.path, "tables")
-    with local_runtime.session():
-        result, _, cached = call_model(
-            body.provider,
-            '转录这张表格，仅返回 JSON 对象 {"markdown_table":"..."}。保留数值、单位和空单元格。不确定处用待核对标识。',
-            base64.b64encode(path.read_bytes()).decode(),
-            body.simulate,
-            "",
-            int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
-            path.stem,
-        )
+    result, _, cached, _ = call_profile_json(
+        cfg.name,
+        '转录这张表格，仅返回 JSON 对象 {"markdown_table":"..."}。保留数值、单位和空单元格。不确定处用待核对标识。',
+        [path.read_bytes()],
+        simulated=body.simulate,
+        job="",
+        maximum=int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0),
+        context=path.stem,
+        schema_version="table_v1",
+    )
     if not isinstance(result.get("markdown_table"), str):
         raise TypeError("模型未返回表格，请手动录入")
     return dict(

@@ -117,7 +117,7 @@ def test_source_crud_missing_candidate(tmp_path):
     recipe = batch.Recipe(
         datasets=[batch.Dataset(source="generic_dir", source_id=key, enable_osm=True)],
         simulate=True,
-        provider="qwen",
+        provider="local_openai",
     )
     job = batch.create_job(recipe)
     v3.remove(key)
@@ -204,7 +204,7 @@ def test_multiclass_targets_independent(tmp_path):
     job = batch.create_job(
         batch.Recipe(
             datasets=[batch.Dataset(source="generic_dir", directory=directory)],
-            provider="qwen",
+            provider="local_openai",
             simulate=True,
         )
     )
@@ -259,7 +259,7 @@ def test_custom_and_unknown_class(tmp_path):
         group="rockfall",
     )
     v3.new_hazard(h)
-    assert "陡崖" in prompts.library()["glacial"]["t5_report"]["body"]
+    assert "陡崖" in prompts.library()["glacial"]["visual_slot_extract"]["body"]
     with pytest.raises(ValueError):
         v3.new_hazard(h)
     sid = register(tmp_path, class_map={1: h.code})[0]
@@ -271,12 +271,9 @@ def test_custom_and_unknown_class(tmp_path):
 @pytest.mark.parametrize(
     "kind,provider,phase",
     [
-        ("debris_flow", "qwen", "local_visual_obs"),
-        ("talus_slope", "xiaomi", "local_visual_obs"),
-        ("talus_slope", "deepseek_vision", "cloud_vlm_direct"),
-        ("debris_flow", "xiaomi", "local_visual_obs"),
-        ("debris_flow", "deepseek_vision", "t5_report"),
-        ("rockfall", "xiaomi", "t1_t4_qa"),
+        ("debris_flow", "local_openai", "visual_slot_extract"),
+        ("talus_slope", "bailian_qwen4_max", "visual_slot_extract"),
+        ("rockfall", "local_openai", "visual_slot_extract"),
     ],
 )
 def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase):
@@ -288,7 +285,7 @@ def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase
 
     def inspect(request):
         seen.append(json.loads(request.content))
-        if request.url.path == "/deepseek_vision":
+        if request.url.path == f"/{provider}":
             vision_requests.append(seen[-1])
         return simulate(request)
 
@@ -311,12 +308,11 @@ def test_prompt_on_wire_and_restore(tmp_path, monkeypatch, kind, provider, phase
     assert s.prompt_hash == old_hash
     ann.adopt(s, s.version)
     content = json.dumps(seen, ensure_ascii=False)
-    assert "验收区别" in content and prompts.GUARD in content and "严格 JSON" in content
-    if "deepseek" in provider:
-        assert vision_requests and "image_url" in json.dumps(vision_requests)
+    assert "验收区别" in content and "严格合法的 JSON" in content
+    assert vision_requests and "image_url" in json.dumps(vision_requests)
     assert s.prompt_hash != old_hash and s.prompt_template_version == 2
     assert db.page(1, 10, old_template=True)["total"] == 0
-    assert all(k in s.review.answers["T4"] for k in ("DEM", "InSAR"))
+    assert "InSAR" in s.review.answers["T4"]
     with pytest.raises(ValueError):
         prompts.update({kind: {phase: "{{not_a_variable}}"}})
     v3.restore(kind, phase)
@@ -524,17 +520,17 @@ def test_rag_card_archived_when_excluded(tmp_path):
 
 def test_edit_restore_and_json_import_is_atomic(tmp_path):
     template = v3.download()
-    assert len(template["rockfall"]) == 5
-    template["debris_flow"]["t5_report"] = "模板甲 {{modalities}}"
+    assert len(template["rockfall"]) == 1
+    template["debris_flow"]["visual_slot_extract"] = "模板甲 {{modalities}}"
     v3.upload(template)
     assert v3.download() == template
     with pytest.raises(ValueError):
-        v3.upload({"debris_flow": {"t5_report": "不应保存", "bad": "错误"}})
+        v3.upload({"debris_flow": {"visual_slot_extract": "不应保存", "bad": "错误"}})
     assert v3.download() == template
-    v3.restore("debris_flow", "t5_report")
+    v3.restore("debris_flow", "visual_slot_extract")
     assert (
-        v3.download()["debris_flow"]["t5_report"]
-        == prompts.FACTORY["debris_flow"]["t5_report"]
+        v3.download()["debris_flow"]["visual_slot_extract"]
+        == prompts.FACTORY["debris_flow"]["visual_slot_extract"]
     )
 
 

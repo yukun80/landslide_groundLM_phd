@@ -1,6 +1,6 @@
 # 按来源精修，核对整组掩膜后再起草
 
-[返回软件首页](../README.md) · [上一步 · 锁定工作集](cohorts.md) · [下一步 · 本地研判](local-models.md) · [20 张试做记录](acceptance-mask-refinement.md)
+[返回软件首页](../README.md) · [上一步 · 锁定工作集](cohorts.md) · [下一步 · v5 文本管线](v5-pipeline.md) · [20 张试做记录](acceptance-mask-refinement.md)
 
 图内编号跟随保存时的实例列表。多灾种看名称和序号，原文有效的旧图沿用原编号。同一位置的精修建议、列表和画布使用同一名称。历史任务按提交时记录回看。见[编号与旧图文复核](acceptance-numbering.md)。
 

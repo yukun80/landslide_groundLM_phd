@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Layers, Plus, Trash2, X, Play } from "lucide-react";
 import {
+  activeProviders,
   api,
   checkCohortVersion,
   cohortCompatible,
   cohortUpdate,
-  providers,
+  isPaidProvider,
+  providerLabel,
   preferred,
   Settings,
   Notify,
@@ -91,7 +93,9 @@ export function BatchJobDrawer({
   const refine = !directories && !check && task === "mask";
   const useAssessment = !directories && !check && assess;
   const needsPreview = !custom && !directories && !check;
-  const upload = mode === "deepseek_vision" && !simulate && !catalog && !refine;
+  const providerList = activeProviders(config);
+  const upload =
+    isPaidProvider(config, mode) && !simulate && !catalog && !refine;
   const formatted = JSON.stringify(
     {
       datasets: directories
@@ -198,7 +202,9 @@ export function BatchJobDrawer({
       if (!action && !custom && upload) {
         if (
           !confirm(
-            "向 DeepSeek 发送所选范围的光学图、编号及辅助图层、提示词和观测事实。上限 " +
+            "向 " +
+              providerLabel(config, mode) +
+              " 发送所选范围的纯光学轮廓图与视觉填槽提示词。上限 " +
               budget +
               " 次，确认上传？",
           )
@@ -698,11 +704,10 @@ export function BatchJobDrawer({
                           value={mode}
                           onChange={(e) => choose(e.target.value)}
                         >
-                          {Object.entries(providers)
+                          {Object.entries(providerList)
                             .filter(
                               ([k]) =>
-                                useAssessment ||
-                                !["dual_local", "deepseek_vision"].includes(k),
+                                useAssessment || !isPaidProvider(config, k),
                             )
                             .map(([k, v]) => (
                               <option
@@ -745,10 +750,9 @@ export function BatchJobDrawer({
                       </div>
                       {needsPreview && (
                         <div className="readings">
-                          {mode === "dual_local" && (
+                          {mode !== "local" && (
                             <small>
-                              Xiaomi-Lens 看图 → Qwen 独立看图 → Qwen
-                              综合。每个阶段都会保存进度。
+                              单次纯光学视觉填槽 → 4-Gate 硬校验重试 → 确定性双轨渲染入库。
                             </small>
                           )}
                           <button

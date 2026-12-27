@@ -82,7 +82,7 @@ def sample_pool(base, n=3):
 
 
 def run(**kwargs):
-    job = batch.create_job(batch.Recipe(provider="qwen", simulate=True, **kwargs))
+    job = batch.create_job(batch.Recipe(provider="local_openai", simulate=True, **kwargs))
     batch.run(job)
     result = batch.status(job)
     assert result["state"] == "completed", result
@@ -181,7 +181,7 @@ def test_multihazard_and_durable_first_silver(tmp_path, monkeypatch):
     pool = sample_pool(tmp_path)
     a = pool[0]
     assert len(targets(a)) == 2
-    ann.refresh(a, "xiaomi", True)
+    ann.refresh(a, "bailian_qwen4_max", True)
     first_hash = a.prompt_hash
     calls = []
     real = batch.refresh
@@ -339,7 +339,7 @@ def test_knowledge_roundtrip(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             verify(Path(draft["output"]))
         assert all(file_hash(p) == h for p, h in initial.items())
-        request = {"provider": "qwen", "path": table}
+        request = {"provider": "local_openai", "path": table}
         assert (
             client.post("/api/knowledge/tables/draft", json=request).status_code == 422
         )
@@ -383,8 +383,8 @@ def test_table_guard_and_v3_citation(tmp_path):
     old = digest(json.dumps(rule, sort_keys=True))
     assert rag.rule_digest(rag.load("rules")[0]) == old
     sample = sample_pool(tmp_path, 1)[0]
-    ann.refresh(sample, "qwen", True)
-    assert sample.cited_rules == {"R23": old}
+    ann.refresh(sample, "local_openai", True)
+    assert sample.cited_rules == {}
     rule["structured_tables"] = [
         {
             "table_id": "T1",
@@ -412,7 +412,7 @@ def test_repeated_migration_preserves_history(tmp_path):
 
 def test_case_leakage_and_revision(tmp_path, monkeypatch):
     s = sample_pool(tmp_path, 2)[1]
-    ann.refresh(s, "qwen", True)
+    ann.refresh(s, "local_openai", True)
     ann.review(
         s, Review(status="Approved", reviewer="离线测试", answers=s.review.answers)
     )

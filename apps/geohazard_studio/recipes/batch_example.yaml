@@ -12,6 +12,6 @@ datasets:
     auto_replace_low_quality: false
     threshold: 0.6
     enable_osm: false
-  - {source: mm-dataset, split: val, count: 4, provider: qwen}
+  - {source: mm-dataset, split: val, count: 4, provider: bailian_qwen4_max}
   - {source: GVLM, split: test, count: 4, mask_policy: keep}
 

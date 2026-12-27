@@ -1,6 +1,12 @@
 import { useState, useEffect } from "react";
 import { ImagePlus, Table2, FolderInput, PackageOpen, X } from "lucide-react";
-import { api, Notify, Settings, providers } from "./api";
+import {
+  api,
+  isPaidProvider,
+  providerLabel,
+  Notify,
+  Settings,
+} from "./api";
 
 type Common = { notify: Notify; config: Settings };
 type Meta = { source_ref: string; source_page: string; verified: boolean };
@@ -178,21 +184,29 @@ function TableEditor({
   config,
   notify,
 }: Common & { table: Table; change: (t: Partial<Table>) => void }) {
-  const [provider, choose] = useState("qwen"),
+  const visionProfiles = config.profiles || [];
+  const [provider, choose] = useState(
+      config.default_profile || visionProfiles[0]?.name || "bailian_qwen4_max",
+    ),
     [busy, wait] = useState(false);
   const active = config.test_profile || config.providers[provider];
+  const paid = isPaidProvider(config, provider);
   async function convert() {
     if (
       !config.test_profile &&
-      provider === "deepseek_vision" &&
-      !confirm("将发送此截图和提示词至 DeepSeek 并按额度计费，继续？")
+      paid &&
+      !confirm(
+        "将发送此截图和提示词至 " +
+          providerLabel(config, provider) +
+          " 并按额度计费，继续？",
+      )
     )
       return;
     wait(true);
     try {
       const r = await api("/knowledge/tables/draft", "POST", {
         provider,
-        confirm_upload: provider === "deepseek_vision",
+        confirm_upload: paid,
         path: table.table_image_rel_path,
         simulate: config.test_profile,
       });
@@ -227,9 +241,12 @@ function TableEditor({
               value={provider}
               onChange={(e) => choose(e.target.value)}
             >
-              {["qwen", "xiaomi", "deepseek_vision"].map((p) => (
+              {(visionProfiles.length
+                ? visionProfiles.map((p) => p.name)
+                : ["bailian_qwen4_max"]
+              ).map((p) => (
                 <option key={p} value={p}>
-                  {providers[p]}
+                  {providerLabel(config, p)}
                 </option>
               ))}
             </select>

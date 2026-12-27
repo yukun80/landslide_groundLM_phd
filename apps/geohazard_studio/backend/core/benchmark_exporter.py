@@ -12,13 +12,18 @@ from pydantic import BaseModel, ConfigDict
 
 from backend import db
 from backend.core import cohort_planner as cohorts
-from backend.core import lineage, numbering
+from backend.core import lineage, numbering, text_renderer
 from backend.core import quality_triage as qc
+from backend.core.evidence_schema import AtomicEvidence
 from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import targets, variants
 from backend.core.knowledge_pack import bundle_rules
 from backend.core.llm_providers import questions, template, validate_answers
-from backend.core.osm_gis_engine import facts
+from backend.core.osm_gis_engine import (
+    build_abstention_manifest,
+    facts,
+    infer_policy_role,
+)
 from backend.core.rag_workshop import audit, check_card, load
 from backend.core.raster_engine import (
     instance_pixels,
@@ -48,9 +53,23 @@ def filtered(f: AtomicFacts, modalities: list[str]) -> AtomicFacts:
     view = f.model_copy(deep=True)
     view.available_modalities = modalities
     view.physical = {k: v for k, v in view.physical.items() if k in modalities}
+    view.calibration_modes = {
+        layer: (
+            view.calibration_modes.get(layer, "none")
+            if layer in modalities
+            else "none"
+        )
+        for layer in ("DEM", "InSAR")
+    }
+    res_tier = str(view.spatial.get("resolution_tier") or "high_res")
+    view.abstention_manifest = build_abstention_manifest(
+        modalities, view.calibration_modes, view.physical, view.geo, res_tier
+    )
     if "InSAR" not in modalities:
         for instance in view.instances:
             instance.pop("insar_mean", None)
+    else:
+        pass
     return view
 
 
@@ -59,8 +78,21 @@ def make_tasks(
 ) -> dict:
     review = sample.review
     name = require(sample.hazard_type)["name"]
-    answers = template(f, name)
-    if full and review.answers:
+    atomic_ev = (
+        AtomicEvidence.model_validate(sample.atomic_evidence)
+        if sample.atomic_evidence
+        else None
+    )
+    rendered_v5 = text_renderer.render_v5(
+        facts=f,
+        evidence=atomic_ev,
+        hazard_name=name,
+        triage_status=sample.triage_status,
+    )
+    answers = dict(rendered_v5["answers"])
+    report_3layer = str(rendered_v5["report_3layer"])
+    t3_applicable = bool(rendered_v5["t3_applicable"])
+    if full and review.answers and (sample.manual_text or not atomic_ev):
         if sample.mask_revision_hash and any(
             numbering.REFERENCE.search(t) for t in review.answers.values()
         ):
@@ -70,11 +102,17 @@ def make_tasks(
             for value in review.answers.values():
                 numbering.check_references(value, {o["id"] for o in f.instances})
         answers.update(review.answers)
+        if answers.get("T5"):
+            report_3layer = answers["T5"]
     if sample.triage_status == "abstain_quality":
-        answers = {k: "图像质量不足，无法可靠判断。" for k in answers}
+        msg = "光学影像有效信息不足或存在重度遮挡，无法可靠判别。"
+        answers = {k: ("" if k == "T3" else msg) for k in answers}
+        t3_applicable = False
     elif sample.triage_status == "valid_negative":
-        answers["T1"] = f"经人工分流，未发现{name}目标。"
-    validate_answers(answers, f.available_modalities, f.physical)
+        answers["T1"] = f"经核实，画面内未发现{name}目标。"
+        answers["T3"] = ""
+        t3_applicable = False
+    validate_answers(answers, f.available_modalities, f.physical, f.calibration_modes)
     targets = []
     for row in f.instances:
         road = row.get("relationships", {}).get("road")
@@ -108,8 +146,8 @@ def make_tasks(
                 )
             for prefix, description, objects in variants:
                 ids = [r["id"] for r in objects]
-                name = f"{sample.unit_id}/{prefix}{distance_m}.png"
-                (folder / name).write_bytes(
+                cond_name = f"{sample.unit_id}/{prefix}{distance_m}.png"
+                (folder / cond_name).write_bytes(
                     png(
                         (
                             instance_pixels(
@@ -130,36 +168,21 @@ def make_tasks(
                     {
                         "prompt": f"分割{description}的标注区域。",
                         "target_ids": ids,
-                        "mask": name,
+                        "mask": cond_name,
                     }
                 )
         condition = sample.unit_id + "/road100.png"
-    qa = []
-    for m, values in f.physical.items():
-        if values.get("count"):
-            qa.append(
-                {
-                    "question": f"掩码内 {m} 原值均值是多少？",
-                    "answer": values["mean"],
-                    "unit": values["unit"],
-                    "evidence": "physical." + m + ".mean",
-                }
-            )
-            if values.get("slope_deg", {}).get("count"):
-                qa.append(
-                    {
-                        "question": "掩码内平均坡度是多少度？",
-                        "answer": values["slope_deg"]["mean"],
-                    }
-                )
-    for layer, rel in f.geo.get("relationships", {}).items():
-        qa.append(
-            {
-                "question": f"最近的 {layer} 距离多少米？",
-                "answer": rel["distance_m"],
-                "within_m": rel["within_m"],
-            }
+    qa = list(rendered_v5["qa"])
+    refusals = list(rendered_v5["refusal_tests"])
+    scene_value = (
+        review.scene
+        if full
+        else (
+            atomic_ev.scene_hint
+            if atomic_ev is not None and "InSAR" in f.available_modalities
+            else "regular"
         )
+    )
     return {
         "T1": {
             "text": answers["T1"],
@@ -170,16 +193,17 @@ def make_tasks(
             else None,
             "negative": sample.triage_status != "abstain_quality"
             and review.scene == "negative_confusion",
-            "refusal_tests": questions(f.available_modalities, f.physical, name),
+            "refusal_tests": refusals,
         },
         "T2": {
             "evaluate": sample.triage_status != "abstain_quality",
             "text": answers["T2"],
             "mask": mask_name,
-            "scene": review.scene if full else "pending",
+            "scene": scene_value,
         },
         "T3": {
-            "evaluate": sample.triage_status != "abstain_quality",
+            "applicable": t3_applicable,
+            "evaluate": sample.triage_status != "abstain_quality" and t3_applicable,
             "text": answers["T3"],
             "target_ids": targets,
             "conditional_mask": condition,
@@ -205,6 +229,8 @@ def export_package(
     temporary: Path | None = None,
     scope: dict | None = None,
     unit_ids: set[str] | None = None,
+    enable_modality_dropout: bool | None = None,
+    exclude_cross_domain: bool = False,
 ) -> dict:
     if job:
         with db.connect() as con:
@@ -223,7 +249,12 @@ def export_package(
     samples = [
         view
         for s in samples
-        if qc.eligible(s) and (scope is None or s.quality_checked)
+        if qc.eligible(s)
+        and (scope is None or s.quality_checked)
+        and (
+            not exclude_cross_domain
+            or infer_policy_role(s) != "cross_domain_eval_only"
+        )
         for view in variants(s)
         if unit_ids is None or view.unit_id in unit_ids
     ]
@@ -270,15 +301,25 @@ def export_package(
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     target = (temporary or WORK / "exports") / stamp
     target.mkdir()
+    dropout_enabled = (
+        (not gold) if enable_modality_dropout is None else enable_modality_dropout
+    )
+    group_splits: dict[str, set[str]] = {}
+    optical_splits: dict[str, set[str]] = {}
     views = reviewed_views = 0
     with (
         (target / "benchmark.jsonl").open("w") as stream,
         (target / "benchmark.json").open("w") as collection,
+        (target / "sft_training_views.jsonl").open("w") as sft_stream,
     ):
         collection.write('{"samples":[')
         for sample in samples:
             approved = sample.review.status in ("Approved", "Abstain")
-
+            group_splits.setdefault(sample.id, set()).add(sample.split)
+            if sample.optical_sha256:
+                optical_splits.setdefault(sample.optical_sha256, set()).add(
+                    sample.split
+                )
             sub = target / sample.unit_id
             sub.mkdir()
             full_facts = facts(sample)
@@ -300,10 +341,18 @@ def export_package(
             history = db.audit(sample.id)
             write_json(sub / "audit.json", history)
             versions[sample.unit_id] = lineage.capture(sample, history)
-            for mods in [sample.available_modalities] if gold else subsets(sample):
+            policy_role = infer_policy_role(sample)
+            diagnostic_tags = list((sample.atomic_evidence or {}).get("diagnostic_tags") or [])
+            review_queue = str((sample.gate_report or {}).get("review_queue") or "")
+            modality_sets = (
+                subsets(sample) if dropout_enabled else [sample.available_modalities]
+            )
+            for mods in modality_sets:
                 full = set(mods) == set(sample.available_modalities)
                 view = filtered(full_facts, mods)
                 mask_name = sample.unit_id + "/mask.png"
+                task_bundle = make_tasks(view, sample, mask_name, target, full)
+                report_3layer = str(task_bundle["T5"]["text"])
                 row = BenchmarkExport(
                     id=sample.unit_id + "-" + "-".join(mods),
                     source_sample_id=sample.key,
@@ -313,13 +362,21 @@ def export_package(
                     valid_mask=sample.unit_id + "/valid.png",
                     mask=mask_name,
                     atomic_facts=view,
-                    tasks=make_tasks(view, sample, mask_name, target, full),
+                    tasks=task_bundle,
                     human_reviewed=full and approved and not (versioned and profile),
                     audit_trail=history
                     if full
                     else [{"action": "derived", "revision": sample.basis_revision}],
                 ).model_dump(mode="json")
                 row.update(
+                    group_id=sample.id,
+                    view_type="full" if full else "counterfactual_dropout",
+                    policy_role=policy_role,
+                    report_3layer=report_3layer,
+                    diagnostic_tags=diagnostic_tags,
+                    review_queue=review_queue,
+                    text_schema_version=sample.text_schema_version,
+                    atomic_evidence=sample.atomic_evidence,
                     layers={
                         m: dict(
                             sample.layers[m],
@@ -355,16 +412,6 @@ def export_package(
                 if versioned:
                     row.update(lineage.metadata(sample, gold))
                     if not full:
-                        row.update(
-                            prompt_template_id="facts",
-                            prompt_template_version=1,
-                            prompt_components={"facts": 1},
-                            prompt_hash=digest(
-                                json.dumps(row["tasks"], sort_keys=True)
-                            ),
-                        )
-                        row["text_pipeline_mode"] = "template"
-                        row["provider"] = "local"
                         row["derived"] = {
                             "atomic_facts": dict(
                                 sample.derived["atomic_facts"].model_dump(),
@@ -375,6 +422,17 @@ def export_package(
                                 key=digest(json.dumps(row["tasks"], sort_keys=True)),
                             ),
                         }
+                        if not sample.atomic_evidence:
+                            row.update(
+                                prompt_template_id="facts",
+                                prompt_template_version=1,
+                                prompt_components={"facts": 1},
+                                prompt_hash=digest(
+                                    json.dumps(row["tasks"], sort_keys=True)
+                                ),
+                            )
+                            row["text_pipeline_mode"] = "template"
+                            row["provider"] = "local"
                     row["instances"] = sample.unit_id + "/instances.json"
                     row["som"] = sample.unit_id + "/som.png" if full else None
                 row["eligible_knowledge"] = {
@@ -400,9 +458,41 @@ def export_package(
                 encoded = json.dumps(row, ensure_ascii=False, allow_nan=False)
                 stream.write(encoded + "\n")
                 collection.write(("," if views else "") + encoded)
+                sft_row = {
+                    "id": row["id"],
+                    "group_id": sample.id,
+                    "source_sample_id": sample.key,
+                    "source": sample.source,
+                    "split": sample.split,
+                    "policy_role": policy_role,
+                    "view_type": row["view_type"],
+                    "available_modalities": mods,
+                    "calibration_modes": view.calibration_modes,
+                    "abstention_manifest": view.abstention_manifest,
+                    "raw": row["raw"],
+                    "mask": mask_name,
+                    "report_3layer": report_3layer,
+                    "t1": task_bundle["T1"]["text"],
+                    "t2": task_bundle["T2"]["text"],
+                    "t3": task_bundle["T3"]["text"],
+                    "t3_applicable": task_bundle["T3"]["applicable"],
+                    "t4": task_bundle["T4"]["text"],
+                    "t5": task_bundle["T5"]["text"],
+                    "qa": task_bundle["T4"]["qa"],
+                    "refusal_tests": task_bundle["T1"]["refusal_tests"],
+                    "diagnostic_tags": diagnostic_tags,
+                    "review_queue": review_queue,
+                }
+                sft_stream.write(
+                    json.dumps(sft_row, ensure_ascii=False, allow_nan=False) + "\n"
+                )
                 views += 1
                 reviewed_views += int(row["human_reviewed"])
         collection.write("]}\n")
+    if any(len(splits) > 1 for splits in group_splits.values()) or any(
+        len(splits) > 1 for splits in optical_splits.values()
+    ):
+        raise ValueError("检测到同源或同光学指纹样本跨划分泄漏，导出已拦截")
     write_json(target / "exclusion_audit_report.json", exclusions)
     write_json(target / "leakage_audit.json", report)
     rules = bundle_rules(rules, target, versioned)
@@ -491,6 +581,8 @@ class ScopedExport(BaseModel):
     plan: cohorts.Plan | None = None
     missing_only: bool = False
     preview: bool = False
+    enable_modality_dropout: bool | None = None
+    exclude_cross_domain: bool = False
 
 
 def distributions(samples: list[SampleRecord]) -> dict:
@@ -557,6 +649,11 @@ def scoped(request: ScopedExport) -> dict:
     for s in records:
         if not s.quality_checked or not qc.eligible(s):
             continue
+        if (
+            request.exclude_cross_domain
+            and infer_policy_role(s) == "cross_domain_eval_only"
+        ):
+            continue
         for code in targets(s):
             if not db.is_complete(s, code, gold):
                 continue
@@ -621,4 +718,11 @@ def scoped(request: ScopedExport) -> dict:
         raise ValueError(f"{len(missing)} 条任务缺首次可信银标，请先选择仅补缺口")
     selected = set(units)
     del units, first
-    return export_package(records, request.mode, scope=meta, unit_ids=selected)
+    return export_package(
+        records,
+        request.mode,
+        scope=meta,
+        unit_ids=selected,
+        enable_modality_dropout=request.enable_modality_dropout,
+        exclude_cross_domain=request.exclude_cross_domain,
+    )

@@ -26,7 +26,7 @@ import { SampleListPane, emptyFilters, Filters, Page } from "./SampleListPane";
 import { ImportDialog } from "./ImportDialog";
 import { Receipt, receiptText } from "./SourceImport";
 import { BatchJobDrawer } from "./BatchJobDrawer";
-import { api, labels, Sample, Settings, name } from "./api";
+import { api, labels, Sample, sampleBadge, Settings, name } from "./api";
 import "./styles/tokens.css";
 import { StudioTools, ToolNav } from "./StudioTools";
 import { Desk } from "./Desk";
@@ -317,17 +317,16 @@ function App() {
     go(9);
   }
   async function startReview() {
-    const f = { ...filters, quality: "pending", sort: "risk" };
     try {
-      const r = await fetchPage(1, f);
+      const r = await fetchPage(1, filters);
       if (!r.total) {
-        notify("没有待核验样本");
+        notify("当前筛选范围暂无样本");
         return;
       }
-      filter(f);
       turn(1);
       setResult(r);
-      go(1, r.items[0]);
+      const first = r.items[0];
+      go(first.mask_state === "confirmed" ? 2 : 1, first);
     } catch (e) {
       notify(String(e), true);
     }
@@ -632,9 +631,14 @@ function App() {
                       : "掩膜待核对"}
                 </span>
               ) : (
-                <span className={"status " + sample.review.status}>
-                  {labels[sample.review.status]}
-                </span>
+                (() => {
+                  const badge = sampleBadge(sample);
+                  return (
+                    <span className={"status " + badge.tone}>
+                      {badge.label}
+                    </span>
+                  );
+                })()
               )}
               {queue && index >= 0 && (
                 <div className="row">

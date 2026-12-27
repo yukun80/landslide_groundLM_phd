@@ -1,6 +1,6 @@
 # GeoHazard Studio V1.0 数据与接口
 
-[返回软件首页](../README.md) · [上一节 · 本地模型](local-models.md) · [下一节 · V2 验收](acceptance-report-v2.md)
+[返回软件首页](../README.md) · [上一节 · v5 文本管线](v5-pipeline.md) · [下一节 · V2 验收](acceptance-report-v2.md)
 
 ## 图内编号与稳定引用
 
@@ -60,7 +60,7 @@ backend/api 管理交互，backend/schemas 定义记录，backend/core 完成处
 - 当页保留传 keep_ids 和 page_key，采用传 ids，互斥且限本页。跨页 all_eligible 只取筛选内可采用项。保留写确认记录，不生成掩膜版本。POST /api/samples/{id}/withdraw-keep 按 version、最近操作和文件核对，撤回确认不撤销边界。
 - 按来源预检复用 /api/jobs/preview。POST /api/refinements/{token}/page 按分类、风险和暂跳名单返回顺序与当页凭据。原 GET /api/refinements/{token} 仍可分页取摘要。GET /api/refinements/{token}/{sid}/image 按需取缩略图或局部图。POST /api/refinements/{token}/summary 固定选择。POST /api/refinements/confirm 只接收这份汇总的凭据，逐图走原确认流程，成功明细与标注同次写入。撤销前匹配提交后的版本。
 - POST /api/samples/{id}/observations 只更新所选灾种的观测和编号图。相同结果重复核查不改记录。依据改变会保留旧答案和复核提示。refresh 和 draft 保留原文字能力。
-- [本地联合研判](local-models.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。批量研判按基础草稿、独立观察两阶段及综合四步保存。原图与灾种分别检查当前依据，跳过中途变化的记录。
+- [v5 批量研判](v5-pipeline.md)复用工作集、队列和审核版本。POST /api/jobs/preview 只读统计。POST /api/jobs 接受同一配方。原图与灾种分别检查当前依据，跳过中途变化的记录。
 - POST /api/samples/{sid}/refresh 可生成单例建议。POST /api/samples/{sid}/adopt 按版本显式采用。POST /api/samples/{sid}/recheck 需指定 version，只允许将过期的人工文字校对为当前修订稿。两者均不授予通过状态。GET /api/samples 支持 drafting 筛选。旧记录没有文字来源标记时按历史审核保守处理，不批量回写原库。
 - 单张和两种批量流程在请求前与落库前核对人工状态，写入时再比对版本。遇到人工保存、证据或来源变化，旧结果不能覆盖新内容。旧模型配方仍可查询，禁止新建、续跑和重试。
 - GET /api/knowledge 读取两库及报告。POST /api/export 支持 preview、benchmark_v1 和 benchmark_v2。旧 reviewed 请求走 v2 校验。每包保存 benchmark.json、benchmark.jsonl、rules.json、cases.json、leakage_audit.json、manifest.json 和相应视图文件。validity_sources 记录额外有效区引用。用 python -m scripts.verify_export 加压缩包路径可在原图可读时核对来源窗口、有效区与可用的物理统计。

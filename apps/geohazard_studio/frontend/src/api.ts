@@ -61,6 +61,8 @@ export type Sample = {
   };
   original_missing?: boolean;
   drafting?: string;
+  review_queue?: string;
+  policy_role?: string;
   assessment?: Finding & { proposal?: Finding };
   manual_text?: boolean;
   hazard_type: string;
@@ -101,6 +103,32 @@ export type Sample = {
   needs_review_priority: number;
   mask_quality_score: number;
   text_warning: string;
+  atomic_evidence?: {
+    schema_version?: string;
+    resolution_tier?: string;
+    policy_role?: string;
+    scene_hint?: string;
+    diagnostic_tags?: string[];
+    visual?: {
+      surface_cover: string;
+      tone_contrast: string;
+      plan_shape: string;
+      boundary_clarity: string;
+      micro_features: string[];
+      confusion_risk: string;
+      optical_visibility: string;
+      visual_summary: string;
+    } | null;
+  } | null;
+  gate_report?: {
+    passed?: boolean;
+    attempts?: number;
+    review_queue?: string;
+    hard_errors?: string[];
+    soft_flags?: string[];
+    diagnostic_tags?: string[];
+  } | null;
+  text_schema_version?: string;
   simulated: boolean;
   osm_status: string;
   provider: string;
@@ -127,12 +155,25 @@ export type Sample = {
   footprint: number[];
   window?: number[];
 };
+export type ProfileSummary = {
+  name: string;
+  label: string;
+  model: string;
+  base_url: string;
+  is_paid: boolean;
+  max_image_edge: number;
+  available: boolean;
+  is_default: boolean;
+};
 export type Settings = {
   cohort_api_version?: number;
   refinement_version?: number;
   assessment_version?: number;
-  managed_models?: boolean;
   interactive_limit?: number;
+  default_profile?: string;
+  profiles?: ProfileSummary[];
+  provider_labels?: Record<string, string>;
+  slot_enums?: Record<string, Record<string, string>>;
   cohorts: import("./Cohorts").Cohort[];
   hazards: Record<string, Hazard>;
   sources: import("./SourceImport").Directory[];
@@ -258,28 +299,59 @@ export function name(s: Sample) {
 export const fraction = (s: Sample) => (s.fraction * 100).toFixed(2) + "%";
 
 export const providers: Record<string, string> = {
-  local: "本地事实模板 · 不调用模型",
-  qwen: "本地 Qwen3.5-4B",
-  xiaomi: "本地 Xiaomi-Lens-0",
-  dual_local: "本地双模型联合研判",
-  deepseek_vision: "DeepSeek API · 上传图片与提示词",
+  local: "本地确定性模板 · 不调用视觉模型",
+  bailian_qwen4_max: "阿里云百炼 · qwen4-max（默认）",
+  dual_local: "历史本地双模型（已停用）",
+  qwen: "历史本地 Qwen（已停用）",
+  xiaomi: "历史本地 Xiaomi（已停用）",
+  deepseek_vision: "历史 DeepSeek（已停用）",
 };
+export function activeProviders(config: Settings): Record<string, string> {
+  return config.provider_labels || { local: providers.local };
+}
+export function providerLabel(config: Settings, key: string): string {
+  return config.provider_labels?.[key] || providers[key] || key;
+}
+export function isPaidProvider(config: Settings, key: string): boolean {
+  if (key === "local") return false;
+  const matched = config.profiles?.find((p) => p.name === key);
+  return matched ? matched.is_paid : true;
+}
 export const draftLabels: Record<string, string> = {
-  empty: "未起草",
-  running: "研判中",
-  template: "基础草稿",
-  ready: "模型草稿待核验",
-  disputed: "模型有分歧",
-  suggested: "有对照建议",
-  manual: "人工修订",
+  ready: "文本已就绪",
+  attention: "冲突 / 告警（需关注）",
+  manual: "已人工修订",
+  empty: "待生成",
   stale: "需更新",
-  verified: "已核验",
+  running: "生成中",
+  template: "基础模板",
+  disputed: "需重点关注",
+  suggested: "有对照建议",
+  verified: "专家已核验",
 };
+export function sampleBadge(s: Sample): { label: string; tone: string } {
+  if (s.review.status === "Rejected") return { label: "已剔除", tone: "Rejected" };
+  if (s.review.status === "Abstain") return { label: "已拒答", tone: "Abstain" };
+  if (s.stale) return { label: "需更新", tone: "warn" };
+  const queue = s.review_queue || s.gate_report?.review_queue || "";
+  if (queue === "gate_failed") return { label: "门禁拦截", tone: "Rejected" };
+  if (queue === "high_value_conflict") return { label: "隐蔽冲突", tone: "conflict" };
+  if (queue === "soft_flagged") return { label: "云影复核", tone: "warn" };
+  if (s.drafting === "manual" || s.manual_text) return { label: "已修订", tone: "manual" };
+  if (s.drafting === "verified" || s.review.status === "Approved")
+    return { label: "已核验", tone: "Approved" };
+  if (
+    s.drafting === "ready" ||
+    s.drafting === "template" ||
+    s.drafting === "disputed" ||
+    Boolean(s.review.answers?.T5)
+  )
+    return { label: "已就绪", tone: "ready" };
+  return { label: "待生成", tone: "pending" };
+}
 export function preferred(config: Settings) {
-  return config.assessment_version === 1 &&
-    (config.providers.dual_local || config.test_profile)
-    ? "dual_local"
-    : "local";
+  const def = config.default_profile || "bailian_qwen4_max";
+  return config.providers[def] || config.test_profile ? def : "local";
 }
 export const priorities = ["", "标注异常", "观测冲突", "文字预警", "常规抽检"];
 export function stale(s: Sample) {

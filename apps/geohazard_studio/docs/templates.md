@@ -15,14 +15,11 @@
 
 |环节|何时生效|
 |---|---|
-|local_visual_obs|本地视觉直出或双模型中的形态观察|
-|cloud_vlm_direct|经手动确认后由 DeepSeek 读取原图和编号图直出|
-|t1_t4_qa|各模型最终输出的前四项任务|
-|t5_report|各模型最终报告|
+|visual_slot_fill|v5 纯光学单图视觉槽位填写（仅填 8 个视觉槽位，不推断坡度/形变/距离）|
 
-- 旧模板中的 deepseek_synthesis 保留在历史配置中供追溯，当前任务不使用此环节。
+- 旧版四阶段模板与 `deepseek_synthesis` 已于 v5 退役，统一收敛为单阶段 `visual_slot_fill` + Python 确定性渲染（见[v5 文本标注管线](v5-pipeline.md)）。
 - 本地事实模板、已确认的负例与质量拒答使用确定性文字，不产生模型请求。其他模式按样本灾种选择模板。优先使用本灾种的修改，其次使用绑定组，最后使用通用引导。
-- 变量 hazard_name、modalities、atomic_facts、instance_summary、rag_rules 分别表示灾种名称、可用观测、客观事实、实例编号与已核实的适用规则。
+- 推荐模板变量为 `hazard_name`、`modalities`（v5 已将物理统计与 RAG 规则与 VLM 视觉填槽解耦，避免越权幻觉与规则哈希污染）。
 - 出厂模板在 backend/core/default_prompts.json。工作区仅保存 hazard_taxonomy.json 和 prompt_templates.json 中的字典与覆盖项。恢复默认会删除本环节的覆盖正文，回到默认组。旧审核保持原状。
 - 生成时记录 prompt_template_id、prompt_template_version、prompt_components 和 prompt_hash。多段组合以各段版本为准。样本库勾选“旧模板”定位受影响记录，重新生成后须复核。更改提示不证明模型理解正确，专家仍应核对每个结论。
 

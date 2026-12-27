@@ -18,6 +18,7 @@ import {
   Hazard,
   disposition,
   Sample,
+  sampleBadge,
   statuses,
   name,
   fraction,
@@ -83,15 +84,26 @@ export function SampleListPane({
   start: () => void;
 }) {
   const [choices, setChoices] = useState<{ page: Page; ids: string[] }>();
+  const [moreOpen, setMoreOpen] = useState(false);
   const selected = choices?.page === result ? choices.ids : [];
   const pick = (ids: string[]) => setChoices({ page: result, ids });
   const groups = result.source_groups || [];
   const cohort = cohorts.find((c) => c.cohort_id === filters.cohort_id);
   const { items, counts, page } = result,
     total = Object.values(result.sources).reduce((a, b) => a + b, 0),
-    passed = counts.passed,
-    percentage = counts.total ? Math.round((passed * 100) / counts.total) : 0;
+    ready = counts.ready ?? counts.passed ?? 0,
+    percentage = counts.total ? Math.round((ready * 100) / counts.total) : 0;
   const { q: search, source, status, layer, area, quality } = filters;
+  const advancedActive = [
+    status,
+    area,
+    quality,
+    filters.split,
+    filters.hazard,
+    filters.triage,
+    filters.old_template === "true" ? "1" : "",
+  ].filter(Boolean).length;
+  const showAdvanced = moreOpen || advancedActive > 0;
   const query = (v: string) => change("q", v),
     choose = (v: string) => change("source", v),
     filter = (v: string) => change("status", v),
@@ -118,7 +130,7 @@ export function SampleListPane({
           </select>
           <button className="auditStart" onClick={start}>
             <ListChecks />
-            开始核验
+            顺序浏览
           </button>
           <button title="刷新" onClick={reload}>
             <RefreshCw />
@@ -135,7 +147,8 @@ export function SampleListPane({
             掩膜确认 {cohort.mask_confirmed} / {cohort.mask_total}
           </b>
           <span>
-            已精修或确认 {cohort.mask_ready} 张 · 已有草稿 {cohort.drafted} 张
+            文本已就绪 {cohort.drafted} 张
+            {cohort.reviewed > 0 ? ` · 专家核验 ${cohort.reviewed} 张` : ""}
           </span>
           <button onClick={() => change("mask_filter", "pending")}>
             继续核对掩膜
@@ -151,27 +164,47 @@ export function SampleListPane({
       <div className="summary">
         <div className="progress">
           <div className="row">
-            <strong>审核进度</strong>
+            <strong>文本生产进度</strong>
             <b>{percentage}%</b>
           </div>
           <div className="track">
             <div style={{ width: percentage + "%" }} />
           </div>
           <small>
-            {passed} / {counts.total} 已核验
+            {ready} / {counts.total} 已就绪
+            {(counts.manual_edited ?? 0) > 0
+              ? ` · 人工修订 ${counts.manual_edited}`
+              : ""}
           </small>
         </div>
-        {[
-          ["待审核", counts.pending],
-          ["含多源观测", counts.multi],
-          ["含地理坐标", counts.geo],
-          ["标记难例", counts.hard],
-        ].map(([title, count]) => (
-          <div key={title}>
-            <small>{title}</small>
-            <h2>{count}</h2>
-          </div>
-        ))}
+        <div>
+          <small>掩膜已确认</small>
+          <h2>{counts.mask_confirmed ?? 0}</h2>
+        </div>
+        <button
+          type="button"
+          className={
+            "kpiBtn" + (filters.drafting === "attention" ? " active" : "")
+          }
+          title="点击一键筛选高价值隐蔽滑坡与云影软告警样本"
+          onClick={() =>
+            change(
+              "drafting",
+              filters.drafting === "attention" ? "" : "attention",
+            )
+          }
+        >
+          <small>需关注（冲突/告警）</small>
+          <h2>{counts.attention ?? 0}</h2>
+        </button>
+        <div>
+          <small>含多源观测</small>
+          <h2>{counts.multi ?? 0}</h2>
+        </div>
+        <div>
+          <small>含地理坐标</small>
+          <h2>{counts.geo ?? 0}</h2>
+        </div>
       </div>
       <div className="bar">
         <div className="tabs">
@@ -200,18 +233,6 @@ export function SampleListPane({
       <div className="filters">
         <SlidersHorizontal />
         <select
-          aria-label="审核状态"
-          value={status}
-          onChange={(e) => filter(e.target.value)}
-        >
-          <option value="">所有状态</option>
-          {statuses.map((k) => (
-            <option key={k} value={k}>
-              {labels[k]}
-            </option>
-          ))}
-        </select>
-        <select
           aria-label="模态"
           value={layer}
           onChange={(e) => setLayer(e.target.value)}
@@ -220,28 +241,6 @@ export function SampleListPane({
           {["RGB", "Before", "InSAR", "DEM", "SAR", "IR", "MS"].map((k) => (
             <option key={k}>{k}</option>
           ))}
-        </select>
-        <select
-          aria-label="面积"
-          value={area}
-          onChange={(e) => setArea(e.target.value)}
-        >
-          <option value="">标注占比</option>
-          <option value="0">空标注</option>
-          <option value="1">0 ~ 5%</option>
-          <option value="2">≥ 5%</option>
-        </select>
-        <select
-          aria-label="质量"
-          value={quality}
-          onChange={(e) => setQuality(e.target.value)}
-        >
-          <option value="">质量标记</option>
-          <option value="hard">难例</option>
-          <option value="warning">数据提示</option>
-          <option value="stale">内容过期</option>
-          <option value="risk">疑难优先</option>
-          <option value="pending">尚未核验</option>
         </select>
         <select
           aria-label="掩膜进度"
@@ -260,7 +259,7 @@ export function SampleListPane({
           value={filters.drafting}
           onChange={(e) => change("drafting", e.target.value)}
         >
-          <option value="">研判进度</option>
+          <option value="">文本状态</option>
           {Object.entries(draftLabels).map(([key, v]) => (
             <option value={key} key={key}>
               {v}
@@ -276,52 +275,98 @@ export function SampleListPane({
           <option value="mask">掩膜风险优先</option>
           <option value="created">入库顺序</option>
         </select>
-        <select
-          aria-label="数据划分"
-          value={filters.split}
-          onChange={(e) => change("split", e.target.value)}
+        <button
+          type="button"
+          className={showAdvanced ? "on" : ""}
+          onClick={() => setMoreOpen((v) => !v)}
         >
-          <option value="">所有划分</option>
-          {["train", "val", "test"].map((k) => (
-            <option key={k} value={k}>
-              {labels[k]}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="按灾种筛选"
-          value={filters.hazard}
-          onChange={(e) => change("hazard", e.target.value)}
-        >
-          <option value="">全部灾种</option>
-          {Object.values(hazards).map((h) => (
-            <option key={h.code} value={h.code}>
-              {h.name}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="按处置筛选"
-          value={filters.triage}
-          onChange={(e) => change("triage", e.target.value)}
-        >
-          <option value="">全部处置</option>
-          {Object.entries(disposition).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
-          ))}
-        </select>
-        <label className="inline">
-          <input
-            type="checkbox"
-            checked={filters.old_template === "true"}
-            onChange={(e) => change("old_template", String(e.target.checked))}
-          />
-          旧模板
-        </label>
+          {showAdvanced ? "收起筛选" : "更多筛选"}
+          {advancedActive > 0 ? ` (${advancedActive})` : ""}
+        </button>
         <small>共 {counts.total} 例</small>
       </div>
+      {showAdvanced && (
+        <div className="filters moreFilters">
+          <select
+            aria-label="审核状态"
+            value={status}
+            onChange={(e) => filter(e.target.value)}
+          >
+            <option value="">审核状态（全部）</option>
+            {statuses.map((k) => (
+              <option key={k} value={k}>
+                {labels[k]}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="面积"
+            value={area}
+            onChange={(e) => setArea(e.target.value)}
+          >
+            <option value="">标注占比</option>
+            <option value="0">空标注</option>
+            <option value="1">0 ~ 5%</option>
+            <option value="2">≥ 5%</option>
+          </select>
+          <select
+            aria-label="质量"
+            value={quality}
+            onChange={(e) => setQuality(e.target.value)}
+          >
+            <option value="">质量标记</option>
+            <option value="hard">难例</option>
+            <option value="warning">数据提示</option>
+            <option value="stale">内容过期</option>
+            <option value="risk">疑难优先</option>
+            <option value="pending">尚未专家核验</option>
+          </select>
+          <select
+            aria-label="数据划分"
+            value={filters.split}
+            onChange={(e) => change("split", e.target.value)}
+          >
+            <option value="">所有划分</option>
+            {["train", "val", "test"].map((k) => (
+              <option key={k} value={k}>
+                {labels[k]}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="按灾种筛选"
+            value={filters.hazard}
+            onChange={(e) => change("hazard", e.target.value)}
+          >
+            <option value="">全部灾种</option>
+            {Object.values(hazards).map((h) => (
+              <option key={h.code} value={h.code}>
+                {h.name}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="按处置筛选"
+            value={filters.triage}
+            onChange={(e) => change("triage", e.target.value)}
+          >
+            <option value="">全部处置</option>
+            {Object.entries(disposition).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <label className="inline">
+            <input
+              type="checkbox"
+              checked={filters.old_template === "true"}
+              onChange={(e) => change("old_template", String(e.target.checked))}
+            />
+            旧模板
+          </label>
+        </div>
+      )}
       <div className="reviewBar">
         <Paging
           page={page}
@@ -382,9 +427,14 @@ export function SampleListPane({
                     影像无对比度 · 待核验
                   </span>
                 )}
-                <span className={"status " + s.review.status}>
-                  {labels[s.review.status]}
-                </span>
+                {(() => {
+                  const badge = sampleBadge(s);
+                  return (
+                    <span className={"status " + badge.tone}>
+                      {badge.label}
+                    </span>
+                  );
+                })()}
                 <div className="dims">
                   {s.width} × {s.height}
                 </div>

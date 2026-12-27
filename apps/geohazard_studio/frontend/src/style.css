@@ -226,9 +226,37 @@ p {
   border-radius: 14px;
   padding: 19px 4px;
 }
-.summary > div {
+.summary > div,
+.summary > button.kpiBtn {
   padding: 0 26px;
   border-left: 1px solid var(--line);
+}
+.summary > button.kpiBtn {
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  display: block;
+  cursor: pointer;
+}
+.summary > button.kpiBtn:hover {
+  background: #f5f9fc;
+}
+.summary > button.kpiBtn.active {
+  background: #eef6ff;
+}
+.summary > button.kpiBtn.active h2 {
+  color: var(--primary);
+}
+.moreFilters {
+  margin-top: -6px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  flex-wrap: wrap;
 }
 .summary .progress {
   border-left: 0;
@@ -358,9 +386,86 @@ button.on {
   background: #fce2df;
   color: #a33226;
 }
-.status.Edit {
+.status.Edit,
+.status.manual {
   background: #e0edff;
   color: #245a91;
+}
+.status.ready {
+  background: #e6f6ec;
+  color: #166534;
+}
+.status.conflict {
+  background: #dbeafe;
+  color: #1e40af;
+}
+.status.warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+.status.pending {
+  background: #f1f5f9;
+  color: #475569;
+}
+.v5ReportBody {
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v5ReportBody p {
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.slotChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.slotChips span {
+  background: #f1f5f9;
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.slotChips b {
+  color: var(--muted);
+  font-weight: 500;
+}
+.editModeBar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.compactDetails > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.compactBody {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.taskPreview {
+  padding: 8px 10px;
+  background: #f8fafc;
+  border-radius: 8px;
+}
+.taskPreview p {
+  color: var(--ink);
+  font-size: 12px;
+  margin-top: 2px;
 }
 .dims {
   right: 10px;

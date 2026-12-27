@@ -12,8 +12,203 @@ from rasterio.features import rasterize
 from rasterio.warp import Resampling, reproject, transform_bounds
 from rasterio.windows import Window
 
-from backend.schemas import Instance, SampleRecord
+from backend.schemas import CalibrationMode, Instance, SampleRecord
 from backend.settings import WORK, digest, write_bytes
+
+# 基于全量 1,400 张 mm-dataset 背景 MAD 实测（p50=0.00325, p10=0.0000）设定的经验底噪下限。
+INSAR_FLOAT_MAD_FLOOR: float = 0.003
+INSAR_FLOAT_DELTA_MODERATE: float = 0.005
+INSAR_FLOAT_DELTA_SIGNIFICANT: float = 0.010
+
+
+def infer_calibration_mode(
+    sample: SampleRecord, layer: str
+) -> CalibrationMode:
+    """根据图层元数据、dtype 与单位状态推导定标模式（兼容旧库记录）。"""
+    if layer not in sample.available_modalities or layer not in sample.layers:
+        return "none"
+    else:
+        pass
+    info = sample.layers[layer]
+    explicit = info.get("calibration_mode")
+    if explicit in (
+        "none",
+        "display_only",
+        "relative_stretched",
+        "uncalibrated_signed_float",
+        "calibrated_physical",
+    ):
+        return explicit
+    else:
+        pass
+    quantitative = bool(info.get("is_quantitative"))
+    unit = info.get("unit")
+    if layer == "DEM":
+        if quantitative and sample.crs:
+            return "calibrated_physical"
+        elif quantitative:
+            return "uncalibrated_signed_float"
+        else:
+            return "display_only"
+    elif layer == "InSAR":
+        if quantitative and unit in ("mm/yr", "m/yr"):
+            return "calibrated_physical"
+        elif quantitative:
+            layer_stats = info.get("stats") or {}
+            min_val = layer_stats.get("min")
+            max_val = layer_stats.get("max")
+            if isinstance(min_val, (int, float)) and min_val < 0:
+                return "uncalibrated_signed_float"
+            elif (
+                isinstance(min_val, (int, float))
+                and isinstance(max_val, (int, float))
+                and 0.0 <= min_val
+                and max_val <= 1.0
+            ):
+                return "relative_stretched"
+            else:
+                return "uncalibrated_signed_float"
+        else:
+            return "display_only"
+    else:
+        return "display_only"
+
+
+def compute_insar_contrast(
+    values: np.ndarray,
+    usable: np.ndarray,
+    target_mask: np.ndarray,
+    all_hazard_mask: np.ndarray,
+    calibration_mode: CalibrationMode,
+    unit: str | None = None,
+) -> dict[str, object]:
+    """计算符号对称、带经验底噪门槛与局部高分位检测的掩膜-环带形变对比度。"""
+    valid_in = usable & target_mask & np.isfinite(values)
+    inside_vals = values[valid_in].astype(np.float64)
+    if inside_vals.size == 0:
+        return {
+            "contrast_level": "insufficient_background",
+            "relative_sign": "neutral",
+            "anomaly_trigger": "none",
+            "contrast_reference": "none",
+            "ring_valid_px": 0,
+            "bg_valid_px": 0,
+        }
+    else:
+        pass
+    height, width = values.shape[:2]
+    mask_u8 = target_mask.astype(np.uint8)
+    r_in = 2
+    r_out = max(6, round(0.12 * min(height, width)))
+    k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_in + 1, 2 * r_in + 1))
+    k_out = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * r_out + 1, 2 * r_out + 1)
+    )
+    dilated_in = cv2.dilate(mask_u8, k_in) > 0
+    dilated_out = cv2.dilate(mask_u8, k_out) > 0
+    excluded = all_hazard_mask | target_mask
+    ring_valid = dilated_out & (~dilated_in) & usable & (~excluded) & np.isfinite(values)
+    ring_px = int(ring_valid.sum())
+    mask_fraction = float(valid_in.sum() / max(1, int(usable.sum())))
+    min_ring_px = max(100, int(0.5 * inside_vals.size))
+    if ring_px >= min_ring_px and mask_fraction <= 0.35:
+        bg_mask = ring_valid
+        reference = "ring_buffer"
+    else:
+        bg_mask = usable & (~excluded) & np.isfinite(values)
+        reference = "full_background"
+    bg_vals = values[bg_mask].astype(np.float64)
+    bg_px = int(bg_vals.size)
+    if bg_px < 50:
+        return {
+            "contrast_level": "insufficient_background",
+            "relative_sign": "neutral",
+            "anomaly_trigger": "none",
+            "contrast_reference": "insufficient_bg",
+            "ring_valid_px": ring_px,
+            "bg_valid_px": bg_px,
+        }
+    else:
+        pass
+    median_in = float(np.median(inside_vals))
+    median_bg = float(np.median(bg_vals))
+    mad_bg = float(1.4826 * np.median(np.abs(bg_vals - median_bg)))
+    if calibration_mode == "calibrated_physical" and unit == "mm/yr":
+        mad_floor = 3.0
+        delta_mod = 5.0
+        delta_sig = 10.0
+    elif calibration_mode == "relative_stretched":
+        mad_floor = 0.03
+        delta_mod = 0.05
+        delta_sig = 0.10
+    else:
+        mad_floor = INSAR_FLOAT_MAD_FLOOR
+        delta_mod = INSAR_FLOAT_DELTA_MODERATE
+        delta_sig = INSAR_FLOAT_DELTA_SIGNIFICANT
+    effective_scale = max(mad_bg, mad_floor)
+    delta_median = median_in - median_bg
+    robust_zscore = delta_median / effective_scale
+    signed_deltas = inside_vals - median_bg
+    abs_deltas = np.abs(signed_deltas)
+    p85_abs_delta = float(np.percentile(abs_deltas, 85))
+    p90_abs_delta = float(np.percentile(abs_deltas, 90))
+    q10_delta = float(np.percentile(signed_deltas, 10))
+    q90_delta = float(np.percentile(signed_deltas, 90))
+    dominant_tail_delta = q90_delta if abs(q90_delta) >= abs(q10_delta) else q10_delta
+    p90_zscore = p90_abs_delta / effective_scale
+    if abs(delta_median) >= delta_mod:
+        dominant_sign = -1.0 if delta_median < 0 else 1.0
+    else:
+        dominant_sign = -1.0 if dominant_tail_delta < 0 else 1.0
+    coherent_sign_ratio = float(
+        np.mean((signed_deltas * dominant_sign) >= effective_scale)
+    )
+    global_sig = abs(delta_median) >= delta_sig and abs(robust_zscore) >= 2.0
+    local_sig = (
+        p90_abs_delta >= delta_sig * 1.5
+        and p90_zscore >= 3.0
+        and coherent_sign_ratio >= 0.30
+    )
+    global_mod = abs(delta_median) >= delta_mod and abs(robust_zscore) >= 1.2
+    local_mod = (
+        p90_abs_delta >= delta_sig
+        and p90_zscore >= 2.0
+        and coherent_sign_ratio >= 0.25
+    )
+    if global_sig or local_sig:
+        contrast_level = "significant_anomaly"
+        trigger = "global_median" if global_sig else "local_high_percentile"
+        sign_ref = delta_median if global_sig else dominant_tail_delta
+        relative_sign = "negative" if sign_ref < 0 else "positive"
+    elif global_mod or local_mod:
+        contrast_level = "moderate_anomaly"
+        trigger = "global_median" if global_mod else "local_high_percentile"
+        sign_ref = delta_median if global_mod else dominant_tail_delta
+        relative_sign = "negative" if sign_ref < 0 else "positive"
+    else:
+        contrast_level = "no_significant_difference"
+        trigger = "none"
+        relative_sign = "neutral"
+    return {
+        "contrast_level": contrast_level,
+        "relative_sign": relative_sign,
+        "anomaly_trigger": trigger,
+        "contrast_reference": reference,
+        "ring_valid_px": ring_px,
+        "bg_valid_px": bg_px,
+        "median_in": median_in,
+        "median_bg": median_bg,
+        "mad_bg": mad_bg,
+        "effective_scale": effective_scale,
+        "abs_delta_floor_moderate": delta_mod,
+        "abs_delta_floor_significant": delta_sig,
+        "delta_median": delta_median,
+        "robust_zscore": robust_zscore,
+        "p85_abs_delta": p85_abs_delta,
+        "p90_abs_delta": p90_abs_delta,
+        "p90_zscore": p90_zscore,
+        "coherent_sign_ratio": coherent_sign_ratio,
+    }
 
 
 def png(pixels: np.ndarray) -> bytes:
@@ -252,6 +447,10 @@ def describe(sample: SampleRecord) -> None:
         sample.layers[m] = info
         if valid.any():
             sample.available_modalities.append(m)
+            if m in ("DEM", "InSAR"):
+                info["calibration_mode"] = infer_calibration_mode(sample, m)
+            else:
+                pass
         else:
             sample.warnings.append(f"{m} 无有效观测")
     if not observed(sample).any():

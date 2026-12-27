@@ -4,6 +4,8 @@ import {
   api,
   disposition,
   flagNames,
+  isPaidProvider,
+  providerLabel,
   Candidate,
   EditAction,
   Notify,
@@ -222,11 +224,14 @@ export function Desk(props: DeskProps) {
       notify("已核验，请先保存为修订中", true);
       return;
     }
+    const paid = isPaidProvider(config, provider);
     if (
       !simulate &&
-      provider === "deepseek_vision" &&
+      paid &&
       !confirm(
-        "将向 DeepSeek 发送本张光学图、编号及辅助图层、提示词和观测事实，按量计费。确认发送？",
+        "将向 " +
+          providerLabel(config, provider) +
+          " 发送本张纯光学轮廓图与视觉填槽提示词，按配置计费。确认发送？",
       )
     )
       return;
@@ -239,11 +244,11 @@ export function Desk(props: DeskProps) {
             "&version=" +
             s.version +
             "&provider=" +
-            provider +
+            encodeURIComponent(provider) +
             "&simulate=" +
             simulate +
             "&confirm_upload=" +
-            (provider === "deepseek_vision"),
+            paid,
           "POST",
         );
         mark(false);

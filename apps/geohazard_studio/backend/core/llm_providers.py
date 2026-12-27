@@ -1,119 +1,113 @@
-import base64
+"""v5 文本标注生成引擎：纯光学受限视觉填槽 + 4-Gate 硬校验重试 + 确定性双轨渲染。"""
+
 import json
 import os
 import re
-from typing import get_args
 
 from backend.core import numbering
 from backend.core import prompt_templates as prompts
-from backend.core import rag_workshop as rag
+from backend.core import provider_profiles as profiles
+from backend.core import quality_gates as gates
+from backend.core import text_renderer as renderer
+from backend.core.evidence_schema import (
+    SCHEMA_VERSION,
+    AtomicEvidence,
+    build_visual_slot_prompt,
+)
 from backend.core.hazard_taxonomy import require
-from backend.core.model_requests import request_json
-from backend.core.raster_engine import optical, png
-from backend.core.som_renderer import panel
-from backend.schemas import AtomicFacts, DraftProvider, SampleRecord, VisionProvider
+from backend.core.model_requests import OpenAICompatibleClient
+from backend.core.som_renderer import clean_optical_overlay, panel
+from backend.schemas import AtomicFacts, SampleRecord
+from backend.settings import digest
 
-TASKS = ["T1", "T2", "T3", "T4", "T5"]
+TASKS: list[str] = ["T1", "T2", "T3", "T4", "T5"]
+MAX_GATE_RETRIES: int = 2
 
 
-def require_provider(provider):
-    if provider not in get_args(DraftProvider):
+def require_provider(provider: str) -> None:
+    if not profiles.is_valid_draft_provider(provider):
         raise ValueError(
-            "所选模型已停用或不支持，请改用本地模型或手动选择 DeepSeek 看图"
+            f"模型通道 {provider} 已停用或未配置，请改用 local 或已配置的 OpenAI-Compatible 配置"
         )
+    else:
+        pass
 
 
 def validate_answers(
-    answers: dict[str, str], modalities: list[str], physical: dict
+    answers: dict[str, str],
+    modalities: list[str],
+    physical: dict[str, dict],
+    calibration_modes: dict[str, str] | None = None,
 ) -> None:
+    """保持与既有评测及导出契约一致的物理红线硬拦截。"""
+    insar_mode = (calibration_modes or {}).get("InSAR", "none")
     for text in answers.values():
+        if not text:
+            continue
+        else:
+            pass
         normalized = re.sub(r"\s+", "", text.lower())
-        if re.search(
-            r"[-+]?\d+(?:\.\d+)?(?:mm|毫米|米|m)(?:/|每)(?:年|yr|a|year)|(?:年速率|形变速率|沉降速率).{0,6}\d",
-            normalized,
+        if insar_mode != "calibrated_physical" and gates.ANNUAL_RATE_RE.search(
+            normalized
         ):
-            raise ValueError("报告禁止写入未经审核的年形变速率")
+            raise ValueError("报告禁止写入未经标定的年形变速率")
+        else:
+            pass
         if (
             "DEM" not in modalities
             or not physical.get("DEM", {}).get("slope_deg", {}).get("count")
-        ) and re.search(
-            r"(坡度|坡角|高差|海拔|(?<![a-z_])slope).{0,10}\d|\d+(\.\d+)?[°度]",
-            normalized,
-        ):
+        ) and gates.QUANT_SLOPE_RE.search(normalized):
             raise ValueError("缺少可靠地形证据，不能给出精确坡度或高差")
+        else:
+            pass
         lacks_motion = "InSAR" not in modalities or not physical.get("InSAR", {}).get(
             "count"
         )
-        if lacks_motion and re.search(
-            r"(存在|显示|发现|可见|显著|明显|持续|活跃|无|未见|未发现).{0,4}(形变|沉降|抬升|位移)|(形变|沉降|抬升|位移|insar).{0,6}(明显|活跃|显著|稳定|异常|加速|[0-9])",
-            normalized,
-        ):
+        if lacks_motion and gates.INSAR_CLAIM_RE.search(normalized):
             raise ValueError("缺少有效 InSAR，不能判断形变活动性")
+        else:
+            pass
 
 
 def questions(
-    modalities: list[str], physical: dict, hazard_name: str = "滑坡"
-) -> list[dict]:
-    missing = []
-    for layer, question in (
-        ("InSAR", "能否判定滑坡形变活动性和年速率？"),
-        ("DEM", "滑坡体精确坡度是多少？"),
-    ):
-        if layer not in modalities:
-            missing.append(
-                {
-                    "question": question.replace("滑坡", hazard_name),
-                    "answer": f"缺少 {layer} 观测，无法可靠回答。",
-                    "abstention_type": "modality_overreach",
-                }
-            )
-        elif not physical.get(layer, {}).get("count"):
-            missing.append(
-                {
-                    "question": question.replace("滑坡", hazard_name),
-                    "answer": f"{layer} 缺少有效观测，无法判定。",
-                    "abstention_type": "quality_occlusion",
-                }
-            )
-    return missing
-
-
-def template(f: AtomicFacts, hazard_name: str = "滑坡") -> dict[str, str]:
-    physical = f.physical
-    detail = []
-    if physical.get("DEM", {}).get("slope_deg", {}).get("count"):
-        detail.append(f"掩码内平均坡度 {physical['DEM']['slope_deg']['mean']:.2f}°")
-    if physical.get("InSAR", {}).get("count"):
-        detail.append("形变图有有效观测，活动性待核验")
-    refusal = " ".join(
-        row["answer"] for row in questions(f.available_modalities, physical)
-    )
-    if physical.get("InSAR", {}).get("count") and not physical["InSAR"].get("unit"):
-        refusal += " 形变单位未标定，无法给出年速率。"
-    road = f.geo.get("relationships", {}).get("road")
-    exposure = f"距最近道路 {road['distance_m']:.1f} 米" if road else "道路距离未核实"
-    judgement = (
-        "有标注区域，请核实是否为滑坡。"
-        if f.mask_pixels
-        else "未标出滑坡，需核对混淆地物。"
-    )
-    if f.quality_flags:
-        judgement = "光学影像缺少可辨信息，无法可靠判别。"
-    answers = {
-        "T1": judgement,
-        "T2": f"当前标注 {len(f.instances)} 个连通区域，共 {f.mask_pixels} 个有效像素。",
-        "T3": "分割距道路 100 米以内的已标注滑坡。"
-        if road
-        else "缺少道路关系证据，暂不生成道路条件。",
-        "T4": "，".join(detail + [exposure]) + "。" + refusal,
-        "T5": f"形态特征｜见编号轮廓，待核验。\n物理证据｜{'，'.join(detail) or '不足'}。\n周边环境｜{exposure}。\n调查建议｜复核边界与现场记录。\n证据位置｜{f.sample_id} 第 {f.revision} 版，规范条款待人工核对。",
+    modalities: list[str],
+    physical: dict[str, dict],
+    hazard_name: str = "滑坡",
+    calibration_modes: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    inferred = calibration_modes or {
+        "DEM": "calibrated_physical"
+        if physical.get("DEM", {}).get("slope_deg", {}).get("count")
+        else ("none" if "DEM" not in modalities else "uncalibrated_signed_float"),
+        "InSAR": "calibrated_physical"
+        if physical.get("InSAR", {}).get("unit") in ("mm/yr", "m/yr")
+        else ("none" if "InSAR" not in modalities else "uncalibrated_signed_float"),
     }
-    return {k: v.replace("滑坡", hazard_name) for k, v in answers.items()}
+    return renderer.refusal_tests(modalities, inferred, physical, hazard_name)
+
+
+def template(
+    f: AtomicFacts,
+    hazard_name: str = "滑坡",
+    triage_status: str = "active",
+) -> dict[str, str]:
+    """零 VLM 调用时的确定性洁净三段式模板（无工程审计日志、无像素计数）。"""
+    rendered = renderer.render_v5(
+        facts=f,
+        evidence=None,
+        hazard_name=hazard_name,
+        triage_status=triage_status,
+    )
+    return dict(rendered["answers"])
 
 
 def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
-    validate_answers(answers, f.available_modalities, f.physical)
+    validate_answers(answers, f.available_modalities, f.physical, f.calibration_modes)
     for text in answers.values():
+        if not text:
+            continue
+        else:
+            pass
         for layer, word in (
             ("road", "道路|公路"),
             ("water", "水系|河流"),
@@ -121,149 +115,83 @@ def check_grounding(answers: dict[str, str], f: AtomicFacts) -> None:
             ("facility", "设施"),
         ):
             if layer not in f.geo.get("relationships", {}) and re.search(
-                rf"(?:距|附近|存在|周边有|未见|没有).{{0,5}}(?:{word})|(?:{word}).{{0,6}}(?:\d+\s*米|受威胁|相交)",
+                rf"(?:距|最近).{{0,5}}(?:{word}).{{0,6}}\d+|(?:{word}).{{0,6}}(?:\d+\s*米|受威胁|相交)",
                 text,
             ):
-                raise ValueError("缺少地图证据，禁止编造设施及距离")
+                raise ValueError("缺少地图证据，禁止编造设施定量距离或威胁")
+            else:
+                pass
         if f.geo.get("status") == "geo_context_unavailable" and re.search(
             r"(经度|纬度|东经|北纬|经纬度).{0,8}\d", text
         ):
             raise ValueError("缺少地理坐标")
+        else:
+            pass
         numbering.check_references(text, {o["id"] for o in f.instances})
 
 
-def deepseek_model() -> tuple[str, str]:
-    name = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"
-    return name, os.getenv("DEEPSEEK_THINKING") or "disabled"
-
-
-def call_model(
-    kind: str,
-    prompt: str,
-    image: str,
-    simulated: bool,
-    job: str,
-    maximum: int,
-    context: str,
-    extra_images: tuple[str, ...] = (),
-) -> tuple[dict, str, bool]:
-    if kind not in get_args(VisionProvider):
-        raise ValueError("该模型接口已停用或不支持")
-    headers = {}
-    if kind == "xiaomi":
-        url = os.getenv("XIAOMI_LENS_URL", "")
-        body = {"prompt": prompt, "image_base64": image}
-        if extra_images:
-            body["additional_images"] = list(extra_images)
-    else:
-        prefix = "QWEN" if kind == "qwen" else "DEEPSEEK"
-        url = (
-            os.getenv(prefix + "_BASE_URL")
-            or ("https://api.deepseek.com" if prefix == "DEEPSEEK" else "")
-        ).rstrip("/") + "/chat/completions"
-        name = os.getenv(prefix + "_MODEL") or ("Qwen3.5-4B" if kind == "qwen" else "")
-        token = os.getenv(prefix + "_API_KEY")
-        if token:
-            headers["Authorization"] = "Bearer " + token
-        if kind == "deepseek_vision":
-            name, thinking = deepseek_model()
-            if not simulated and (not token or name != "deepseek-flash"):
-                raise ValueError("请配置支持看图的 deepseek-flash 和密钥")
-        if not name and not simulated:
-            raise ValueError("请设置模型名称")
-        body = {
-            "model": name,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        *[
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": "data:image/png;base64," + v},
-                            }
-                            for v in (image, *extra_images)
-                            if v
-                        ],
-                    ],
-                }
-            ],
-        }
-        if kind == "deepseek_vision":
-            body.update(
-                thinking={"type": thinking}, response_format={"type": "json_object"}
-            )
-    response, key, cached = request_json(
-        kind, url, body, headers, simulated, job, maximum, context
-    )
-    try:
-        if kind == "xiaomi":
-            content = response.get("answers", response.get("text", response))
-        else:
-            content = response["choices"][0]["message"]["content"]
-        if isinstance(content, str):
-            fence = chr(96) * 3
-            content = json.loads(
-                content.strip()
-                .removeprefix(fence + "json")
-                .removeprefix(fence)
-                .removesuffix(fence)
-                .strip()
-            )
-        if not isinstance(content, dict):
-            raise TypeError
-        return content, key, cached
-    except (IndexError, KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"{kind} 响应无法解析，已保留原始记录") from exc
-
-
-def model_recipe(provider: str) -> dict:
-    result = {"provider": provider}
-    if provider == "dual_local":
-        result.update(vision=["Xiaomi-Lens-0", "Qwen3.5-4B"], synthesis="Qwen3.5-4B")
-    elif provider == "deepseek_vision":
-        result["vision"], result["thinking"] = deepseek_model()
-    elif provider == "qwen":
-        result["vision"] = os.getenv("QWEN_MODEL") or "Qwen3.5-4B"
-    elif provider == "xiaomi":
-        result["vision"] = os.getenv("XIAOMI_MODEL") or "Xiaomi-Lens-0"
-    return result
-
-
-def optical_image(sample):
-    return base64.b64encode(png(optical(sample))).decode()
-
-
-def evidence(sample, f, rule_ids=None):
+def evidence(
+    sample: SampleRecord, f: AtomicFacts, rule_ids: list[str] | None = None
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """保留只读事实摘要接口供编号与历史脚本检查（不绑定 RAG 规则）。"""
+    del rule_ids
     name = require(sample.hazard_type)["name"]
-    selected = [
-        r
-        for r in rag.load("rules")
-        if r.get("route_reviewed")
-        and (not r.get("hazard_types") or sample.hazard_type in r["hazard_types"])
-        and set(r["required_modalities"]) <= set(f.available_modalities)
-        and (rule_ids is None or r["rule_id"] in rule_ids)
-    ]
-    selected = sorted(selected, key=lambda r: r["rule_id"])[:12]
-    if rule_ids and set(rule_ids) - {r["rule_id"] for r in selected}:
-        raise ValueError("所选规则尚未核验、超出 12 条或与实际观测不匹配")
-    info = {
+    info: dict[str, object] = {
         "ids": [o["id"] for o in f.instances],
         "mask_pixels": f.mask_pixels,
         "modalities": f.available_modalities,
         "physical": f.physical,
         "geo": f.geo.get("relationships", {}),
         "refusals": [
-            row["answer"] for row in questions(f.available_modalities, f.physical)
+            row["answer"]
+            for row in questions(
+                f.available_modalities, f.physical, name, f.calibration_modes
+            )
         ],
-        "rules": [
-            rag.usable_rule(r, sample.hazard_type, f.available_modalities)
-            for r in selected
-        ],
+        "rules": [],
+        "hazard_name": name,
     }
-    info["hazard_name"] = name
-    return info, selected
+    return info, []
+
+
+def model_recipe(provider: str) -> dict[str, object]:
+    if provider == "local":
+        return {"provider": "local", "schema_version": SCHEMA_VERSION}
+    else:
+        cfg = profiles.get_profile(provider)
+        return {
+            "provider": cfg.name,
+            "model": cfg.model,
+            "base_url": cfg.base_url,
+            "max_image_edge": cfg.max_image_edge,
+            "temperature": cfg.temperature,
+            "extra_body": cfg.extra_body,
+            "schema_version": SCHEMA_VERSION,
+        }
+
+
+def call_profile_json(
+    provider: str,
+    prompt: str,
+    image_bytes_list: list[bytes],
+    *,
+    simulated: bool,
+    job: str = "",
+    maximum: int = 0,
+    context: str = "",
+    schema_version: str = SCHEMA_VERSION,
+) -> tuple[dict[str, object], str, bool, dict[str, int]]:
+    client = OpenAICompatibleClient(provider)
+    return client.call_json(
+        prompt,
+        image_bytes_list,
+        prompt_hash=digest(prompt),
+        schema_version=schema_version,
+        simulated=simulated,
+        job=job,
+        maximum=maximum,
+        context=context,
+    )
 
 
 def draft(
@@ -274,66 +202,202 @@ def draft(
     job: str = "",
     maximum: int | None = None,
     rule_ids: list[str] | None = None,
-) -> dict:
+) -> dict[str, object]:
+    del rule_ids  # v5 彻底解耦 RAG 切片与监督事实生成
     require_provider(provider)
-    name = require(sample.hazard_type)["name"]
+    hazard_name = require(sample.hazard_type)["name"]
+    res_tier = str(f.spatial.get("resolution_tier") or "high_res")
+    policy_role = str(f.spatial.get("policy_role") or "dev_and_train")
     if provider == "local" or sample.triage_status in {
         "valid_negative",
         "abstain_quality",
     }:
-        answers = template(f, name)
-        if sample.triage_status == "valid_negative":
-            answers.update(T1=f"经人工分流，未发现{name}目标。", T3="无正例分割目标。")
-        if sample.triage_status == "abstain_quality":
-            answers = {k: "图像质量不足，无法可靠判断。" for k in TASKS}
+        scene_hint = (
+            "negative_confusion"
+            if sample.triage_status == "valid_negative"
+            else (
+                "evidence_insufficient"
+                if sample.triage_status == "abstain_quality"
+                else "regular"
+            )
+        )
+        atomic_ev = AtomicEvidence(
+            schema_version=SCHEMA_VERSION,
+            hazard_type=sample.hazard_type,
+            resolution_tier=res_tier,
+            policy_role=policy_role,
+            visual=None,
+            scene_hint=scene_hint,
+            diagnostic_tags=[],
+        )
+        rendered = renderer.render_v5(
+            facts=f,
+            evidence=atomic_ev,
+            hazard_name=hazard_name,
+            triage_status=sample.triage_status,
+        )
+        answers = dict(rendered["answers"])
+        gate_report = gates.evaluate_gate4(None, f, [], 0)
         return {
             **prompts.provenance(
-                {"facts": 1}, [sample.unit_id, f.model_dump_json(), json.dumps(answers)]
+                {"facts": 1},
+                [sample.unit_id, SCHEMA_VERSION, f.model_dump_json(), json.dumps(answers)],
             ),
             "answers": answers,
+            "report_3layer": rendered["report_3layer"],
+            "t3_applicable": rendered["t3_applicable"],
+            "atomic_evidence": atomic_ev.model_dump(),
+            "gate_report": gate_report,
+            "schema_version": SCHEMA_VERSION,
             "provider": "local",
             "mode": "template",
             "cached": False,
-            "notice": "本地事实模板，未经模型生成或人工审核",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "rules": {},
+            "notice": "本地确定性模板（未调用视觉模型）",
         }
+    else:
+        pass
+
     if maximum is None:
         maximum = int(os.getenv("STUDIO_INTERACTIVE_LIMIT") or 0)
-    image = base64.b64encode(panel(sample)).decode()
-    info, selected = evidence(sample, f, rule_ids)
-    cloud = provider == "deepseek_vision"
-    phase = "cloud_vlm_direct" if cloud else "local_visual_obs"
-    prompt, components = prompts.compose(sample.hazard_type, phase, info)
-    image_args = ()
-    if cloud:
-        prompt = "第一张为原始光学图，第二张为编号及可用辅助图层。" + prompt
-        image_args = (image,)
-        image = optical_image(sample)
-    result, key, cached = call_model(
-        provider,
-        prompt,
-        image,
-        simulated,
-        job,
-        maximum,
-        sample.mask_revision_hash,
-        image_args,
+    else:
+        pass
+    cfg = profiles.get_profile(provider)
+    guide, components = prompts.visual_guide(
+        sample.hazard_type, {"ids": [o["id"] for o in f.instances]}
     )
-    if set(result) != set(TASKS) or not all(
-        isinstance(result.get(k), str) and result[k].strip() for k in TASKS
-    ):
-        raise ValueError("响应缺少 T1～T5 文本，已保留原始记录")
-    answers = {k: result[k] for k in TASKS}
-    for refusal in info["refusals"]:
-        if refusal not in answers["T4"]:
-            answers["T4"] += " " + refusal
-    check_grounding(answers, f)
+    overlay_bytes = clean_optical_overlay(sample)
+    instance_count = int(f.spatial.get("instance_count", len(f.instances)))
+    primary_grid = str(f.spatial.get("primary_grid_position") or "中心")
+    area_grade_label = str(f.spatial.get("area_grade_label") or "局部范围")
+
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    retry_feedback = ""
+    last_errors: list[str] = []
+    last_key = ""
+    any_cached = False
+    prompts_used: list[str] = []
+
+    for attempt in range(1, MAX_GATE_RETRIES + 2):
+        prompt = build_visual_slot_prompt(
+            hazard_name=hazard_name,
+            resolution_tier=res_tier,
+            instance_count=instance_count,
+            primary_grid=primary_grid,
+            area_grade_label=area_grade_label,
+            business_guide=guide,
+            retry_feedback=retry_feedback,
+        )
+        prompts_used.append(prompt)
+        raw_visual, key, cached, usage = call_profile_json(
+            cfg.name,
+            prompt,
+            [overlay_bytes],
+            simulated=simulated,
+            job=job,
+            maximum=maximum,
+            context=f"{sample.mask_revision_hash}:a{attempt}",
+            schema_version=SCHEMA_VERSION,
+        )
+        last_key = key
+        any_cached = any_cached or cached
+        for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            total_usage[token_field] += int(usage.get(token_field, 0))
+        visual, vlm_errors = gates.validate_vlm_visual(raw_visual, res_tier)
+        if vlm_errors or visual is None:
+            last_errors = vlm_errors
+            retry_feedback = "；".join(vlm_errors)
+            continue
+        else:
+            pass
+        gate_pre = gates.evaluate_gate4(visual, f, [], attempt)
+        atomic_ev = AtomicEvidence(
+            schema_version=SCHEMA_VERSION,
+            hazard_type=sample.hazard_type,
+            resolution_tier=res_tier,
+            policy_role=policy_role,
+            visual=visual,
+            scene_hint=str(gate_pre["scene_hint"]),
+            diagnostic_tags=list(gate_pre["diagnostic_tags"]),
+        )
+        rendered = renderer.render_v5(
+            facts=f,
+            evidence=atomic_ev,
+            hazard_name=hazard_name,
+            triage_status=sample.triage_status,
+        )
+        answers = dict(rendered["answers"])
+        render_errors = gates.validate_rendered_answers(answers, f)
+        if render_errors:
+            last_errors = render_errors
+            retry_feedback = "；".join(render_errors)
+            continue
+        else:
+            pass
+        check_grounding(answers, f)
+        return {
+            **prompts.provenance(components, prompts_used),
+            "answers": answers,
+            "report_3layer": rendered["report_3layer"],
+            "t3_applicable": rendered["t3_applicable"],
+            "atomic_evidence": atomic_ev.model_dump(),
+            "gate_report": gate_pre,
+            "schema_version": SCHEMA_VERSION,
+            "cached": any_cached and attempt == 1,
+            "provider": cfg.name,
+            "key": last_key,
+            "mode": "openai_v5" if cfg.is_paid else "local_openai_v5",
+            "simulated": simulated,
+            "usage": total_usage,
+            "rules": {},
+        }
+
+    # 3 次尝试均未通过硬门禁：自动落盘 gate_failed 并回退确定性安全骨架，供 Gate 4 重点人工复核。
+    fallback_ev = AtomicEvidence(
+        schema_version=SCHEMA_VERSION,
+        hazard_type=sample.hazard_type,
+        resolution_tier=res_tier,
+        policy_role=policy_role,
+        visual=None,
+        scene_hint="regular",
+        diagnostic_tags=["gate_failed_fallback"],
+    )
+    rendered = renderer.render_v5(
+        facts=f,
+        evidence=fallback_ev,
+        hazard_name=hazard_name,
+        triage_status=sample.triage_status,
+    )
+    gate_failed = gates.evaluate_gate4(None, f, last_errors, MAX_GATE_RETRIES + 1)
     return {
-        **prompts.provenance(components, [prompt]),
-        "answers": answers,
-        "cached": cached,
-        "provider": provider,
-        "key": key,
-        "mode": "cloud" if cloud else "local",
+        **prompts.provenance(components, prompts_used),
+        "answers": dict(rendered["answers"]),
+        "report_3layer": rendered["report_3layer"],
+        "t3_applicable": rendered["t3_applicable"],
+        "atomic_evidence": fallback_ev.model_dump(),
+        "gate_report": gate_failed,
+        "schema_version": SCHEMA_VERSION,
+        "cached": False,
+        "provider": cfg.name,
+        "key": last_key,
+        "mode": "openai_v5" if cfg.is_paid else "local_openai_v5",
         "simulated": simulated,
-        "rules": {r["rule_id"]: rag.rule_digest(r) for r in selected},
+        "usage": total_usage,
+        "rules": {},
     }
+
+
+__all__ = [
+    "TASKS",
+    "call_profile_json",
+    "check_grounding",
+    "draft",
+    "evidence",
+    "model_recipe",
+    "panel",
+    "questions",
+    "require_provider",
+    "template",
+    "validate_answers",
+]

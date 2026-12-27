@@ -2,8 +2,17 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-VisionProvider = Literal["qwen", "xiaomi", "deepseek_vision"]
-DraftProvider = Literal["local", "dual_local", VisionProvider]
+DraftProvider = str
+VisionProvider = str
+CalibrationMode = Literal[
+    "none",
+    "display_only",
+    "relative_stretched",
+    "uncalibrated_signed_float",
+    "calibrated_physical",
+]
+ResolutionTier = Literal["high_res", "mid_low_res"]
+PolicyRole = Literal["dev_and_train", "cross_domain_eval_only"]
 Status = Literal["Pending", "Approved", "Edit", "Rejected", "Abstain"]
 Scene = Literal[
     "regular", "hidden_conflict", "negative_confusion", "evidence_insufficient"
@@ -202,6 +211,9 @@ class SampleRecord(BaseModel):
     simulated: bool = False
     cited_rules: dict[str, str] = {}
     text_warning: str = ""
+    atomic_evidence: dict | None = None
+    gate_report: dict | None = None
+    text_schema_version: str = ""
     declaration: SourceDeclaration | None = None
     reviewed_hash: str = ""
     source_signature: str = ""
@@ -248,6 +260,9 @@ class AtomicFacts(BaseModel):
     physical: dict[str, dict] = {}
     geo: dict
     instances: list[dict] = []
+    spatial: dict[str, object] = Field(default_factory=dict)
+    calibration_modes: dict[str, str] = Field(default_factory=dict)
+    abstention_manifest: list[str] = Field(default_factory=list)
 
 
 class Prompt(BaseModel):

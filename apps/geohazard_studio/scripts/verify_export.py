@@ -136,6 +136,14 @@ def verify(path: Path) -> None:
             "两份样本清单不一致",
         )
         require(len(raw) == manifest["views"] and bool(raw), "视图数量错误")
+        group_splits: dict[str, set[str]] = {}
+        for row in raw:
+            gid = str(row.get("group_id") or row.get("image_id") or row["source_sample_id"])
+            group_splits.setdefault(gid, set()).add(row["split"])
+        require(
+            all(len(splits) == 1 for splits in group_splits.values()),
+            "检测到同源视图跨划分泄漏",
+        )
         errors = [error for row in raw for error in check_view(z, row)]
         print("package", path, "views", len(raw), "checksums", len(manifest["sha256"]))
         print("最大均值误差", max(errors, default="无定量观测，跳过"))

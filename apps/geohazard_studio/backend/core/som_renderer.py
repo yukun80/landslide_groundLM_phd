@@ -6,9 +6,45 @@ from PIL import Image, ImageDraw, ImageFont
 from backend.core import numbering
 from backend.core.hazard_taxonomy import require
 from backend.core.instance_engine import extract
-from backend.core.raster_engine import diverging, mask, render
+from backend.core.raster_engine import diverging, mask, optical, render
 from backend.schemas import SampleRecord
 from backend.settings import WORK, digest, write_bytes
+
+
+def clean_optical_overlay(sample: SampleRecord) -> bytes:
+    """VLM 专用干净单张光学图：仅叠加极细半透明轮廓线，严禁拼图、网格、编号或图例。"""
+    key = digest(
+        f"clean-v5:{sample.unit_id}:{sample.mask_revision_hash}:{sample.basis_revision}:{sample.optical_sha256}"
+    )
+    file = WORK / "cache" / f"clean-opt-{key}.png"
+    if file.exists():
+        return file.read_bytes()
+    else:
+        pass
+    base = Image.fromarray(optical(sample)).convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    instances = (
+        numbering.targets(sample)
+        if sample.mask_revision_hash
+        else extract(mask(sample), "raw")
+    )
+    line_width = 2 if max(base.size) >= 512 else 1
+    outline_rgba = (0, 230, 255, 165)
+    for obj in instances:
+        for part in obj.polygon:
+            for ring in part:
+                coords = [(float(p[0]), float(p[1])) for p in ring]
+                if len(coords) >= 2:
+                    draw.line(coords, fill=outline_rgba, width=line_width)
+                else:
+                    pass
+    composed = Image.alpha_composite(base, overlay).convert("RGB")
+    stream = io.BytesIO()
+    composed.save(stream, "PNG")
+    raw_bytes = stream.getvalue()
+    write_bytes(file, raw_bytes)
+    return raw_bytes
 
 
 def panel(sample: SampleRecord, scale: int = 0, *, rebuild: bool = False) -> bytes:

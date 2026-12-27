@@ -116,7 +116,7 @@ def test_whole_scope_gate_rechecked_on_resume(tmp_path):
     plan = cp.Plan(name="检查", mode="full_active")
     cid = cp.create(plan, cp.select(plan)[0]["fingerprint"])["cohort_id"]
     spec = batch.Recipe(
-        scope_mode="cohort", cohort_id=cid, simulate=True, provider="dual_local"
+        scope_mode="cohort", cohort_id=cid, simulate=True, provider="bailian_qwen4_max"
     )
     for s in pool[1:]:
         refine.confirm(s, choose(s))
@@ -221,7 +221,7 @@ def test_refinement_pause_resume_and_no_paid_options(tmp_path, monkeypatch):
     for extra in (
         {"max_paid_calls": 1},
         {"options": {"auto_replace_low_quality": True}},
-        {"provider": "dual_local"},
+        {"provider": "bailian_qwen4_max"},
         {"assessment_only": True},
         {"catalog_only": True},
     ):

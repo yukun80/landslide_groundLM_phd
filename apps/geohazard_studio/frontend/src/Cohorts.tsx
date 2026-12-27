@@ -63,7 +63,7 @@ export function CohortOptions({ plans }: { plans: Cohort[] }) {
     <>
       {plans.map((c) => (
         <option key={c.cohort_id} value={c.cohort_id}>
-          {c.name} · 文字已核验 {c.reviewed} / {c.total}
+          {c.name} · 文本已就绪 {c.drafted} / {c.total}
         </option>
       ))}
     </>
@@ -89,7 +89,9 @@ function PlanForm({
   const [scope, choose] = useState("all_active"),
     [cohort, pick] = useState(""),
     [mode, version] = useState("benchmark_v1"),
-    [missing, fill] = useState(false);
+    [missing, fill] = useState(false),
+    [excludeCrossDomain, setExcludeCrossDomain] = useState(false),
+    [enableDropout, setEnableDropout] = useState(false);
   const editing = !!onCreate,
     quota = editing ? p.mode === "quota_subset" : scope === "quota_subset";
   const sum = Object.values(p.quotas).reduce((a, b) => a + b, 0),
@@ -135,6 +137,8 @@ function PlanForm({
     cohort,
     mode,
     missing,
+    excludeCrossDomain,
+    enableDropout,
     p,
     planVersions,
   ]);
@@ -166,6 +170,8 @@ function PlanForm({
           export_scope: scope,
           mode,
           missing_only: mode === "benchmark_v1" && missing,
+          exclude_cross_domain: excludeCrossDomain,
+          enable_modality_dropout: enableDropout,
           plan: quota ? p : null,
           cohort_id: scope === "cohort" ? cohort : "",
           preview: !commit,
@@ -244,8 +250,10 @@ function PlanForm({
                   change();
                 }}
               >
-                <option value="benchmark_v1">v1 银标</option>
-                <option value="benchmark_v2">v2 金标</option>
+                <option value="benchmark_v1">
+                  v1 微调/评测标准包（推荐 · 门禁通过即可）
+                </option>
+                <option value="benchmark_v2">v2 人工核验金标包（可选）</option>
               </select>
             </label>
           </div>
@@ -264,6 +272,30 @@ function PlanForm({
               </select>
             </label>
           )}
+          <div className="actions">
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={excludeCrossDomain}
+                onChange={(e) => {
+                  setExcludeCrossDomain(e.target.checked);
+                  change();
+                }}
+              />
+              训练模式过滤跨区域集（排除 L4S / GVLM）
+            </label>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={enableDropout}
+                onChange={(e) => {
+                  setEnableDropout(e.target.checked);
+                  change();
+                }}
+              />
+              开启反事实模态遮挡派生（防数据集捷径）
+            </label>
+          </div>
           {mode === "benchmark_v1" ? (
             <label className="inline">
               <input
@@ -278,7 +310,7 @@ function PlanForm({
             </label>
           ) : (
             <p>
-              只导出已核验且仍有效的任务，自动追溯首次可信银标，按批次、提示词和模型统计差异。
+              仅导出已显式标记为专家核验的金标任务，自动追溯首次银标差异。
             </p>
           )}
         </>

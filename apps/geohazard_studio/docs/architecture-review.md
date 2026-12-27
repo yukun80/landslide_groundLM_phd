@@ -81,7 +81,7 @@ GitHub 全状态 PR 检索未返回记录，远端未列出拉取请求引用。
 - [原始掩码读取](../backend/core/raster_engine.py) 虽命名 legacy_mask，仍用于初始实例、原图对照与质检。保留只读源文件、工作层、修改历史、过期拦截。验证原文件摘要不变，撤销和恢复像素一致。
 - [固定来源划分](../backend/core/source_plan.py)、[质量分流](../backend/core/quality_triage.py)、[防泄漏检查](../backend/core/leakage_audit.py) 分别解决跨批次分组、有效负例误删和评测污染。固定归属有 21,706 条，覆盖尚未全部导入的目录，不能按样本库数量裁剪。
 - [启动互斥](../scripts/start_studio.py)、[工作集回收站](cohort-trash.md) 和跨页版本检查曾阻止新旧服务混用。保留并测试重复启动、两页同时编辑、移除与恢复。回收站中的成员仍参与历史追溯。
-- [单卡调度](../backend/core/local_runtime.py)、[调用预算](../backend/core/model_requests.py) 与 [知识打包](../backend/core/knowledge_pack.py) 继续独立。保留缺模态拒答、无坐标跳过地图、离线阻止外发及只释放自管服务。验证暂停恢复不重复计费，正式知识包无排除样本。
+- 单卡调度（历史模块 `local_runtime.py`，已于 v5 清理）、[调用预算](../backend/core/model_requests.py) 与 [知识打包](../backend/core/knowledge_pack.py) 继续独立。保留缺模态拒答、无坐标跳过地图、离线阻止外发。验证暂停恢复不重复计费，正式知识包无排除样本。
 
 ## 5. 后续顺序与回退
 

@@ -11,7 +11,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend import db
-from backend.core import local_runtime, numbering
+from backend.core import numbering
 from backend.core.instance_engine import (
     extract,
     finish_edit,
@@ -296,13 +296,12 @@ def generate(s, request: Request, job=""):
             rows = {r["instance_id"]: r for r in cached(s).get("items", [])}
         except (ValueError, OSError):
             pass
-    with local_runtime.segmentation_slot():
-        for o in objects:
-            if o.instance_id not in rows:
-                binary = instance_pixels(s, [o]) & valid
-                rows[o.instance_id] = suggest(
-                    s, o, binary, occupied, valid, simulate=request.simulate
-                )
+    for o in objects:
+        if o.instance_id not in rows:
+            binary = instance_pixels(s, [o]) & valid
+            rows[o.instance_id] = suggest(
+                s, o, binary, occupied, valid, simulate=request.simulate
+            )
     check(s, request)
     owner = np.zeros(valid.shape, dtype=np.int32)
     for row in rows.values():

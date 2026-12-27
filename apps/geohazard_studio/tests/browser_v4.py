@@ -223,7 +223,7 @@ def exercise(root, url):
             label("批处理范围").select_option(scope)
             if cid:
                 label("批处理工作集").select_option(cid)
-                expect(label("文字生成方式")).to_have_value("dual_local")
+                expect(label("文字生成方式")).to_have_value("bailian_qwen4_max")
                 preview = request("预检研判任务", "/api/jobs/preview")
                 assert preview["total"] == 3 and preview["targets"] == 4
                 expect(page.locator(".readings .preview")).to_be_in_viewport(ratio=0.98)
@@ -378,14 +378,16 @@ def exercise(root, url):
             assert first["processed"] == 3
             page.locator(".tile").first.click()
             click("空间与研判")
-            expect(page.get_by_text("独立判读 · 仅供复核")).to_be_visible()
-            page.get_by_text("独立判读 · 仅供复核").scroll_into_view_if_needed()
+            expect(page.locator(".v5ReportCard")).to_be_visible()
             shot("readings")
+            click("人工修订 / 编辑描述")
             t1 = label("T1 ·").first
             t1.fill("保留人工核对的文字")
-            request("保存审核", "/review")
-            suggested = request("生成 T1–T5 草稿", "/draft")
+            request("保存人工修订", "/review")
+            page.get_by_text("重新生成草稿（单张）").click()
+            suggested = request("生成 v5 原子槽位与草稿", "/draft")
             assert suggested["outcome"] == "suggested"
+            click("人工修订 / 编辑描述")
             expect(t1).to_have_value("保留人工核对的文字")
             expect(page.locator(".draftSuggestion")).to_have_count(5)
             shot("suggested")

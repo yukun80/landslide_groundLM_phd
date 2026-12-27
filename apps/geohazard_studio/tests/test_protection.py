@@ -89,7 +89,7 @@ def test_skip_before_generation(tmp_path, monkeypatch, status):
     s = manual_sample(tmp_path, status)
     monkeypatch.setattr(ann, "draft", lambda *args: pytest.fail("已核验不得发出请求"))
     with pytest.raises(ValueError, match="已核验"):
-        ann.refresh(s, "qwen", True)
+        ann.refresh(s, "local_openai", True)
     assert db.get(s.id) == s
 
 
@@ -162,9 +162,14 @@ def test_window_validity_and_statistics(tmp_path, synthetic, kind):
 def test_retired_recipe_readable_no_resume_or_spend(tmp_path):
     sample_pool(tmp_path, 2)
     confirm_pool()
-    job = batch.create_job(batch.Recipe(scope_mode="all_active", provider="qwen"))
+    job = batch.create_job(
+        batch.Recipe(scope_mode="all_active", provider="local_openai", simulate=True)
+    )
     original = batch.status(job)["recipe"]
     for override in (
+        {"provider": "dual_local"},
+        {"provider": "qwen"},
+        {"provider": "deepseek_vision"},
         {"provider": "openai"},
         {"options": {"provider": "gemini"}},
         {"source_options": {"a": {"provider": "qwen_deepseek"}}},
@@ -184,21 +189,19 @@ def test_retired_recipe_readable_no_resume_or_spend(tmp_path):
         assert batch.status(job) == before
     with pytest.raises(ValueError, match="停用"):
         batch.parse("datasets: [{source: GeoTIFF, provider: xiaomi_deepseek}]")
-    assert set(routes.settings()["providers"]) == {
-        "local",
-        "qwen",
-        "xiaomi",
-        "dual_local",
-        "deepseek_vision",
-    }
+    assert "local" in routes.settings()["providers"]
+    assert "bailian_qwen4_max" in routes.settings()["providers"]
+    assert "dual_local" not in routes.settings()["providers"]
 
 
 def test_old_requests_blocked_before_cache_and_demo_gated(monkeypatch):
-    with pytest.raises(ValueError):
-        Screenshot(path="unread", provider="gemini")
-    for old in ("openai", "gemini", "deepseek"):
+    from backend.core import provider_profiles
+
+    for old in ("openai", "gemini", "deepseek", "dual_local", "qwen", "xiaomi", "deepseek_vision"):
         with pytest.raises(ValueError, match="停用"):
-            model_requests.request_json(old, "", {}, {}, True)
+            provider_profiles.get_profile(old)
+    with pytest.raises(ValueError, match="已下线"):
+        model_requests.segment(None, False)
     monkeypatch.setattr(routes, "profile", "")
     monkeypatch.setattr(adapters, "profile", "")
     assert "demo" not in routes.settings()["adapters"]

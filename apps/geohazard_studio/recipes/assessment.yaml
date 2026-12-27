@@ -1,7 +1,8 @@
-# 在工作集管理中复制工作集编号。预检仅统计，不运行模型。
 scope_mode: cohort
-cohort_id: REPLACE_WITH_COHORT_ID
+cohort_id: ""
 assessment_only: true
-provider: dual_local
+provider: bailian_qwen4_max
+confirm_upload: false
 max_paid_calls: 0
 regenerate: false
+simulate: false
